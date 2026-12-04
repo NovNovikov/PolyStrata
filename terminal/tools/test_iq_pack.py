@@ -721,12 +721,14 @@ class V31HeaderOnlyLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as t:
             m = iq_pack.Model.__new__(iq_pack.Model)
             m.where = {}
+            m.files = []
             first = None
             for s in FX.load()["sets"][set_name]["shards"]:
                 if not s["header"]:
                     continue
                 p = FX.materialize(s, Path(t) / s["name"])
                 g = G.GGUFFile(p)
+                m.files.append(g)
                 first = first or p
                 for ti in g.tensors:
                     m.where[ti.name] = (g, ti, Map, p)

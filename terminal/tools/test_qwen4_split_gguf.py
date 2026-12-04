@@ -113,6 +113,8 @@ class TrunkView(unittest.TestCase):
             hc = vals["blk.0.hc_attn_down_inject.weight"]
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_down.weight"].data), hc[:LR])
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_inject.weight"].data), hc[LR:])
+            # Release the memory-mapped output before TemporaryDirectory removes it on Windows.
+            del t, meta, r
 
 
 if __name__ == "__main__":
