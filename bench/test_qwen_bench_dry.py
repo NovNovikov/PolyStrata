@@ -7,7 +7,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PY = str(REPO / ".venv" / "Scripts" / "python.exe")
-UP = r"L:\AI_pictures_generate\strata-engine-0.1.58\strata.exe"
+UP = r"L:\AI_pictures_generate\PolyStrata\engines\strata-engine-0.1.58\strata.exe"
 DF2 = r"L:\AI_pictures_generate\PolyStrata-data\dflash2\qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack"
 D = ["--drop=--vram-reserve-mib,--session-stream-save"]
 
