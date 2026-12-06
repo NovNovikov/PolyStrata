@@ -113,19 +113,34 @@ int main() {
         const auto* anchor_storage = chain[3].gdn.data();
         ConversationCache cache(1u << 20, 10);
         park(cache, 10);
+        const uint64_t base = session_save_peak_bytes(nullptr, live);
+        const uint64_t needed = base + 2 * (chain[0].bytes() + chain[3].bytes());
+        check(session_save_required_peak_bytes(chain, live, anchors) == needed,
+              "reclaim estimates both required checkpoint copies, not just the legacy selection");
+        check(session_save_required_peak_bytes(chain, live, {100, 999}) == UINT64_MAX,
+              "reclaim cannot estimate a missing required checkpoint");
+        unsigned probes = 0;
+        const uint64_t one_fits = session_save_peak_bytes(&chain[3], live) + floor;
         deny_alloc = true;
-        const auto r = session_save_reclaim(chain, cache, live, floor,
-                                            [] { return std::optional<uint64_t>(0); }, anchors);
+        const auto r = session_save_reclaim(chain, cache, live, floor, [&]() -> std::optional<uint64_t> {
+            // At first RAM fits either anchor alone, but not the full set. Reclaim until both fit.
+            return ++probes < 5 ? one_fits : needed + floor;
+        }, anchors);
         deny_alloc = false;
-        check(r.checkpoints == 3 && r.parked == 1 && chain.size() == 3,
-              "reclaim optional checkpoints and parked slots under pressure");
+        check(probes == 5 && r.checkpoints == 3 && r.parked == 1 && chain.size() == 3,
+              "reclaim continues until the entire required set fits, dropping the unrelated deepest checkpoint");
         check(chain[0].ids.size() == 100 && chain[1].ids.size() == 300 && chain[1].pinned &&
               chain[2].ids.size() == 400 && chain[2].gdn.data() == anchor_storage && !chain[2].pinned,
               "all semantic anchors and explicit pins survive in order without copying or retagging");
         std::vector<ConversationCheckpoint> out; std::string why;
-        check(session_save_checkpoints(chain, live, [](uint64_t, std::string&) { return true; }, out, why) &&
-              out.size() == 3 && out.front().ids.size() == 400 && out.back().ids.size() == 100,
-              "both required anchors still reach copying SAVE after reclaim");
+        check(session_save_checkpoints(chain, live, [&](uint64_t bytes, std::string&) { return bytes <= needed; },
+                                       out, why, 5, anchors) &&
+              out.size() == 2 && out.front().ids.size() == 400 && out.back().ids.size() == 100,
+              "both required anchors reach copying SAVE after reclaim, even when the explicit pin cannot fit");
+        const auto streamed = session_save_reclaim(chain, cache, live, floor, [&] {
+            return std::optional<uint64_t>(session_stream_peak_bytes(live) + floor);
+        }, anchors, true);
+        check(streamed.checkpoints == 0 && streamed.bytes == 0, "streaming does not reclaim for nonexistent copies");
     }
     {
         std::vector<ConversationCheckpoint> chain;
