@@ -413,6 +413,37 @@ public:
         return true;
     }
 
+    // Identity-only peek for an already-live session.  It never reads checkpoint or row payloads;
+    // a real restore still calls read_head() and validates every record.
+    static std::optional<Head> read_identity(const std::filesystem::path& path) {
+        FILE* f = nullptr;
+#if defined(_WIN32)
+        _wfopen_s(&f, path.c_str(), L"rb");
+#else
+        f = std::fopen(path.c_str(), "rb");
+#endif
+        if (!f) return std::nullopt;
+        Head0 open;
+        uint64_t room = 0;
+        if (!head_ok(path, f, open, room)) {
+            std::fclose(f);
+            return std::nullopt;
+        }
+        Head h;
+        h.seq.resize((size_t) open.n_seq);
+        const bool ok = !open.n_seq || PA_FREAD(h.seq.data(), sizeof(int32_t), (size_t) open.n_seq, f) ==
+                                            (size_t) open.n_seq;
+        std::fclose(f);
+        if (!ok) return std::nullopt;
+        h.prompt = open.prompt;
+        h.sb = open.sb;
+        h.rb = open.rb;
+        h.parent = open.parent;
+        h.branch_at = open.branch_at;
+        h.version = open.version;
+        return h;
+    }
+
     static std::optional<Head> read_head(const std::filesystem::path& path) {
         FILE* f = nullptr;
 #if defined(_WIN32)

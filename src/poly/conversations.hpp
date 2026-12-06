@@ -375,7 +375,7 @@ public:
         std::error_code ec;
         const auto size = std::filesystem::file_size(path, ec);
         if (ec) return false;                               // no file: the mount reports it as it always did
-        const std::optional<SessionFile::Head> head = SessionFile::read_head(path);
+        const std::optional<SessionFile::Head> head = SessionFile::read_identity(path);
         if (!head || !head->parent.empty()) return false;   // a chain file holds only part of a conversation
         if (head->sb != e_.state_bytes() || head->rb != e_.row_bytes()) return false;
         const int64_t n = (int64_t) head->seq.size();

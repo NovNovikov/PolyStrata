@@ -608,9 +608,25 @@ int main() {
         // not read back the file whose conversation it holds (the Qwen engine's session_file_held rule).
         int64_t h_tokens = 0;
         size_t h_bytes = 0;
+        const auto read_bytes = [] {
+            uint64_t bytes = 0;
+            auto& audit = strata::poly::audit::state();
+            std::lock_guard<std::mutex> guard(audit.mutex);
+            for (const auto& entry : audit.values)
+                if (std::get<7>(entry.first) == "file-read-buffered") bytes += entry.second.bytes;
+            return bytes;
+        };
+        const uint64_t before_peek = read_bytes();
         check(kept.holds_file(store / name, h_tokens, h_bytes) && h_tokens == (int64_t) ids.size() &&
                   h_bytes == bytes,
               "the conversation the file was saved from holds it at its exact depth: nothing to read");
+        if (strata::poly::audit::enabled()) {
+            const uint64_t peek_bytes = read_bytes() - before_peek;
+            std::fprintf(stderr, "held peek: %llu bytes requested, %zu-byte file\n",
+                         (unsigned long long) peek_bytes, bytes);
+            check(peek_bytes <= 56 + ids.size() * sizeof(int32_t),
+                  "already-held peek reads only the header and tokens, not payloads");
+        }
         check(second.holds_file(store / name, h_tokens, h_bytes) && h_tokens == (int64_t) ids.size(),
               "a file the live conversation starts with is held too: the live one is the deeper part");
         Fake e_none;
@@ -618,6 +634,25 @@ int main() {
         std::filesystem::create_directories(none_dir);
         Conversations<Fake> nobody(e_none, options(none_dir));
         check(!nobody.holds_file(store / name, h_tokens, h_bytes), "an engine with no conversation holds no file");
+        // A live session does not need the payload; a real restore must still validate it.
+        const auto corrupt_path = store / "corrupt-payload.bin";
+        std::filesystem::copy_file(store / name, corrupt_path);
+        {
+            std::fstream f(corrupt_path, std::ios::in | std::ios::out | std::ios::binary);
+            const uint64_t bad = UINT64_MAX;   // an impossible zero run in the first packed state
+            f.seekp((std::streamoff) (56 + ids.size() * sizeof(int32_t) + 24));
+            f.write(reinterpret_cast<const char*>(&bad), sizeof bad);
+            check((bool) f, "the synthetic payload corruption was written");
+        }
+        check(kept.holds_file(corrupt_path, h_tokens, h_bytes),
+              "already-live identity does not inspect unused payloads");
+        std::string bad_err;
+        int64_t bad_tokens = 0;
+        size_t bad_bytes = 0;
+        bool bad_touched = false;
+        check(nobody.sideload(corrupt_path, 0, bad_err, bad_tokens, bad_bytes, bad_touched) ==
+                  Conversations<Fake>::SLoad::unreadable && !bad_touched,
+              "a real restore rejects a corrupted payload before touching the engine");
         // the foreign conversation lives in a host of its own dir: the shared dir's files and counts stay as
         // the later checks left them
         Fake e_for;
