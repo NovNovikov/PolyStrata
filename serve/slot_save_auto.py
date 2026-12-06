@@ -190,7 +190,7 @@ def entry_pairs(meta: dict) -> list[tuple[int, str]]:
 
 
 def find_best(dir: Path, ids, keys: str, model: str, floor: int,
-              entries=None) -> tuple[str, dict] | None:
+              entries=None, max_saved_tokens: int = 0) -> tuple[str, dict] | None:
     """The longest stored prefix this prompt starts with (keys equal, prefix hash equal).
 
     The matched prefix length decides first: that is as deep as a restore can mount.
@@ -199,8 +199,18 @@ def find_best(dir: Path, ids, keys: str, model: str, floor: int,
     past the match is only checkpoints and a more expensive restore."""
     n_all = len(ids)
     all_entries = entries if entries is not None else list_entries(dir)
-    entries = [(session, meta) for session, meta in all_entries
-               if meta.get("model") == model and meta.get("keys") == keys]
+    entries = []
+    for session, meta in all_entries:
+        if meta.get("model") != model or meta.get("keys") != keys:
+            continue
+        if max_saved_tokens > 0:
+            try:
+                saved = int(meta.get("saved_tokens") or meta.get("ntokens") or 0)
+            except (TypeError, ValueError):
+                continue
+            if saved > max_saved_tokens:
+                continue
+        entries.append((session, meta))
     if not entries:
         return None
     want: set[int] = set()

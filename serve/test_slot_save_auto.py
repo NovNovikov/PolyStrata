@@ -213,6 +213,9 @@ class FakeProc:
                 self.engine.lines.put("SERR invalid 0 no complete session to save\n")
             else:
                 Path(path).write_bytes(b"x" * 1234)
+                marks = self.engine.saved_marks
+                if marks is not None:
+                    self.engine.lines.put("INFO session_checkpoints=" + ",".join(map(str, marks)) + "\n")
                 self.engine.lines.put(f"SAVED {self.engine.saved or 62993} 1234 401.5\n")
         elif cmd == "RESTORE":
             if self.engine.fail_dead:
@@ -251,6 +254,7 @@ class FakeEngine(StrataEngine):
         self.fail_dead = False
         self.fail_ram = False
         self.saved = None            # what SAVE answers as the token count (None: the default 62993)
+        self.saved_marks = None      # None simulates an older engine without checkpoint positions
         self.ms = "560.2"            # what RESTORED answers as the engine's own milliseconds
         self.silence_s = 300.0
         self.proc = FakeProc(self)
@@ -289,6 +293,36 @@ class Hooks(unittest.TestCase):
         n = self.svc.auto_restore_session(again, self.sampling())
         self.assertEqual(n, 2050)
         self.assertTrue(any(s.startswith("RESTORE ") for s in self.engine.proc.sent))
+
+    def test_index_uses_saved_checkpoint_positions_even_below_floor(self):
+        self.svc.slot_save_auto = True
+        self.engine.saved = len(self.ids) + 2
+        self.engine.saved_marks = [100, 1100, 1800, len(self.ids) + 2]
+        self.svc.auto_save_session(self.ids, [9001, 9002], self.sampling())
+        (session, meta), = auto.list_entries(auto.auto_dir(self.dir.name))
+        self.assertEqual([p for p, _ in auto.entry_pairs(meta)], [2002, 1800, 1100, 100])
+        fork = self.ids[:1100] + [90000] * 500
+        found = auto.find_best(auto.auto_dir(self.dir.name), fork,
+                               self.svc.auto_session_keys(fork, self.sampling()), self.svc.model, 1)
+        self.assertIsNotNone(found)
+        self.assertEqual(found[0], session)
+        self.assertEqual(self.svc.auto_restore_session(fork, self.sampling()), 1100)
+        short_fork = self.ids[:100] + [90000] * 1500
+        self.assertIsNotNone(auto.find_best(auto.auto_dir(self.dir.name), short_fork,
+                                            self.svc.auto_session_keys(short_fork, self.sampling()),
+                                            self.svc.model, 1))
+        self.assertEqual(self.svc.auto_restore_session(short_fork, self.sampling()), 100)
+        self.assertIsNone(auto.find_best(auto.auto_dir(self.dir.name), short_fork,
+                                        self.svc.auto_session_keys(short_fork, self.sampling()),
+                                        self.svc.model, 1, max_saved_tokens=2000))
+
+    def test_out_of_range_checkpoint_does_not_create_index(self):
+        self.svc.slot_save_auto = True
+        self.engine.saved = len(self.ids) + 2
+        self.engine.saved_marks = [100, self.engine.saved + 1]
+        self.svc.auto_save_session(self.ids, [9001, 9002], self.sampling())
+        self.assertEqual(auto.list_entries(auto.auto_dir(self.dir.name)), [])
+        self.assertTrue(self.engine.proc.killed)
 
     def test_the_log_names_a_held_conversation_held_not_restored(self):
         """The console line the user reads must tell the RAM answer from a disk mount.

@@ -64,16 +64,31 @@ public:
     const std::vector<int32_t>& seq() const { return slots_[cur_].seq; }
 
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
-    int64_t resume(const std::vector<int32_t>& ids) {
+    int64_t resume(const std::vector<int32_t>& ids, const std::vector<int64_t>* desired = nullptr) {
         const int64_t n = (int64_t) ids.size();
         anchors_.clear();
+        semantic_ = desired && !desired->empty() && desired->size() <= 3;
+        if (desired) checkpoints_at(*desired);
         size_t best = cur_;
         int64_t at = 0, same = 0;
         const auto pick = [&]() {
             best = cur_;
             at = 0, same = 0;
             for (size_t i = 0; i < slots_.size(); ++i) {
-                const int64_t c = common(slots_[i].seq, ids), r = reach(i, c, n);
+                const int64_t c = common(slots_[i].seq, ids);
+                int64_t r = reach(i, c, n);
+                // A missing requested point behind the resume position must be recreated.
+                // Compare all slots after this adjustment, including after an unavailable file.
+                if (semantic_ && r > 0) {
+                    const Slot& s = slots_[i];
+                    for (const int64_t p : anchors_) {
+                        if (p >= r) break;
+                        const bool present = std::any_of(s.marks.begin(), s.marks.end(),
+                                                          [p](const Checkpoint& m) { return m.pos == p && m.state; }) ||
+                                             std::find(s.disk_marks.begin(), s.disk_marks.end(), p) != s.disk_marks.end();
+                        if (!present) { r = reach(i, std::min(c, p), n); break; }
+                    }
+                }
                 if (r > at || (r == at && i == cur_)) best = i, at = r, same = c;
             }
         };
@@ -237,7 +252,7 @@ public:
         return !s.seq.empty() && !s.marks.empty() && s.marks.back().pos > 0;
     }
 
-    enum class SOut { saved, empty, io, storage, memory };
+    enum class SOut { saved, empty, io, storage, memory, checkpoint };
     enum class SLoad { ok, missing, unreadable, foreign, no_ram };
 
     /// SAVE <path>: the current conversation whole.  Its rows go to the engine's end and the state there is in
@@ -249,9 +264,10 @@ public:
     /// protocol needs, and `flaw`, when given, as the write's own words about it).
     SOut snapshot(const std::filesystem::path& dir, const std::string& name,
                   const std::function<void(uint64_t, uint64_t)>& emit, size_t& file_bytes, bool& published,
-                  const char** flaw = nullptr) {
+                  const char** flaw = nullptr, std::vector<int64_t>* written_marks = nullptr) {
         file_bytes = 0;
         published = false;
+        if (written_marks) written_marks->clear();
         if (flaw) *flaw = nullptr;
         if (!cur().disk.empty() && !materialize(cur_)) {   // the blobs are still in the conversation's file
             slots_[cur_] = Slot{};
@@ -298,8 +314,24 @@ public:
         }
         std::vector<std::pair<int64_t, SessionFile::SessionPart>> parts;
         parts.reserve(s.marks.size());
-        for (const Checkpoint& m : s.marks)
+        for (const Checkpoint& m : s.marks) {
+            // In semantic mode persist the requested anchors, prompt-end state and live end only.
+            if (semantic_ && !std::binary_search(anchors_.begin(), anchors_.end(), m.pos) &&
+                m.pos != s.prompt - 1 && m.pos != end) continue;
             parts.push_back({m.pos, SessionFile::part_of(m.state->data(), m.state->bytes())});
+        }
+        if (semantic_) {
+            if (parts.size() > 5) {
+                if (flaw) *flaw = "the checkpoint set exceeds five states";
+                return SOut::checkpoint;
+            }
+            for (const int64_t p : anchors_) {
+                if (std::none_of(parts.begin(), parts.end(), [p](const auto& m) { return m.first == p; })) {
+                    if (flaw) *flaw = "a requested checkpoint state is missing";
+                    return SOut::checkpoint;
+                }
+            }
+        }
         std::vector<SessionFile::StreamRows> rows;
         rows.reserve(s.rows.size());
         for (const Rows& r : s.rows)
@@ -314,13 +346,14 @@ public:
             const Held h = held(cur_);
             std::fprintf(o_.log, "strata-poly: session saved %s: %lld tokens, %zu marks, %zu bytes to %s\n",
                          ok ? "done" : st.dir_flush_unsupported ? "done without the folder's flush" : "refused",
-                         (long long) end, s.marks.size(), st.bytes, name.c_str());
+                         (long long) end, parts.size(), st.bytes, name.c_str());
             if (!ok) std::fprintf(o_.log, "strata-poly: session save failure: %s\n",
                                   st.fail ? st.fail : "file creation or header write failed");
             std::fprintf(o_.log,
                          "strata-poly: conversation cache: parked=%zu bytes=%zu evictions=%zu\n",
                          h.count, h.bytes, evictions_);
         }
+        if (ok && written_marks) for (const auto& part : parts) written_marks->push_back(part.first);
         if (flaw) *flaw = st.fail;
         return ok ? SOut::saved : st.no_room ? SOut::storage : SOut::io;
     }
@@ -706,10 +739,11 @@ private:
 
     // Of more checkpoints than are kept, the one that goes: the one whose neighbours are closest together.  The
     // last two stay, the end of this prompt and of the one before being where a client most often comes back to.
-    static size_t drop_of(const std::vector<int64_t>& pos) {
+    size_t drop_of(const std::vector<int64_t>& pos) const {
         size_t drop = 0;
         int64_t gap = INT64_MAX;
         for (size_t k = 0; k + 2 < pos.size(); ++k) {
+            if (semantic_ && std::binary_search(anchors_.begin(), anchors_.end(), pos[k])) continue;
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
         }
@@ -1228,6 +1262,7 @@ private:
     std::vector<Checkpoint> due_;   // inside()'s checkpoints, until read() makes them the conversation's
     std::vector<int64_t> after_;    // where the conversation's checkpoints are once that read is done
     std::vector<int64_t> anchors_;  // semantic assistant boundaries in the prompt being read
+    bool semantic_ = false;         // this request supplied the supported three semantic points
     int blobs_ = 0;                 // the blobs ever asked for, for a test's fail_blob_at lever
 };
 

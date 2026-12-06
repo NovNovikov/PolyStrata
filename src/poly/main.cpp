@@ -409,7 +409,7 @@ struct Session {
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
-        r.resume = kept.resume(ids);
+        r.resume = kept.resume(ids, &checkpoints);
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
@@ -418,7 +418,6 @@ struct Session {
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
         strata::poly::audit::set_phase("prefill");
-        kept.checkpoints_at(checkpoints);
         asked += n;
         reused += r.resume;
         on_progress(r.resume, n, 0.0, true);
@@ -869,6 +868,7 @@ int serve(Session& ss, const Options& o) {
                                         (long long) session_phase_limit_s(engine.state_bytes()));
                             std::fflush(stdout);
                             const char* flaw = nullptr;
+                            std::vector<int64_t> written_marks;
                             const auto out = ss.kept.snapshot(home, name,
                                                              [&](uint64_t done, uint64_t total) {
                                                                  std::printf("SESSION %llu %llu\n",
@@ -876,9 +876,11 @@ int serve(Session& ss, const Options& o) {
                                                                              (unsigned long long) total);
                                                                  std::fflush(stdout);
                                                              },
-                                                             bytes, published, &flaw);
+                                                             bytes, published, &flaw, &written_marks);
                             if (out == strata::poly::Conversations<Engine>::SOut::empty) {
                                 refuse("invalid", false, "no complete session to save");
+                            } else if (out == strata::poly::Conversations<Engine>::SOut::checkpoint) {
+                                refuse("invalid", false, flaw ? flaw : "a requested checkpoint state is missing");
                             } else if (out == strata::poly::Conversations<Engine>::SOut::memory) {
                                 // "not enough RAM" in the reason: the server's own handler looks for those words
                                 refuse("memory", false, "not enough RAM to save the session");
@@ -893,7 +895,10 @@ int serve(Session& ss, const Options& o) {
                             } else {
                                 std::fprintf(stderr, "strata-poly: session saved %zu bytes to %s in %.1f ms\n",
                                              bytes, path.c_str(), ms_since(t0));
-                                std::printf("SAVED %lld %zu %.1f\n", (long long) ss.kept.seq().size(), bytes,
+                                std::printf("INFO session_checkpoints=");
+                                for (size_t i = 0; i < written_marks.size(); ++i)
+                                    std::printf("%s%lld", i ? "," : "", (long long) written_marks[i]);
+                                std::printf("\nSAVED %lld %zu %.1f\n", (long long) ss.kept.seq().size(), bytes,
                                             ms_since(t0));
                             }
                         }

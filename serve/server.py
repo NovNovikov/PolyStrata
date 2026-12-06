@@ -2273,6 +2273,7 @@ class StrataEngine:
             return int(s)
 
         last_done = -1
+        marks = None
         allow = 0.0                                         # the announced blocking step's allowance, seconds
         while True:
             limit = max(silence, allow)
@@ -2325,9 +2326,23 @@ class StrataEngine:
                     tokens, size, ms = count(f[1]), count(f[2]), float(f[3])
                     if not math.isfinite(ms) or ms < 0:
                         raise ValueError
+                    if marks is not None and (not marks or marks != sorted(set(marks)) or
+                                              any(x < 1 or x > tokens for x in marks)):
+                        raise ValueError
                 except ValueError:
                     raise out_of_step(line) from None
-                return {"tokens": tokens, "bytes": size, "ms": ms}
+                result = {"tokens": tokens, "bytes": size, "ms": ms}
+                if marks is not None:
+                    result["checkpoints"] = marks
+                return result
+            if head == "INFO" and action == "save" and len(f) == 2 and f[1].startswith("session_checkpoints="):
+                try:
+                    encoded = f[1][len("session_checkpoints="):]
+                    marks = [count(x) for x in encoded.split(",")] if encoded else []
+                except ValueError:
+                    raise out_of_step(line) from None
+                heard, allow = time.monotonic(), 0.0
+                continue
             if head == "INFO" or head == "WARN":          # engine log lines may interleave; they are not answers
                 heard = time.monotonic()
                 continue
@@ -3964,7 +3979,15 @@ class Service:
         # silently re-read that token - and keep the deepest mountable depth indexed even when no turn
         # boundary falls there.
         saved = int(r.get("tokens") or 0)
-        if saved > 0:
+        marks = r.get("checkpoints")
+        if marks is not None:
+            positions = [p for p in marks if 0 < p <= min(saved, len(full))]
+            hashes = auto_sessions.prefix_hashes(full, positions)
+            pairs = sorted(hashes.items(), reverse=True)
+            if not pairs:
+                self.auto_log("auto slot save index skipped: no saved checkpoint fits the request")
+                return
+        elif saved > 0:
             pairs = [(length, sha) for length, sha in pairs if length <= saved]
             if not pairs or pairs[0][0] < saved <= len(full):
                 pairs.insert(0, (saved, auto_sessions.prefix_hashes(full, [saved])[saved]))
@@ -3996,7 +4019,9 @@ class Service:
         keys = self.auto_session_keys(ids, sampling)
         try:
             entries = self._auto_index.entries(store)
-            found = auto_sessions.find_best(store, ids, keys, self.model, self.slot_save_min_tokens, entries)
+            # A checkpoint after a short system prompt is still useful in a long request.
+            found = auto_sessions.find_best(store, ids, keys, self.model, 1, entries,
+                                            int(getattr(self.engine, "max_context", 0) or 0))
         except OSError:
             return 0
         if found is None:
@@ -4037,7 +4062,9 @@ class Service:
         except (ValueError, EngineDied, EngineSilent, OSError) as e:
             self.auto_log(f"auto slot restore skipped ({session}): {e}")
             return 0
-        n = int(meta.get("ntokens") or 0)
+        lengths = [length for length, _ in auto_sessions.entry_pairs(meta) if 0 < length <= len(ids)]
+        hashes = auto_sessions.prefix_hashes(ids, lengths)
+        n = max((length for length, sha in auto_sessions.entry_pairs(meta) if hashes.get(length) == sha), default=0)
         # Honest wording.  The engine's own ms covers its whole answer: the already-held
         # short-circuit (session_file_held, engine 57d503b3) reads the file's head only
         # (~860 KB for a 180K conversation) and answers in milliseconds, while a real
@@ -4046,10 +4073,10 @@ class Service:
         # the console - and the short-circuit looked like it had never shipped.  500 ms
         # separates the two cleanly.
         if r["ms"] < 500:
-            self.auto_log(f"auto slot held by the engine: {session} ({r.get('tokens')} tokens, {n} prefix, "
+            self.auto_log(f"auto slot held by the engine: {session} ({r.get('tokens')} tokens, {n} candidate prefix, "
                           f"{r['ms']:.1f} ms, nothing read)")
         else:
-            self.auto_log(f"auto slot restored: {session} ({r.get('tokens')} tokens, {n} prefix, {r['ms']:.0f} ms)")
+            self.auto_log(f"auto slot restored: {session} ({r.get('tokens')} tokens, {n} candidate prefix, {r['ms']:.0f} ms)")
         return n
 
     def auto_idle_save(self) -> None:

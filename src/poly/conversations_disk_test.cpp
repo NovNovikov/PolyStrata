@@ -406,6 +406,133 @@ int main() {
         check(files_in(dir) == 0, "the file of another engine is taken away");
     }
 
+    // Three requested semantic anchors plus at most two service states survive a moving anchor and SAVE.
+    {
+        const auto own = dir / "semantic";
+        std::filesystem::create_directories(own);
+        CacheOptions o = options(own);
+        o.checkpoints = 6;
+        Fake e;
+        Conversations<Fake> kept(e, o);
+        auto prompt = text(77, 1000);
+        const auto read = [&](const std::vector<int32_t>& ids, const std::vector<int64_t>& anchors) {
+            const int64_t from = kept.resume(ids, &anchors);
+            std::vector<std::pair<int64_t, uint8_t*>> due;
+            for (int64_t i = from; i < (int64_t) ids.size();) {
+                const bool last = i + 1 == (int64_t) ids.size();
+                const int64_t n = last ? 1 : std::min<int64_t>(137, (int64_t) ids.size() - i - 1);
+                kept.before(i, last);
+                kept.inside(i, n, due);
+                int64_t done = 0;
+                for (const auto& d : due) {
+                    e.eval(ids.data() + i + done, d.first - done);
+                    done = d.first;
+                    if (d.second) e.save_state(d.second);
+                }
+                e.eval(ids.data() + i + done, n - done);
+                kept.read(ids.data() + i, n);
+                i += n;
+            }
+            kept.prompt_was((int64_t) ids.size());
+            check(e.holds(ids), "semantic reread leaves the correct state");
+            return from;
+        };
+        const std::vector<int64_t> first = {100, 400, 700};
+        check(read(prompt, first) == 0, "semantic first request starts empty");
+        size_t bytes = 0;
+        bool published = false;
+        std::vector<int64_t> positions;
+        check(kept.snapshot(own, "first.bin", {}, bytes, published, nullptr, &positions) ==
+                  Conversations<Fake>::SOut::saved,
+              "semantic first session saves");
+        check(positions == std::vector<int64_t>({100, 400, 700, 999, 1000}),
+              "file records three semantic points and two service points");
+        const auto first_head = strata::poly::SessionFile::read_head(own / "first.bin");
+        check(first_head && first_head->mark_pos == positions, "reported positions match saved file");
+
+        const auto more = text(78, 200);
+        prompt.insert(prompt.end(), more.begin(), more.end());
+        const std::vector<int64_t> moved = {100, 500, 900};
+        check(read(prompt, moved) == 400, "a missing historical anchor replays from an existing checkpoint");
+        check(kept.snapshot(own, "moved.bin", {}, bytes, published, nullptr, &positions) ==
+                  Conversations<Fake>::SOut::saved,
+              "semantic continued session saves");
+        check(positions == std::vector<int64_t>({100, 500, 900, 1199, 1200}),
+              "continued file replaces old points and has at most five");
+        const auto moved_head = strata::poly::SessionFile::read_head(own / "moved.bin");
+        check(moved_head && moved_head->mark_pos == positions, "continued file contains exactly reported points");
+        Fake cold;
+        Conversations<Fake> restored(cold, options(dir));
+        std::string err;
+        int64_t tokens = 0;
+        size_t rbytes = 0;
+        bool touched = false;
+        check(restored.sideload(own / "moved.bin", 0, err, tokens, rbytes, touched) ==
+                  Conversations<Fake>::SLoad::ok && cold.holds(prompt),
+              "a fresh engine restores the saved state bit for bit");
+        auto fork = prompt;
+        fork[600] ^= 1;
+        check(restored.resume(fork, &moved) == 500, "a branch reuses the last matching real checkpoint");
+        std::filesystem::remove_all(own);
+    }
+
+    // Extra service states may exceed the in-memory limit; none may evict a requested anchor.
+    {
+        const auto own = dir / "semantic-retention";
+        std::filesystem::create_directories(own);
+        CacheOptions o = options(own);
+        o.checkpoints = 6;
+        Fake e;
+        Conversations<Fake> kept(e, o);
+        const auto ids = text(79, 1200);
+        const std::vector<int64_t> anchors = {100, 400, 700};
+        check(kept.resume(ids, &anchors) == 0, "retention test starts empty");
+        for (int64_t i = 0; i < (int64_t) ids.size(); ++i) {
+            const bool extra = i == 750 || i == 800 || i == 850 || i == 900 || i == 950;
+            kept.before(i, extra || i + 1 == (int64_t) ids.size());
+            e.eval(ids.data() + i, 1);
+            kept.read(ids.data() + i, 1);
+        }
+        kept.prompt_was((int64_t) ids.size());
+        size_t bytes = 0;
+        bool published = false;
+        std::vector<int64_t> positions;
+        check(kept.snapshot(own, "retained.bin", {}, bytes, published, nullptr, &positions) ==
+                  Conversations<Fake>::SOut::saved,
+              "session with excess service states saves");
+        check(positions == std::vector<int64_t>({100, 400, 700, 1199, 1200}),
+              "retention keeps all anchors and excludes stale states");
+        std::filesystem::remove_all(own);
+    }
+
+    // A user limit too small for the requested anchors must not publish a misleading file.
+    {
+        const auto own = dir / "semantic-too-few";
+        std::filesystem::create_directories(own);
+        CacheOptions o = options(own);
+        o.checkpoints = 2;
+        Fake e;
+        Conversations<Fake> kept(e, o);
+        const auto ids = text(80, 1000);
+        const std::vector<int64_t> anchors = {100, 400, 700};
+        kept.resume(ids, &anchors);
+        for (int64_t i = 0; i < (int64_t) ids.size(); ++i) {
+            kept.before(i, i + 1 == (int64_t) ids.size());
+            e.eval(ids.data() + i, 1);
+            kept.read(ids.data() + i, 1);
+        }
+        kept.prompt_was((int64_t) ids.size());
+        size_t bytes = 0;
+        bool published = false;
+        const char* flaw = nullptr;
+        check(kept.snapshot(own, "missing.bin", {}, bytes, published, &flaw) ==
+                  Conversations<Fake>::SOut::checkpoint,
+              "missing semantic checkpoint is refused");
+        check(flaw && !published && !std::filesystem::exists(own / "missing.bin"),
+              "missing semantic checkpoint cannot publish a false session");
+        std::filesystem::remove_all(own);
+    }
+
     // SAVE <path>: the whole conversation to a file the server names, rows to the engine's end and the state
     // there; a RESTORE of it in a fresh engine holds the conversation bit for bit and goes on from it.
     {
