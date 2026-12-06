@@ -37,9 +37,10 @@ inline void clear_semantic_checkpoints(std::vector<int64_t>& anchors, int64_t& s
     semantic_tail = -1;
 }
 
-// A reused message tail can become required for the new request without being recaptured.
-inline bool discard_replaced_tail(int64_t length, int64_t previous_tail, const std::vector<int64_t>& anchors) {
-    return previous_tail >= 0 && length == previous_tail &&
+// A reused message tail can be explicitly pinned or become a semantic anchor without being recaptured.
+inline bool discard_replaced_tail(int64_t length, int64_t previous_tail, bool pinned,
+                                  const std::vector<int64_t>& anchors) {
+    return !pinned && previous_tail >= 0 && length == previous_tail &&
            !std::binary_search(anchors.begin(), anchors.end(), length);
 }
 
