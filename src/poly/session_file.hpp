@@ -22,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -308,24 +309,28 @@ public:
             if (!ok) break;
             ok = put(f, (uint64_t) pos) && put(f, (uint64_t) part.bytes);
             if (!ok) break;
-            const long at = std::ftell(f);
+            const int64_t at = tell(f);
+            if (at < 0) { fail = "the file position could not be read"; ok = false; break; }
             ok = put(f, (uint64_t) 0);
             if (!ok) break;
             packer.reset();
             if (!stream(part)) { ok = false; break; }
             ok = patch(f, at, packer.written());
+            if (!ok) fail = "the packed size could not be written at its file position";
         }
         for (const auto& r : rows) {
             if (!ok) break;
             ok = put(f, (uint64_t) r.first) && put(f, (uint64_t) r.count) && put(f, (uint64_t) r.keep) &&
                  put(f, (uint64_t) r.part.bytes);
             if (!ok) break;
-            const long at = std::ftell(f);
+            const int64_t at = tell(f);
+            if (at < 0) { fail = "the file position could not be read"; ok = false; break; }
             ok = put(f, (uint64_t) 0);
             if (!ok) break;
             packer.reset();
             if (!stream(r.part)) { ok = false; break; }
             ok = patch(f, at, packer.written());
+            if (!ok) fail = "the packed size could not be written at its file position";
         }
         if (ok && say && done < total) say(done, total);
         if (ok) {
@@ -451,7 +456,11 @@ public:
             Raw r;
             ok = read_raw(f, open.version, true, r) && r.span <= room;
             if (!ok) break;
-            if (!i) h.rows_at = (uint64_t) std::ftell(f) - r.header;   // where the rows' records start
+            if (!i) {
+                const int64_t pos = tell(f);
+                if (pos < 0 || (uint64_t) pos < r.header) { ok = false; break; }
+                h.rows_at = (uint64_t) pos - r.header;
+            }
             room -= r.span;
             h.payload += r.bytes;
             h.max_record = std::max(h.max_record, r.bytes);
@@ -663,7 +672,9 @@ public:
         if (marks_only) {
             // The rows are not wanted now: the file is not walked into them, and where they begin is where the
             // file stands.  The rows' bytes are then read once, when the conversation takes the engine.
-            head.rows_at = (uint64_t) std::ftell(f);
+            const int64_t pos = tell(f);
+            if (pos < 0) ok = false;
+            else head.rows_at = (uint64_t) pos;
             std::fclose(f);
             return ok;
         }
@@ -682,7 +693,11 @@ public:
             head.payload += raw.bytes;
             head.max_record = std::max(head.max_record, raw.bytes);
             head.rows_last = (int64_t) (raw.first + raw.keep);
-            if (!i) head.rows_at = (uint64_t) std::ftell(f) - raw.header;   // where the rows' records start
+            if (!i) {
+                const int64_t pos = tell(f);
+                if (pos < 0 || (uint64_t) pos < raw.header) { ok = false; break; }
+                head.rows_at = (uint64_t) pos - raw.header;
+            }
             packed.assign((size_t) raw.packed, 0);
             if (raw.packed && PA_FREAD(packed.data(), 1, (size_t) raw.packed, f) != (size_t) raw.packed) {
                 ok = false;
@@ -709,7 +724,7 @@ public:
         f = std::fopen(path.c_str(), "rb");
 #endif
         if (!f) return false;
-        if (std::fseek(f, (long) at, SEEK_SET) != 0) {
+        if (!seek(f, at, SEEK_SET)) {
             std::fclose(f);
             return false;
         }
@@ -869,7 +884,7 @@ private:
     static bool read_payload(FILE* f, uint32_t version, uint8_t* dst, uint64_t bytes, uint64_t packed) {
         if (version == kVersion) {
             if (!bytes) return true;
-            if (!dst) return std::fseek(f, (long) bytes, SEEK_CUR) == 0;
+            if (!dst) return seek(f, bytes, SEEK_CUR);
             return PA_FREAD(dst, 1, (size_t) bytes, f) == (size_t) bytes;
         }
         // The packed bytes come in blocks and the decode runs out of the block, not out of the file: a read for
@@ -912,11 +927,20 @@ private:
             if (h <= buf.size() && more((size_t) h)) {
                 if (dst) PA_MEMCPY(dst + (bytes - left), buf.data() + pos, (size_t) h);
                 pos += (size_t) h;
-            } else if (dst) {   // a literal longer than the block: it comes straight from the file
-                if (PA_FREAD(dst + (bytes - left), 1, (size_t) h, f) != (size_t) h) return false;
-                read += h;
-            } else if (std::fseek(f, (long) h, SEEK_CUR) != 0) {
-                return false;
+            } else {   // a literal longer than the block: consume the prefetched bytes first
+                if (h <= buf.size()) return false;  // a truncated literal, not a long one
+                const size_t buffered = (size_t) std::min<uint64_t>(end - pos, h);
+                if (dst && buffered) PA_MEMCPY(dst + (bytes - left), buf.data() + pos, buffered);
+                pos += buffered;
+                const uint64_t remaining = h - buffered;
+                if (remaining > packed - read) return false;
+                if (dst) {
+                    if (PA_FREAD(dst + (bytes - left) + buffered, 1, (size_t) remaining, f) != (size_t) remaining)
+                        return false;
+                } else if (!seek(f, remaining, SEEK_CUR)) {
+                    return false;
+                }
+                read += remaining;
             }
             left -= h;
         }
@@ -930,10 +954,28 @@ private:
 
     // Fills in a record's packed size, which is only known once the payload is written.  The file is a
     // temporary one until it is renamed, so a seek back is safe.
-    static bool patch(FILE* f, long at, uint64_t packed) {
-        if (std::fseek(f, at, SEEK_SET) != 0) return false;
+    static int64_t tell(FILE* f) {
+#if defined(_WIN32)
+        return _ftelli64(f);
+#else
+        return (int64_t) ::ftello(f);
+#endif
+    }
+
+    static bool seek(FILE* f, uint64_t at, int origin) {
+        if (at > (uint64_t) (std::numeric_limits<int64_t>::max)()) return false;
+#if defined(_WIN32)
+        return _fseeki64(f, (int64_t) at, origin) == 0;
+#else
+        if (at > (uint64_t) (std::numeric_limits<off_t>::max)()) return false;
+        return ::fseeko(f, (off_t) at, origin) == 0;
+#endif
+    }
+
+    static bool patch(FILE* f, int64_t at, uint64_t packed) {
+        if (at < 0 || !seek(f, (uint64_t) at, SEEK_SET)) return false;
         if (PA_FWRITE(&packed, sizeof packed, 1, f) != 1) return false;
-        return std::fseek(f, 0, SEEK_END) == 0;
+        return seek(f, 0, SEEK_END);
     }
 
     template<class T>

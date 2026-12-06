@@ -315,6 +315,8 @@ public:
             std::fprintf(o_.log, "strata-poly: session saved %s: %lld tokens, %zu marks, %zu bytes to %s\n",
                          ok ? "done" : st.dir_flush_unsupported ? "done without the folder's flush" : "refused",
                          (long long) end, s.marks.size(), st.bytes, name.c_str());
+            if (!ok) std::fprintf(o_.log, "strata-poly: session save failure: %s\n",
+                                  st.fail ? st.fail : "file creation or header write failed");
             std::fprintf(o_.log,
                          "strata-poly: conversation cache: parked=%zu bytes=%zu evictions=%zu\n",
                          h.count, h.bytes, evictions_);
@@ -865,7 +867,8 @@ private:
                 s.held = false;
                 return true;
             }
-            if (o_.log) std::fprintf(o_.log, "strata-poly: session file %s could not be written\n", name.c_str());
+            if (o_.log) std::fprintf(o_.log, "strata-poly: session file %s could not be written: %s\n",
+                                     name.c_str(), st.fail ? st.fail : "file creation or header write failed");
             return false;   // as when the host memory does not fit: the caller forgets the conversation
         }
         if (!fit(0, keep)) return false;

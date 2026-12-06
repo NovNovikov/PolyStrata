@@ -130,6 +130,8 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   add_test(NAME glm_conversations_test COMMAND glm_conversations_test)
   add_executable(glm_conversations_disk_test src/poly/conversations_disk_test.cpp src/poly/spill.cpp)
   add_test(NAME glm_conversations_disk_test COMMAND glm_conversations_disk_test)
+  # Manual: writes and reads over 2 GiB to exercise Windows file offsets.
+  add_executable(poly_session_large_file_test src/poly/session_large_file_test.cpp)
   add_executable(poly_no_disk_test src/poly/no_disk_test.cpp)
   target_include_directories(poly_no_disk_test PRIVATE include)
   add_test(NAME poly_no_disk_test COMMAND poly_no_disk_test)
