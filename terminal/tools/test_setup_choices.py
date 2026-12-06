@@ -126,6 +126,16 @@ class GgufDirShards(unittest.TestCase):
         self.assertEqual(self.shards(names + other), names)           # the one with the size in its name
         self.assertEqual(self.shards(other, model="Q2_0"), other)
 
+    def test_not_another_familys_shards_for_a_family_with_its_own_sizes(self):
+        # Swift 1.5's IQ3_S shards in the folder are not Inkling 2's IQ3_S (one file of its own name): taking them failed later on
+        # Inkling's pinned SHA-256 table with a KeyError on the Swift file name
+        swift = ["Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+                 "Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf"]
+        self.assertEqual(self.shards(swift, "inkling", "IQ3_S"), ["Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"])
+        self.assertEqual(self.shards(swift + ["Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"], "inkling", "IQ3_S"),
+                         ["Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"])
+        self.assertEqual(self.shards(swift, "swift", "IQ3_S"), swift)            # its own family still finds them
+
     def test_nothing_recognisable_keeps_the_published_names(self):
         want = ["Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
                 "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf"]
@@ -659,9 +669,13 @@ class DesktopReserveTip(unittest.TestCase):
 
     def test_desktop_detection(self):
         with mock.patch.object(setup.sys, "platform", "linux"):
-            self.assertTrue(setup.linux_desktop({"WAYLAND_DISPLAY": "wayland-0"}))
-            self.assertTrue(setup.linux_desktop({"DISPLAY": ":0"}))
-            self.assertFalse(setup.linux_desktop({}))                 # a headless box / ssh
+            native = "6.8.0-149-generic"
+            self.assertTrue(setup.linux_desktop({"WAYLAND_DISPLAY": "wayland-0"}, native))
+            self.assertTrue(setup.linux_desktop({"DISPLAY": ":0"}, native))
+            self.assertFalse(setup.linux_desktop({}, native))         # a headless box / ssh
+            # WSLg sets DISPLAY, but the desktop is Windows' (#560 #516 do not happen there)
+            self.assertFalse(setup.linux_desktop({"DISPLAY": ":0"}, "6.6.87.2-microsoft-standard-WSL2"))
+            self.assertFalse(setup.linux_desktop({"DISPLAY": ":0", "WSL_DISTRO_NAME": "Ubuntu"}, native))
         with mock.patch.object(setup.sys, "platform", "win32"):
             self.assertFalse(setup.linux_desktop({"DISPLAY": ":0"}))  # Windows counts the desktop itself (#497)
 

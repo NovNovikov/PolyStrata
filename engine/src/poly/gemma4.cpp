@@ -31,6 +31,7 @@ void Gemma4::begin_pass() {
 }
 
 void Gemma4::load_geometry() {
+    check_tu_abi("gemma4");
     // --draft-model is a model of its own here, not a file of this one with a block in it, which is what
     // load_shape() would look for
     std::unique_ptr<Shards> other = std::move(dg_);
@@ -865,6 +866,7 @@ void Gemma4::layer_tail(Layer&, int il, int n) {
 void Gemma4::shift_rows(ptrdiff_t by) {
     Engine::shift_rows(by);
     mlp_ += by * n_embd_;
+    rin_ += by * n_embd_;
 }
 
 void Gemma4::output_rows(int first, int rows, float* h) {

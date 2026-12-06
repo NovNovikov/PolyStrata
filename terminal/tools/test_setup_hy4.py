@@ -78,12 +78,13 @@ class Table(unittest.TestCase):
         self.assertNotIn("hy4-flash", setup.FAMILIES)
         self.assertNotIn("hy4-flash", setup.OWN_PATH_FAMILIES)
 
-    def test_an_8_gib_card_with_64_gib_is_offered_sq_64_with_ssd_reads_at_128k(self):
-        # HY4-CUDA: SQ-64 (56 GB of experts) + the 5.7 GB of host KV do not fit the 58 GB usable of a 64 GiB PC: about 3.0 GB are read from the SSD.  There is no SQ-32 any more
-        # (owner, 2026-11-20): SQ-64 stays the recommendation, still at 128K, with the "may run slower" words; Hy4-Flash is not hidden
+    def test_an_8_gib_card_with_64_gib_is_offered_sq_64_at_128k(self):
+        # The Strata project's 0.2.20 planner (4 tiers) fits SQ-64 on an 8 GiB card with 64 GiB at 128K in memory: 1.44 GB of experts in VRAM,
+        # 54.6 GB in RAM, none from the SSD (0.2.19 read about 3.0 GB from the SSD there).  There is no SQ-32 any more (owner, 2026-11-20):
+        # SQ-64 stays the recommendation; Hy4-Flash is not hidden
         lines = dict(setup.hy4_menu_lines(8, 64, False, 131072, True))
         self.assertEqual([b for b, t in setup.hy4_menu_lines(8, 64, False, 131072, True) if "(recommended)" in t], ["SQ-64"])
-        self.assertIn("a few experts are read from the SSD", lines["SQ-64"])
+        self.assertIn("fits in memory", lines["SQ-64"])
         self.assertNotIn("SQ-32", lines)
         self.assertEqual([b for b, t in setup.hy4_menu_lines(12, 64, False, 131072, True) if "(recommended)" in t], ["SQ-64"])
 
@@ -393,7 +394,8 @@ class Defaults0218(unittest.TestCase):
                 mock.patch.object(setup, "engine_step", return_value=(None, root / "engine", {"component": "missing"}, [], gpu, "none")), \
                 mock.patch.object(setup, "data_folder_for", return_value=(root / "data", None)), mock.patch.object(setup, "hy4_tokenizer_dir", return_value=root / "tok"), \
                 mock.patch.object(setup, "write_setup_config", lambda path, cfg, *x, **k: written.update(cfg)), mock.patch.object(setup, "write_run_script", return_value=Path("run.cmd")), \
-                mock.patch.object(setup, "explicit_args", return_value=[]), mock.patch.object(setup, "pip_cuda_libs", create=True):
+                mock.patch.object(setup, "explicit_args", return_value=[]), mock.patch.object(setup, "pip_cuda_libs", create=True), \
+                mock.patch.dict(setup.SHAPE_ENGINE, clear=True):
             setup.install_hy4_flash(a, "hy4-flash", gpu, False, False, None, False, 8095, 64.0, None)
         return written, lines, root
 
@@ -405,8 +407,8 @@ class Defaults0218(unittest.TestCase):
         self.assertEqual(cfg["drafting"], "dfly2")
         self.assertEqual(cfg["arch"], "hy4flash")
         self.assertEqual(cfg["exe"], "component:strata-hy4")
-        self.assertEqual(args[args.index("--vram-experts-gb") + 1], "0.60")               # 12 GiB: the KV state (5.5 GB at 128K) is pinned host memory, so the card keeps the author's 5.08 GB of experts
-        self.assertEqual(args[args.index("--ram-experts-gb") + 1], "55.44")
+        self.assertEqual(args[args.index("--vram-experts-gb") + 1], "5.22")               # 12 GiB at 128K (the 0.2.20 planner): 5.22 GB of experts in VRAM
+        self.assertEqual(args[args.index("--ram-experts-gb") + 1], "50.82")
         self.assertTrue(any(l.startswith("images: on") for l in lines), lines)
 
     def test_vision_no_leaves_the_shard_and_the_option_out(self):
@@ -426,8 +428,8 @@ class Defaults0218(unittest.TestCase):
     def test_the_planned_placement_on_an_8_gib_card_is_written_at_128k(self):
         cfg, _lines, _ = self.install(vram=8.0)                                          # the engine lanes deal with a cache that does not fit the card
         args = cfg["args"]
-        self.assertEqual(args[args.index("--vram-experts-gb") + 1], "0.31")
-        self.assertEqual(args[args.index("--ram-experts-gb") + 1], "52.30")        # 8 GiB + 64 GiB, SQ-64: 3.0 GB of its experts are read from the SSD (the planner recommends SQ-64 there: there is no SQ-32)
+        self.assertEqual(args[args.index("--vram-experts-gb") + 1], "1.44")
+        self.assertEqual(args[args.index("--ram-experts-gb") + 1], "54.60")        # 8 GiB + 64 GiB, SQ-64: the 0.2.20 planner holds all of it in VRAM and RAM (there is no SQ-32)
 
 
 class Catalog(unittest.TestCase):
@@ -454,7 +456,7 @@ class Catalog(unittest.TestCase):
         self.assertTrue(by["SQ-64"]["images"])
         self.assertEqual({k: by[k]["on_this_pc"] for k in by}, {"SQ-64": "fits", "SQ-96": "may run slower", "SQ-128": "may run slower"})
         self.assertEqual([k for k in by if by[k]["hy4"]["recommended"]], ["SQ-64"])
-        self.assertEqual(by["SQ-64"]["hy4"]["placement"], {"vram_gb": 0.6, "ram_gb": 55.44, "ssd_gb": 0.0})            # at 128K the engine keeps the KV state in pinned host memory on a 12 GiB card (HY4-CUDA)
+        self.assertEqual(by["SQ-64"]["hy4"]["placement"], {"vram_gb": 5.22, "ram_gb": 50.82, "ssd_gb": 0.0})            # at 128K on 12 GiB (the 0.2.20 planner): 5.22 GB of experts in VRAM
         self.assertIsNone(by["SQ-64"]["gpu_options"])
 
     def test_unified_memory(self):
@@ -580,6 +582,7 @@ class MacHy4Flash(unittest.TestCase):
                     mock.patch.object(setup, "write_setup_config", lambda path, cfg, *x, **k: written.update(cfg)),
                     mock.patch.object(setup, "write_run_script", return_value=Path("run.sh")),
                     mock.patch.object(setup, "explicit_args", return_value=[]),
+                    mock.patch.dict(setup.SHAPE_ENGINE, clear=True),
                 ):
                     stack.enter_context(cm)
                 rc = setup.main()
@@ -590,6 +593,7 @@ class MacHy4Flash(unittest.TestCase):
             self.assertEqual(written["drafting"], "dfly2")
             self.assertIn("--max-context", written["args"])
             self.assertEqual(written["args"][written["args"].index("--max-context") + 1], "131072")
+            self.assertEqual(written["args"][written["args"].index("--session-reuse") + 1], "1")
             self.assertIn("--vision", written["args"])
             self.assertNotIn("--vram-experts-gb", written["args"])
             self.assertNotIn("--ram-experts-gb", written["args"])

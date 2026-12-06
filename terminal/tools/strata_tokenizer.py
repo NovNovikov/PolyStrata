@@ -147,7 +147,10 @@ QWEN2_PATTERN = (
 LAGUNA_SEQUENCE = (r"[^\n]+|[\n]+", QWEN2_PATTERN)
 
 # The `inkling2` pre-tokenizer (Thinking Machines' Inkling 2), llama.cpp's LLAMA_VOCAB_PRE_TYPE_GPT4O: a word with
-# its capitals first or its small letters first, an English contraction kept on it, digits three at a time.
+# its capitals first or its small letters first, an English contraction kept on it, digits three at a time.  With
+# ignore_merges, as the model's tokenizer.json sets it (Hugging Face's tokenizers are the reference): a piece that is a
+# token is that token.  llama.cpp 29b52d398b does not set it for this name, and writes "kwargs" (one token that no
+# chain of merges reaches) as three tokens.
 GPT4O_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -160,10 +163,12 @@ GPT4O_PATTERN = (
 
 PRE_PATTERNS = {"glm4": GLM4_PATTERN, "glm5": GLM4_PATTERN,   # every other name: QWEN35_PATTERN, as before
                 "gemma4": GEMMA4_PATTERN, "lfm2": GLM4_PATTERN, "kolibri1": QWEN2_PATTERN,
-                "qwen2": QWEN2_PATTERN, "inkling2": GPT4O_PATTERN}
+                "qwen2": QWEN2_PATTERN, "qwen4": QWEN35_PATTERN, "inkling2": GPT4O_PATTERN}
 PRE_SEQUENCES = {"joyai-llm": DEEPSEEK3_SEQUENCE, "deepseek-v3": DEEPSEEK3_SEQUENCE, "flint": FLINT_SEQUENCE,
                  "laguna": LAGUNA_SEQUENCE}
-IGNORE_MERGES = ("glm4", "glm5", "lfm2")
+# Qwen4 (Qwen4-35B-A3B, llama.cpp PR #33626): QWEN35_PATTERN with ignore_merges=True (tiktoken-encoded vocabulary
+# where ~201 entries cannot be reached via BPE merge chains alone).
+IGNORE_MERGES = ("glm4", "glm5", "lfm2", "inkling2", "qwen4")
 RAW = ("gemma4",)                      # vocabularies of UTF-8 pieces
 MODELS = {"gpt2": None, "gemma4": "gemma4"}   # tokenizer.ggml.model -> the pre-tokenizer it implies, if any
 
@@ -206,11 +211,13 @@ class UnknownPreTokenizer(ValueError):
 
 
 def pre_tokenizer_kind(pre) -> str | None:
-    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen2", "deepseek3", or
+    """The splitting rule `pre` (the GGUF's tokenizer.ggml.pre, or a pack's tokenizer.json "pre") stands for: "qwen35", "qwen4", "qwen2", "deepseek3", "poly", or
     None for a type this file does not know.  An empty or missing value is the qwen35 default, as it always was."""
     p = "qwen35" if pre is None or pre == "" else str(pre)
     if p == "qwen35":
         return "qwen35"
+    if p == "qwen4":
+        return "qwen4"
     if p == "qwen2":
         return "qwen2"
     if p.startswith("deepseek"):
@@ -327,8 +334,11 @@ class Tokenizer:
         for t, i in vocab.items():
             tokens[i] = t
         # a vocabulary whose pieces can hold a newline keeps its merges as JSON
-        merges = json.loads((path / "merges.json").read_text(encoding="utf-8")) if (path / "merges.json").exists() \
-            else (path / "merges.txt").read_text(encoding="utf-8").split("\n")
+        if (path / "merges.json").exists():
+            merges = json.loads((path / "merges.json").read_text(encoding="utf-8"))
+        else:
+            raw_merges = (path / "merges.txt").read_text(encoding="utf-8")
+            merges = raw_merges.split("\n") if raw_merges else []
         types = json.loads((path / "token_type.json").read_text())
         # the pre-tokenizer's name and the GGUF's special ids (a directory from before they mattered has neither)
         meta = json.loads((path / "tokenizer.json").read_text(encoding="utf-8")) \
@@ -464,8 +474,9 @@ class Tokenizer:
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                if self.ignore_merges and mapped in self.ids:
-                    got = [self.ids[mapped]]
+                direct_id = self.ids.get(mapped) if self.ignore_merges else None
+                if direct_id is not None and (not self.token_types or self.token_types[direct_id] not in (3, 4, 5)):
+                    got = [direct_id]
                 else:
                     got = []
                     for tok in self._bpe(mapped):
@@ -639,6 +650,10 @@ class PromptEncoder:
         plain = tuple(sorted(plain))
         with self.lock:
             entries = self.entries                      # replaced, never changed in place
+        for e in entries:
+            if text == e[0] and plain == e[1]:
+                self.last_reused = len(text)
+                return list(e[2])
         margin = self.tok.max_special_len - 1
         src, cut_k = None, -1
         for e in entries:
@@ -663,6 +678,39 @@ class PromptEncoder:
         # every rendered prompt starts with the template's header, so sharing a special boundary does not make two
         # prompts one conversation: only the entry whose text is mostly reused is replaced
         old = src if src is not None and 2 * src[3][cut_k] > len(src[0]) else None
+        with self.lock:
+            self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
+        return list(ids)
+
+    def encode_known_prefix(self, text: str, shared_chars: int, plain=(), store: bool = True) -> list[int]:
+        """Encode `text` reusing an entry known to share at least `shared_chars` characters and plain spans."""
+        plain = tuple(sorted(plain))
+        with self.lock:
+            entries = self.entries
+        for e in entries:
+            if text == e[0] and plain == e[1]:
+                self.last_reused = len(text)
+                return list(e[2])
+        margin = self.tok.max_special_len - 1
+        src, cut_k = None, -1
+        for e in entries:
+            if len(e[0]) >= shared_chars and e[0][:shared_chars] == text[:shared_chars]:
+                same = plain_agree_until(e[1], plain, shared_chars)
+                k = bisect.bisect_right(e[3], same - margin) - 1
+                if k >= 0 and (src is None or e[3][k] > src[3][cut_k]):
+                    src, cut_k = e, k
+        if src is None:
+            return self.encode(text, plain, store=store)
+        c, n = src[3][cut_k], src[4][cut_k]
+        rest = tuple((max(x - c, 0), y - c) for x, y in plain if y > c)
+        tail, marks = self.tok.encode_marked(text[c:], parse_special=True, plain=rest)
+        ids = src[2][:n] + tail
+        ends = src[3][:cut_k + 1] + [c + m[0] for m in marks]
+        counts = src[4][:cut_k + 1] + [n + m[1] for m in marks]
+        self.last_reused = c
+        if not store:
+            return ids
+        old = src if 2 * src[3][cut_k] > len(src[0]) else None
         with self.lock:
             self.entries = [(text, plain, ids, ends, counts)] + [e for e in self.entries if e is not old][:self.keep - 1]
         return list(ids)
@@ -693,6 +741,10 @@ def extract(gguf_path, out_dir) -> dict:
         "pre_pattern_source": "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GEMMA4)" if tk.raw
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM)"
                               if tk.pre_sequence
+                              else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_GPT4O), with tokenizer.json's "
+                              "ignore_merges" if tk.pre_pattern == GPT4O_PATTERN
+                              else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN35, ignore_merges)"
+                              if tk.pre == "qwen4"
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_CHATGLM4)" if tk.ignore_merges
                               else "llama.cpp src/llama-vocab.cpp (LLAMA_VOCAB_PRE_TYPE_QWEN2)"
                               if tk.pre_pattern == QWEN2_PATTERN

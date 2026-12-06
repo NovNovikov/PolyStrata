@@ -69,14 +69,19 @@ UD_SHARDS = {
 # Smaller architectures use strata-poly, not the fixed Qwen3.8 Metal window.
 # Keep their files, revisions, sizes and checksums in setup.py's single catalog.
 # The native port is opt-in through --family; the existing Qwen3.8 defaults stay unchanged.
-MAC_POLY_FAMILIES = tuple(f for f, d in S.FAMILIES.items() if d.get("engine") == "poly")
+def _shared_families() -> dict:
+    return {**S.FAMILIES, **getattr(S, "QWEN4_FAMILIES", {})}
+
+
+MAC_POLY_FAMILIES = tuple(f for f, d in _shared_families().items() if d.get("engine") == "poly")
 
 
 def smaller_model_catalog() -> dict:
     """The small strata-poly families available in the shared installer."""
     catalog = {}
+    shared = _shared_families()
     for family in MAC_POLY_FAMILIES:
-        fam = S.FAMILIES[family]
+        fam = shared[family]
         catalog[family] = {
             "title": fam["title"],
             "engine": "strata-poly",
@@ -105,7 +110,7 @@ for _family in ("qwen", "swift", "coder", "unsloth", "nvfp4"):
 def model_catalog() -> dict:
     """All installer choices, keyed by family and then quantization (never quant alone)."""
     result = {}
-    for family, fam in {**S.FAMILIES, **S.OWN_PATH_FAMILIES}.items():
+    for family, fam in {**S.FAMILIES, **S.OWN_PATH_FAMILIES, **getattr(S, "QWEN4_FAMILIES", {})}.items():
         engine = "strata-q36" if family in S.OWN_PATH_FAMILIES else (
             "strata-poly" if fam.get("engine") == "poly" else "strata")
         models = fam["models"] if family in S.OWN_PATH_FAMILIES else S.family_models(family)
@@ -116,7 +121,7 @@ def model_catalog() -> dict:
 def model_shard_names(model: str, family: str | None = None) -> list[str]:
     """The chosen family's files in order (shard 1 first); ready packs use their manifest instead."""
     family = family or MAC_MODELS[model].get("family", "qwen")
-    fam = S.FAMILIES[family]
+    fam = _shared_families()[family]
     if family == "gyro":                                   # agentionai's one file (the n-gram table is inside it)
         return [S.model_file(fam, model, 1)]
     if fam.get("feed"):                                    # a model of the signed feed: its files as the feed names them
@@ -256,7 +261,7 @@ VISION_EXE = ROOT / "build-vision" / "bin" / "strata-vision"
 
 
 def build_vision(llama: Path) -> Path:
-    """strata-vision (terminal/tools/vision: Strata's own vision towers, no llama.cpp or ggml), with the towers' Metal
+    """strata-vision (terminal/tools/vision: the Strata project's own vision towers, no llama.cpp or ggml), with the towers' Metal
     kernels: --gpu reads the picture on the GPU, and without it the same program reads on the CPU."""
     stamp = ROOT / "build-vision" / "BUILD.json"
     src = source_digest()
@@ -418,7 +423,7 @@ def start(cfg_path: Path, port: int | None, open_browser: bool = True) -> int:
         S.refresh_draft_vocab(Path(cfg["args"][cfg["args"].index("--mtp") + 1]), cfg.get("draft_vocab", "cjk"))
     cmd = [sys.executable, str(ROOT.parent / "terminal" / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
            "--port", str(port or cfg.get("port", 8080))]
-    if open_browser and cfg.get("open_browser") is not False:
+    if open_browser and cfg.get("open_browser") is True:     # only after --browser: the Monitor page
         cmd.append("--open")
     S.say()
     S.say(f"  Starting {cfg.get('model_name', 'the model')} on Metal: the engine maps the model file and is ready in about "
@@ -429,52 +434,64 @@ def start(cfg_path: Path, port: int | None, open_browser: bool = True) -> int:
 
 def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     """Shared GGUF catalog and server, with native strata-poly Metal kernels."""
-    fam = S.FAMILIES[a.family]
+    fam = _shared_families()[a.family]
     sizes = S.family_models(a.family)
-    if a.model and a.model not in sizes:
-        S.fail(f"{fam['title']} has no {a.model} file", "choose one of: " + ", ".join(sizes))
-    # Unified memory is shared by the mapped weights, GPU buffers and macOS.
-    # Prefer a smaller download; do not apply the discrete-VRAM sizing rule.  A family that names the sizes run on a
-    # Mac ("mac_measured", largest first) gets the first of them that fits this Mac's memory.
-    measured = fam.get("mac_measured") or ()
-    fits = lambda m: sizes[m]["download_gb"] + OVERHEAD_GB <= info["ram_gb"] * GIB_GB   # noqa: E731
-    smallest = min(sizes, key=lambda m: sizes[m]["download_gb"])
-    model = a.model or next((m for m in measured if m in sizes and fits(m)), smallest)
-    if not a.model and not a.yes:
-        names = list(sizes)
-        for i, m in enumerate(names, 1):
-            S.say(f"  {i}) {m}: {sizes[m]['download_gb']:.1f} GB"
-                  + (", not measured on a Mac" if measured and m not in measured else ""))
-        model = names[int(S.ask("Which size?", [str(i) for i in range(1, len(names)+1)],
-                                str(names.index(model)+1), a.yes))-1]
-    if measured and model not in measured:
-        S.warn(f"{model} has not been measured on a Mac ({' and '.join(measured)} have)")
-    d = sizes[model]
+    custom_shards = list(getattr(a, "_custom_shards", None) or ())
+    if custom_shards:
+        model = a.model or S.custom_gguf_tag(custom_shards, "custom")
+        d = sizes.get(model) or next(iter(sizes.values()))
+        size_gb = sum(f.stat().st_size for f in custom_shards if f.is_file()) / 1e9
+    else:
+        if a.model and a.model not in sizes:
+            S.fail(f"{fam['title']} has no {a.model} file", "choose one of: " + ", ".join(sizes))
+        # Unified memory is shared by the mapped weights, GPU buffers and macOS.
+        # Prefer a smaller download; do not apply the discrete-VRAM sizing rule.  A family that names the sizes run on a
+        # Mac ("mac_measured", largest first) gets the first of them that fits this Mac's memory.
+        measured = fam.get("mac_measured") or ()
+        fits = lambda m: sizes[m]["download_gb"] + OVERHEAD_GB <= info["ram_gb"] * GIB_GB   # noqa: E731
+        smallest = min(sizes, key=lambda m: sizes[m]["download_gb"])
+        model = a.model or next((m for m in measured if m in sizes and fits(m)), smallest)
+        if not a.model and not a.yes:
+            names = list(sizes)
+            for i, m in enumerate(names, 1):
+                S.say(f"  {i}) {m}: {sizes[m]['download_gb']:.1f} GB"
+                      + (", not measured on a Mac" if measured and m not in measured else ""))
+            model = names[int(S.ask("Which size?", [str(i) for i in range(1, len(names)+1)],
+                                    str(names.index(model)+1), a.yes))-1]
+        if measured and model not in measured:
+            S.warn(f"{model} has not been measured on a Mac ({' and '.join(measured)} have)")
+        d = sizes[model]
+        size_gb = d["download_gb"]
     S.warn("strata-poly on Metal is experimental: kernel parity checks pass; broader full-model validation is pending (docs/MAC.md)")
-    if d["download_gb"] + OVERHEAD_GB > info["ram_gb"] * GIB_GB:
+    if size_gb + OVERHEAD_GB > info["ram_gb"] * GIB_GB:
         S.warn("the model plus working memory may exceed this Mac's unified memory")
-    tag = fam["tag"] + model
+    custom_base = S.custom_gguf_tag(custom_shards, model) if custom_shards else None
+    tag = fam["tag"] + (custom_base or model)
     ctx = a.context or 8192
     if ctx <= 0:
         S.fail("--context must be positive")
-    vision = a.vision == "yes"
+    vision = a.vision in ("yes", "gpu", "cpu")
     # a family whose picture tower has no Metal kernels ("mac_vision_cpu") reads pictures on the CPU: yes, gpu and cpu
-    # all mean that, and with none of them it is asked, as on a PC (no by default)
+    # all mean that; otherwise yes and gpu run the Metal picture tower and cpu runs on the CPU.
     cpu_tower = bool(fam.get("vision") and fam.get("mac_vision_cpu"))
-    if cpu_tower:
-        if a.vision in ("yes", "gpu", "cpu"):
-            vision = True
-        elif a.vision is None:
-            vision = S.ask("Should the model also read pictures? (its image encoder, on the CPU: a few seconds a "
-                           "picture)", ["y", "n"], "n", a.yes) == "y"
-        if vision and a.vision == "gpu":
+    if fam.get("vision"):
+        if a.vision is None:
+            where = "on the CPU: a few seconds a picture" if cpu_tower else "on Metal"
+            vision = S.ask(f"Should the model also read pictures? (its image encoder, {where})",
+                           ["y", "n"], "n", a.yes) == "y"
+        if vision and cpu_tower and a.vision == "gpu":
             S.warn(f"{fam['title']}'s picture reader has no Metal kernels: it reads pictures on the CPU")
     if vision and not fam.get("vision"):
         S.fail(f"{fam['title']} has no image encoder")
+    vision_gpu = vision and not cpu_tower and a.vision != "cpu"
     models_root = Path(a.models_dir) if a.models_dir else data / "models"
-    folder = Path(a.gguf_dir) if a.gguf_dir else models_root / tag
-    files = [folder / S.model_file(fam, model, i) for i in range(1, S.model_shards(fam, model)+1)]
-    if a.gguf_dir and not a.update:
+    if custom_shards:
+        folder = custom_shards[0].parent
+        files = custom_shards
+    else:
+        folder = Path(a.gguf_dir) if a.gguf_dir else models_root / tag
+        files = [folder / S.model_file(fam, model, i) for i in range(1, S.model_shards(fam, model)+1)]
+    if (a.gguf_dir or custom_shards) and not a.update:
         for file in files:
             if not file.is_file():
                 S.fail(f"missing local model: {file}")
@@ -501,15 +518,79 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         return path
 
     S.step(5, f"{fam['title']} {model}")
+    cfg_path = config_path(tag)
+    previous = P.read_config(cfg_path)
+    if getattr(a, "no_draft", False) or getattr(a, "mtp", None) == "off":
+        draft_on = False
+    elif getattr(a, "mtp", None) == "on":
+        draft_on = True
+    else:
+        prev_args = previous.get("args")
+        draft_on = previous.get("mtp") is not False and not (
+            isinstance(prev_args, list) and "--no-draft" in prev_args)
+    par = getattr(a, "parallel", None)
+    eff_parallel = 1 if fam.get("one_request") else max(
+        1, par if par is not None else int(previous.get("parallel") or 1))
+    use_draft = draft_on and not (a.family == "inkling" and eff_parallel >= 2)
     base = d.get("hf", fam["hf"]).format(q=model)
-    for file in files:
-        asset(file, base + file.name)
+    if custom_shards:
+        for file in files:
+            S.ok(f"using custom GGUF: {file}")
+    else:
+        for file in files:
+            pin = fam["sha256"].get(file.name)
+            if (fam.get("arch") == "qwen4exp" and file.name.endswith("00002-of-00002.gguf")
+                    and pin is not None and not a.gguf_dir and not file.is_file()):
+                # Share the identical 11.52 GB IQ4_NL or 21.76 GB Q8_0 PLE shard across Qwen4 tiers via hardlink
+                same_names = {k for k, v in fam["sha256"].items() if v == pin and k.endswith("00002-of-00002.gguf")}
+                other = [p for p in models_root.glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf")
+                         if p.name in same_names and (S.done(p) or S.whole_shard(p))]
+                if other:
+                    try:
+                        file.parent.mkdir(parents=True, exist_ok=True)
+                        os.link(other[0], file)
+                        S.mark(file)
+                        S.ok(f"{file.name} shared with {other[0].parent.name} (identical PLE shard)")
+                        S.verify_sha256(file, *pin)
+                        continue
+                    except OSError:
+                        pass
+            asset(file, base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
     S.check_shards(files)
     draft = None
-    if d.get("draft_model"):
-        draft = folder / Path(d["draft_model"]).name
-        draft = asset(draft, base + d["draft_model"])
-    if d.get("draft") != "own" and fam.get("draft"):
+    dflash2_on = use_draft and getattr(a, "drafter", None) == "dflash2" and bool(fam.get("dflash2_files"))
+    if dflash2_on:
+        dflash2_dir = data / "drafters" / "qwen4-dflash2"
+        dflash2_dir.mkdir(parents=True, exist_ok=True)
+        for fname, (fsize, fsha) in fam["dflash2_files"].items():
+            dst = dflash2_dir / fname
+            if not (dst.exists() and S.done(dst)):
+                if a.no_download_models:
+                    S.fail(f"model downloads disabled; missing DFlash2 drafter file: {dst}")
+                S.download(fam["dflash2_hf"] + fname, dst, f"DFlash2 drafter ({fname})")
+            S.verify_sha256(dst, fsize, fsha)
+        draft = dflash2_dir / "model.safetensors"
+        S.ok(f"DFlash2 drafter: {dflash2_dir}")
+    elif custom_shards and use_draft and fam.get("arch") == "qwen4exp":
+        embedded, mtp_sidecar = S.qwen4_mtp_sidecar(files)
+        if mtp_sidecar is not None:
+            draft = mtp_sidecar
+            S.ok(f"drafter: MTP sidecar {mtp_sidecar.name} (--draft-model)")
+        elif not embedded:
+            S.warn(f"{files[0].name} has no draft block of its own and no mtp-*.gguf of this model is beside it: "
+                   "it runs without drafting")
+    elif use_draft and d.get("draft_model"):
+        draft_name = Path(d["draft_model"]).name
+        draft = folder / draft_name
+        if custom_shards:
+            if not draft.is_file():
+                draft = None
+        else:
+            if a.gguf_dir and not draft.is_file() and not getattr(a, "no_download_models", False):
+                draft = models_root / tag / draft_name
+            draft_base = (d.get("draft_hf") or (d["hf"] if "hf" in d else fam.get("draft_hf", fam["hf"]))).format(q=model)
+            draft = asset(draft, draft_base + d["draft_model"])
+    if use_draft and not custom_shards and d.get("draft") != "own" and fam.get("draft"):
         draft = S.find_in([data, *elsewhere], fam["draft"]) or data / fam["draft"]
         if not draft.is_file():
             if a.no_download_models:
@@ -518,7 +599,13 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         S.run([sys.executable, str(ROOT.parent / "terminal" / "tools" / "glm_draft_fetch.py"), "verify", "--out", str(draft)])
     mmproj = vexe = None
     if vision:
-        mmproj = asset(folder / fam["mmproj"], fam["mmproj_hf"] + fam["mmproj"])
+        local_mm = next((p for p in sorted(folder.glob("*.gguf")) if "mmproj" in p.name.lower()), None) if custom_shards else None
+        if local_mm is not None:
+            mmproj = local_mm
+            S.ok(f"using {mmproj}")
+        else:
+            mmproj_dst = (models_root / tag / fam["mmproj"]) if custom_shards else (folder / fam["mmproj"])
+            mmproj = asset(mmproj_dst, fam["mmproj_hf"] + fam["mmproj"])
         vexe = build_vision(llama)
 
     S.step(6, "preparing the tokenizer")
@@ -534,6 +621,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     args = ["--model", str(files[0]), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if draft:
         args += ["--draft-model", str(draft)]
+    elif not draft_on and (d.get("draft") == "own" or fam.get("draft") or fam.get("arch") == "qwen4exp"):
+        args.append("--no-draft")
     if fam.get("tail_skip"):
         args += ["--tail-skip", str(fam["tail_skip"])]
     if info.get("perf_cores"):
@@ -544,8 +633,15 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             if value < 0:
                 S.fail(f"{flag} cannot be negative")
             args += [flag, str(value)]
-    cfg = mac_config(exe, args, pack, f"{fam['name']}-{model.lower()}", tag, a.port or 8080)
-    cfg["display_name"] = f"{fam['title']} {model}"
+    model_name = custom_base.lower() if custom_base else f"{fam['name']}-{model.lower()}"
+    cfg = mac_config(exe, args, pack, model_name, tag, a.port or 8080)
+    if fam.get("arch"):
+        cfg["arch"] = fam["arch"]
+    cfg["display_name"] = custom_base if custom_base else f"{fam['title']} {model}"
+    if not draft_on:
+        cfg["mtp"] = False
+    elif dflash2_on:
+        cfg["drafting"] = "dflash2"
     for key in ("host", "api_key"):
         if getattr(a, key):
             cfg[key] = getattr(a, key)
@@ -559,27 +655,29 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         cfg["parallel"] = 1
     if vision:
         cfg["vision"] = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]),
-                         "gpu": not cpu_tower, "max_tokens": a.vision_tokens or fam.get("vision_most", 1024)}
-        if cpu_tower:
+                         "gpu": vision_gpu, "max_tokens": a.vision_tokens or fam.get("vision_most", 1024)}
+        if not vision_gpu:
             cfg["vision"]["threads"] = info.get("perf_cores") or max(1, (os.cpu_count() or 8) // 2)
     S.poly_kv_whole(cfg)
-    cfg_path = config_path(tag)
-    previous = P.read_config(cfg_path)
     P.apply_options(cfg["args"], a, previous)
-    headers, why = P.read_headers([*files, *([draft] if draft else [])])
+    headers, why = P.read_headers([*files, *([draft] if draft and draft.suffix.lower() == ".gguf" else [])])
     if getattr(a, "poly_kv", None) == "q8_0" and (
-            not headers or headers[0].metadata.get("general.architecture") != "qwen35moe"):
-        S.fail("--poly-kv q8_0 requires a verified Qwen35MoE GGUF header")
+            not headers or headers[0].metadata.get("general.architecture") not in ("qwen35moe", "qwen4exp")):
+        S.fail("--poly-kv q8_0 requires a verified Qwen35MoE or Qwen4 GGUF header")
     estimate = P.estimate(headers, ctx, kv=P.flag_value(cfg["args"], "--kv", "auto"),
                           memory=P.flag_value(cfg["args"], "--metal-memory", "balanced"),
-                          parallel=cfg.get("parallel", previous.get("parallel", 1)))
+                          parallel=cfg.get("parallel", previous.get("parallel", 1)), draft=draft_on)
     if why:
         estimate["reason"] = why
     P.report(estimate, S.say)
     if P.flag_value(cfg["args"], "--metal-memory") == "balanced":
         S.say("  balanced KV grows in 4096-token steps with 1024 tokens ahead, up to the chosen context")
-    S.write_setup_config(cfg_path, cfg)
-    script = S.write_run_script(tag, cfg_path, cfg["port"], cfg.get("open_browser") is not False)
+    def inkling_effort_default(done: dict) -> None:
+        if a.family == "inkling" and "reasoning_effort" not in done:
+            done["reasoning_effort"] = S.inkling_default_effort(model)
+
+    S.write_setup_config(cfg_path, cfg, after_carry=inkling_effort_default)
+    script = S.write_run_script(tag, cfg_path, cfg["port"], cfg.get("open_browser") is True)
     S.ok(f"start script: {script.name}")
     return 0 if a.no_start else start(cfg_path, a.port, a.browser is not False)
 
@@ -648,7 +746,7 @@ def setup_q36(a, info: dict, data: Path, elsewhere: list) -> int:
                          "model": str(gguf), "gpu": True, "max_tokens": a.vision_tokens or 1024}
     cfg_path = config_path(tag)
     S.write_setup_config(cfg_path, cfg)
-    script = S.write_run_script(tag, cfg_path, cfg["port"], cfg.get("open_browser") is not False)
+    script = S.write_run_script(tag, cfg_path, cfg["port"], cfg.get("open_browser") is True)
     S.ok(f"start script: {script.name}")
     return 0 if a.no_start else start(cfg_path, a.port, a.browser is not False)
 
@@ -691,8 +789,8 @@ def _feed_models(argv, interactive: bool) -> None:
 
 
 def main(argv=None) -> int:
-    given = argv if argv is not None else sys.argv[1:]
-    _feed_models(argv, not any(x in given for x in ("--yes", "--model", "--check", "--family")) and ("--setup" in given or not mac_configs()))   # (a plain start of an installed model reads nothing)
+    given = list(argv if argv is not None else sys.argv[1:])
+    _feed_models(argv, not any(x in given for x in ("--yes", "--model", "--check", "--family", "--custom-gguf")) and ("--setup" in given or not mac_configs()))   # (a plain start of an installed model reads nothing)
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--list-models", action="store_true",
                     help="list all model families and quantizations from the shared installer")
@@ -709,12 +807,17 @@ def main(argv=None) -> int:
     ap.add_argument("--host")
     ap.add_argument("--api-key")
     ap.add_argument("--draft-vocab", choices=list(S.DRAFT_VOCABS))
+    ap.add_argument("--drafter", choices=["mtp", "dflash2"], default=None,
+                    help="which drafter to use for Qwen4-35B-A3B (mtp = embedded MTP layer, dflash2 = external DFlash2 drafter)")
+    ap.add_argument("--mtp", choices=["on", "off"])
     ap.add_argument("--no-browser", dest="browser", action="store_false", default=None)
     ap.add_argument("--data-dir")
     ap.add_argument("--move-data", action="store_true", help="with --data-dir: move the model files already here into the new folder")
     ap.add_argument("--set-default-data-dir", action="store_true", help="with --data-dir: remember the new folder without moving anything")
     ap.add_argument("--models-dir")
     ap.add_argument("--gguf-dir")
+    ap.add_argument("--custom-gguf",
+                    help="path to a local GGUF file or folder; detects the strata-poly family and skips model downloads")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--source", choices=S.SOURCES, default=None,
                     help="where model files come from: auto (huggingface), huggingface, modelscope; "
@@ -736,6 +839,18 @@ def main(argv=None) -> int:
                 size = f" ({spec['download_gb']:.1f} GB download)" if "download_gb" in spec else ""
                 S.say(f"  {model}{size}")
         return 0
+    if a.custom_gguf:
+        if a.gguf_dir:
+            S.fail("--custom-gguf cannot be combined with --gguf-dir")
+        cfam, cmodel, custom_shards = S.resolve_custom_gguf(a.custom_gguf, check=a.check)
+        if cfam not in MAC_POLY_FAMILIES:
+            S.fail(
+                f"--custom-gguf detected family '{cfam}', which is not supported with --custom-gguf on Mac yet",
+                "supported Mac --custom-gguf families: " + ", ".join(MAC_POLY_FAMILIES),
+            )
+        a.family = cfam
+        a.model = cmodel
+        a._custom_shards = custom_shards
     try:
         P.validate(a, MAC_POLY_FAMILIES)
     except ValueError as e:
@@ -755,7 +870,7 @@ def main(argv=None) -> int:
     models_root = Path(a.models_dir) if a.models_dir else data / "models"
 
     have = mac_configs()
-    if have and not (a.setup or a.family or a.model or a.check or a.no_start or a.update or a.build or P.requested(a)):
+    if have and not (a.setup or a.family or a.model or a.custom_gguf or a.check or a.no_start or a.update or a.build or P.requested(a)):
         return start(have[0], a.port, a.browser is not False)
 
     # ---- 1. the Mac
@@ -992,7 +1107,7 @@ def main(argv=None) -> int:
         cfg["open_browser"] = a.browser
     cfg_path = config_path(tag)
     S.write_config(cfg_path, cfg)
-    script = S.write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    script = S.write_run_script(tag, cfg_path, port, cfg.get("open_browser") is True)
     S.ok(f"start script: {script.name}")
     S.say()
     S.say("All set.")

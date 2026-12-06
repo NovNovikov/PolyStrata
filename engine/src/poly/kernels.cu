@@ -1,7 +1,10 @@
 // src/poly/kernels.cu - see the header.  The reference for every formula is llama.cpp's graph of the model and the
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
+#define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
+#include "bell.cuh"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #include "strata/kernels/gdn_mma_policy.hpp"
@@ -17,6 +20,7 @@
 #endif
 
 #include <algorithm>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -1283,6 +1287,34 @@ __global__ void swiglu_clamp_rows_kernel(const float* __restrict__ gate_up, floa
     out[size_t(blockIdx.y) * n + i] = g / (1.0f + expf(-g)) * u;
 }
 
+struct Q81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Block) == 36, "q8_1 block");
+
+__global__ void swiglu_clamp_q8_rows_kernel(const float* __restrict__ gate_up, Q81Block* __restrict__ q8, int n,
+                                            float limit, ExpertScales s) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
+    const float2 sc = row_scales(s, blockIdx.y);
+    const float g = fminf(row[i] * sc.x, limit);
+    const float u = fminf(fmaxf(row[n + i] * sc.y, -limit), limit);
+    const float h = g / (1.0f + expf(-g)) * u;
+    float amax = fabsf(h), sum = h;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, WARP));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o, WARP);
+    }
+    const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+    const int8_t q = strata::kernels::q8_1_quant(h, d, amax);
+    const size_t idx = size_t(blockIdx.y) * n + i;
+    q8[idx >> 5].qs[idx & 31] = q;
+    if ((idx & 31) == 0) q8[idx >> 5].ds = strata::kernels::q8_1_ds(d, sum);
+}
+
 // swiglu_clamp_rows_kernel's values quantized where they are made, as gemm_iq_i8_quantize's kernel quantizes them
 // (i8_mma.cuh): a block a row, a warp 32 values at a time.  q: the rows' int8 codes, d: a scale a 32 values,
 // ds: scale * the codes' sum.
@@ -1396,6 +1428,17 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
         }
     }
+    // Guard against non-finite or -inf router scores: keep every valid expert strictly above -INFINITY so the
+    // selection loop below always picks distinct valid expert IDs in [0, n_expert) instead of leaving `at == n_expert`.
+    // Finite scores (> -INFINITY) are untouched, keeping the normal path bit-identical.
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        if (e < n_expert && !(pick[k] > -INFINITY)) {
+            pick[k] = -FLT_MAX;
+            p[k] = 0.0f;
+        }
+    }
     float sum = 0.0f, mine = 0.0f;
     int my_id = 0;
     for (int j = 0; j < n_used; ++j) {
@@ -1410,15 +1453,26 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
             if (b > best || (b == best && a < at)) best = b, at = a;
         }
+        if (at >= n_expert) at = j < n_expert ? j : 0;
         float pw = 0.0f;
+        if (at < n_expert) {
 #pragma unroll
-        for (int k = 0; k < PER; ++k)
-            if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
-        pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            for (int k = 0; k < PER; ++k)
+                if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
+            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            if (!isfinite(pw)) pw = 0.0f;
+        }
         sum += pw;
         if (lane == j) mine = pw, my_id = at;
     }
     if (lane >= n_used) return;
+    // A degenerate row (all logits -inf or NaN) leaves my_id at the sentinel n_expert: emit in-range id 0 with
+    // zero weight so neither escale[] nor any downstream GPU/host table (d_zslots_, bell, moe_rows) reads OOB.
+    if (my_id < 0 || my_id >= n_expert) {
+        ids[size_t(row) * n_used + lane] = 0;
+        w[size_t(row) * n_used + lane] = 0.0f;
+        return;
+    }
     float v = mine;
     if (norm) v /= fmaxf(sum, 6.103515625e-5f);   // the floor ggml's MoE graph puts under the gate sum
     if (escale) v *= escale[my_id];
@@ -3250,6 +3304,7 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
 }
 
 // One block a token and value head: the output's norm, its weights and the gate.
+template <bool SIGMOID = false>
 __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
                                const float* __restrict__ o_norm, int dim, float norm_eps) {
     __shared__ float part[8];
@@ -3257,7 +3312,8 @@ __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict_
     const float o = out[at];
     const float os = block_sum(o * o, part);
     const float gate = z[at];
-    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * (gate * sigmoid(gate));
+    const float g = SIGMOID ? sigmoid(gate) : (gate * sigmoid(gate));
+    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * g;
 }
 
 // conv4_silu_kernel for a block of tokens that see each other (Clover): a token's sum adds its next three inputs
@@ -3424,7 +3480,26 @@ void* blas_create(void* stream) {
     cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, &one, a, CUDA_R_16F, n, n * n, a + n * n,
                                CUDA_R_16F, n, n * n, &zero, (float*) (a + 2 * n * n), CUDA_R_32F, n, n * n, 1,
                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+#if defined(STRATA_USE_HIP)
+    // hipBLASLt loads a product type's kernels at its first call: on Windows the first single-precision product took
+    // 4 s with the card idle (an RX 9070 XT, ROCm 10.2), inside the first prompt.  A prompt's two other kinds of
+    // product, halves into floats and floats (gemm_f32), are made here once on the zeroed scratch, so the load happens
+    // while the model loads.  Nothing reads their results.  STRATA_POLY_WARMUP=0 leaves them out.
+    if (const char* v = std::getenv("STRATA_POLY_WARMUP"); !(v && v[0] == '0')) {
+        float* c = (float*) (a + 2 * n * n);
+        cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, n, n, &one, a, CUDA_R_16F, n, a + n * n, CUDA_R_16F, n, &zero, c,
+                     CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        const int m = n / 2;   // n * n floats of the scratch hold the two inputs and the output of m * m each
+        const float* f = (const float*) a;
+        cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, m, m, m, &one, f, m, f + m * m, m, &zero, c, m);
+    }
+#endif
     cudaStreamSynchronize(cs(stream));
+#if defined(STRATA_USE_HIP)
+    // hipBLAS on Windows can leave a stale error behind a product that worked (prefill/gemm.cu): nothing reads these
+    // products, so whatever they leave must not reach the next launch's check
+    (void) cudaGetLastError();
+#endif
     cudaFree(p);
     return h;
 }
@@ -3510,6 +3585,22 @@ void gemm_f32(void* blas, const float* w, const float* x, float* y, int n_in, in
     if (groups == 1 && n_out <= 8 * SMALL_OUT) {
         cudaStream_t stream = nullptr;
         blas_ck(cublasGetStream(h, &stream), "cublasGetStream");
+#if defined(STRATA_USE_HIP)
+        // RDNA: the tiles by the size of the product.  The shapes above left an RX 9070 XT's 64 multiprocessors few
+        // blocks: 1,024 tokens of Inkling 2 Mini's 4,608 values into its controllers' 64 outputs took 243 us with
+        // <16, 64, 2, 4>, 156 with <32, 32, 2, 2>; its router (2,304 into 128) 146 us with <32, 64, 4, 4>, 120 with
+        // <64, 64, 4, 4>.  Every tile sums an output in the same order: the same bits.
+        if (n_out > 2 * SMALL_OUT || small_waves(rows, n_out) > 2) {
+            const long long outs = (long long) rows * n_out;
+            if (outs <= 65536)
+                gemm_tile<32, 32, 2, 2>(w, x, y, n_in, n_out, rows, stream);
+            else if (outs <= 262144 || n_out <= 64)
+                gemm_tile<64, 64, 4, 4>(w, x, y, n_in, n_out, rows, stream);
+            else
+                gemm_tile<64, 128, 4, 4>(w, x, y, n_in, n_out, rows, stream);
+            return;
+        }
+#endif
         if (n_out > 2 * SMALL_OUT)
             gemm_tile<32, 64, 4, 4>(w, x, y, n_in, n_out, rows, stream);
         else if (small_waves(rows, n_out) > 2)
@@ -3951,17 +4042,24 @@ void far_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, v
 }
 
 __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
-                                 const float* __restrict__ w, int n_used, int skip_from, int layer,
-                                 const float* __restrict__ x, float* hx, int n, ExpertBell* bell, uint32_t* seq) {
+                                 const float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,
+                                 const float* __restrict__ x, float* hx, int n, int rows, ExpertBell* bell,
+                                 uint32_t* seq) {
     __shared__ int jobs;
     if (threadIdx.x == 0) {
         int j = 0;
-        for (int k = 0; k < n_used && j < kBellJobs; ++k)
-            if (!slots[ids[k]] && k < skip_from) {
-                bell->e[j] = ids[k];
-                bell->w[j] = w[k];
-                ++j;
+        for (int t = 0; t < rows && j < kBellJobs; ++t) {
+            for (int u = 0; u < n_used && j < kBellJobs; ++u) {
+                const int k = t * n_used + u;
+                const int e = ids[k];
+                if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
+                    bell->e[j] = e;
+                    bell->row[j] = t;
+                    bell->w[j] = w[k];
+                    ++j;
+                }
             }
+        }
         jobs = j;
     }
     __syncthreads();
@@ -3969,48 +4067,172 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
         if (threadIdx.x == 0) seq[1] = 0;
         return;
     }
-    for (int i = threadIdx.x; i < n; i += blockDim.x) hx[i] = x[i];
-    __threadfence_system();   // the input and the jobs are the host's before the ring
+    const int total = rows * n;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) hx[i] = x[i];
+    __threadfence_system();   // the input and the jobs are the host's before the ring (bell_poke())
     __syncthreads();
     if (threadIdx.x == 0) {
         bell->layer = layer;
         bell->n = jobs;
+        bell->rows = rows;
         __threadfence_system();
         const uint32_t s = ++seq[0];
-        bell->ring = s;
+        bell_poke(&bell->ring, s);
         __threadfence_system();
         seq[1] = s;
     }
 }
 
-// One block: one thread asks the bell every half microsecond or so, the others sleep at the barrier (a spinning card
-// draws power that a laptop's CPU, computing the experts meanwhile, would rather have).
+// One block: one thread asks the bell every half microsecond or so (bell_wait()), the others sleep at the barrier.
 __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restrict__ seq, const float* hy,
                                 float* __restrict__ acc, int n) {
     const uint32_t s = seq[1];
     if (s == 0) return;
-    if (threadIdx.x == 0)
-        while (bell->ack != s && !bell->abort) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-            __nanosleep(500);
-#endif
-        }
+    if (threadIdx.x == 0) bell_wait(bell, s);
     __syncthreads();
     __threadfence_system();
     for (int i = threadIdx.x; i < n; i += blockDim.x) acc[i] += *(volatile const float*) (hy + i);
 }
 
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
-               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream) {
-    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, layer, x, hx, n, bell, seq);
+void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
+    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, rows, bell,
+                                               seq);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
+}
+
+__global__ void bell_ack_kernel(ExpertBell* bell, uint32_t seq) {
+    __threadfence_system();
+    bell_poke(&bell->ack, seq);
 }
 
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream) {
     bell_add_kernel<<<1, 512, 0, cs(stream)>>>(bell, seq, hy, acc, n);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_add: ") + cudaGetErrorString(e));
+}
+
+__global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
+                                       const float* __restrict__ w, int n_expert, int n_used, int skip_from,
+                                       int defer_from, int layer, const float* __restrict__ x, float* hx0, float* hx1,
+                                       int n, int rows, ExpertBell* bell, uint32_t* seq) {
+    __shared__ int s_n_imm, s_n_def;
+    __shared__ uint32_t s_ring;
+    if (threadIdx.x == 0) {
+        int e_all[kBellJobs], r_all[kBellJobs], rk_all[kBellJobs];
+        float w_all[kBellJobs];
+        int total_m = 0;
+        for (int t = 0; t < rows && total_m < kBellJobs; ++t) {
+            for (int u = 0; u < n_used && total_m < kBellJobs; ++u) {
+                const int k = t * n_used + u;
+                const int e = ids[k];
+                if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
+                    e_all[total_m] = e;
+                    r_all[total_m] = t;
+                    rk_all[total_m] = u;
+                    w_all[total_m] = w[k];
+                    ++total_m;
+                }
+            }
+        }
+        int n_imm = 0, n_def = 0;
+        uint8_t is_def[kBellJobs];
+        for (int i = 0; i < total_m; ++i) {
+            bool d = defer_from < n_used;
+            for (int j = 0; j < total_m && d; ++j)
+                if (e_all[j] == e_all[i] && rk_all[j] < defer_from) d = false;
+            is_def[i] = d ? 1 : 0;
+            if (d) ++n_def;
+            else ++n_imm;
+        }
+        s_n_imm = n_imm;
+        s_n_def = n_def;
+        if (total_m > 0) {
+            uint32_t s = ++seq[0];
+            if (s == 0) s = ++seq[0];
+            s_ring = s;
+            BellDeferSlot& ds = bell->dslot[s & 1u];
+            int pi = 0, pd = n_imm;
+            for (int i = 0; i < total_m; ++i) {
+                const int p = is_def[i] ? pd++ : pi++;
+                ds.e[p] = e_all[i];
+                ds.row[p] = r_all[i];
+                ds.w[p] = w_all[i];
+            }
+            ds.layer = layer;
+            ds.n_imm = n_imm;
+            ds.n_def = n_def;
+            ds.rows = rows;
+        } else {
+            s_ring = 0;
+            seq[1] = 0;
+            seq[3] = 0;
+        }
+    }
+    __syncthreads();
+    if (s_ring == 0) return;
+    float* const hx = (s_ring & 1u) ? hx1 : hx0;
+    const int total = rows * n;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) hx[i] = x[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        bell_poke(&bell->ring, s_ring);
+        __threadfence_system();
+        seq[1] = s_n_imm > 0 ? s_ring : 0;
+        seq[3] = s_n_def > 0 ? s_ring : 0;
+    }
+}
+
+__global__ void bell_add_defer_kernel(const ExpertBell* bell, uint32_t* __restrict__ seq, const float* hy_imm,
+                                      float* __restrict__ imm_acc, const float* hy_def0, const float* hy_def1,
+                                      float* __restrict__ def_acc, int n) {
+    const uint32_t s_imm = seq[1];
+    const uint32_t s_def = seq[2];
+    if (threadIdx.x == 0) {
+        if (s_def != 0) bell_wait_ge(&bell->ack_def, bell, s_def);
+        if (s_imm != 0) bell_wait_ge(&bell->ack, bell, s_imm);
+    }
+    __syncthreads();
+    if (s_def != 0 || s_imm != 0) {
+        __threadfence_system();
+        if (s_imm != 0) {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) imm_acc[i] += *(volatile const float*) (hy_imm + i);
+        }
+        if (s_def != 0 && def_acc != nullptr) {
+            const float* const hd = (s_def & 1u) ? hy_def1 : hy_def0;
+            for (int i = threadIdx.x; i < n; i += blockDim.x) def_acc[i] += *(volatile const float*) (hd + i);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        seq[2] = seq[3];
+        seq[3] = 0;
+        seq[1] = 0;
+    }
+}
+
+void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used,
+                     int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
+                     ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
+    bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
+                                                      hx0, hx1, n, rows, bell, seq);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_ring_defer: ") + cudaGetErrorString(e));
+}
+
+void bell_add_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* imm_acc,
+                    const float* hy_def0, const float* hy_def1, float* def_acc, int n, void* stream) {
+    bell_add_defer_kernel<<<1, 512, 0, cs(stream)>>>(bell, seq, hy_imm, imm_acc, hy_def0, hy_def1, def_acc, n);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_add_defer: ") + cudaGetErrorString(e));
+}
+
+void bell_ack(ExpertBell* bell, uint32_t seq, void* stream) {
+    bell_ack_kernel<<<1, 1, 0, cs(stream)>>>(bell, seq);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_ack: ") + cudaGetErrorString(e));
 }
 
 void copy3(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, const void* x2, void* y2, int n2,
@@ -4031,6 +4253,14 @@ void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float 
                        const ExpertScales* scales) {
     swiglu_clamp_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(gate_up, out, n, limit,
                                                                                 scales ? *scales : ExpertScales{});
+}
+
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream,
+                          const ExpertScales* scales) {
+    if (rows <= 0) return;
+    if (n % 32 != 0) throw std::invalid_argument("swiglu_clamp_q8_rows: requires n % 32 == 0");
+    swiglu_clamp_q8_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(
+        gate_up, (Q81Block*) q8, n, limit, scales ? *scales : ExpertScales{});
 }
 
 void swiglu_clamp_i8_rows(const float* gate_up, void* xq, int n, int rows, float limit, void* stream,
@@ -4356,11 +4586,11 @@ void merge_attn_piece(float* acc_out, float* acc_ml, const float* piece_out, con
 // instead: out[r * width + i] = (float)codes[row + r][i] * __half2float(scales[row + r][i / 32]).  blockIdx.y is
 // the row of the block (blockIdx.x the columns).  A block never wraps a ring: it ends where a ring starts over.
 __global__ void dequant_q8_kernel(const int8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
-                                  half* __restrict__ out, int width, long long row, size_t rs) {
+                                  half* __restrict__ out, int width, long long row, size_t rs, size_t ss) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
     const size_t r = (size_t) (row + blockIdx.y), at = r * rs;
-    const float d = __half2float(__ushort_as_half(scales[r * (rs >> 5) + (i >> 5)]));
+    const float d = __half2float(__ushort_as_half(scales[r * ss + (i >> 5)]));
     out[(size_t) blockIdx.y * width + i] = __float2half((float) codes[at + i] * d);
 }
 
@@ -5035,8 +5265,8 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             scale * 1.44269504f, window, ring, sinks);
         return;
     }
-    if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && kq8.codes == nullptr &&
-        vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
+    if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && !ml_out &&
+        kq8.codes == nullptr && vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
         const auto k = per == 8 ? attn_flash256_kernel<8> : attn_flash256_kernel<16>;
         const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH256_SMEM);
         if (e != cudaSuccess)
@@ -5071,10 +5301,13 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
     const int work_rows_f = width > 0 ? (int) std::min<size_t>(work_halves / 2 / (size_t) width, (size_t) INT_MAX) : 0;
     const size_t chunk_max = std::max<size_t>(16, kAttendResults / (size_t(n_head) * dim * sizeof(float)));
     const size_t cells_f = ((score_floats > qres ? score_floats - qres : 0) / 2) & ~size_t(3);   // a multiple of 4: the floats are read 4 at a time
+    // Both read a q8 cache as rows of width codes and width / 32 scales in two arrays (dequant_q8_f32_kernel, gemm_q8):
+    // a cache with its own row strides (Inkling 2's, codes and scales in one row) keeps the half path, which takes them.
+    const bool strided = kq8.rs || kq8.ss || vq8.rs || vq8.ss;
     // level 2: the head's values in whole blocks of 32 for the scales, and a block of at least 64 keys at the largest chunk
-    const bool own = level == 2 && kq && vq && dim % 32 == 0 && width % 32 == 0 && score_floats >= 4 * qres &&
+    const bool own = level == 2 && kq && vq && !strided && dim % 32 == 0 && width % 32 == 0 && score_floats >= 4 * qres &&
                      cells_f / n_head >= 64 * chunk_max;
-    const bool f32 = own || (level >= 1 && kq && vq && work_rows_f >= 256 && score_floats >= 4 * qres);
+    const bool f32 = own || (level >= 1 && kq && vq && !strided && work_rows_f >= 256 && score_floats >= 4 * qres);
     const size_t cells = f32 ? cells_f : score_floats / 3 * 2;
     float* weight32 = score + cells;
     float* qg32 = score + 2 * cells;   // the grouped queries as floats, in the scratch past the scores and weights
@@ -5170,10 +5403,12 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             // a q8 cache's rows are dequantized into the workspace the products read as an fp16 cache
             if (kq)
                 dequant_q8_kernel<<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(
-                    kq8.codes, kq8.scales, (half*) kwork, width, row, kq8.rs ? kq8.rs : size_t(width));
+                    kq8.codes, kq8.scales, (half*) kwork, width, row, kq8.rs ? kq8.rs : size_t(width),
+                    kq8.ss ? kq8.ss : (kq8.rs ? kq8.rs : size_t(width)) >> 5);
             if (vq)
                 dequant_q8_kernel<<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(
-                    vq8.codes, vq8.scales, (half*) vwork, width, row, vq8.rs ? vq8.rs : size_t(width));
+                    vq8.codes, vq8.scales, (half*) vwork, width, row, vq8.rs ? vq8.rs : size_t(width),
+                    vq8.ss ? vq8.ss : (vq8.rs ? vq8.rs : size_t(width)) >> 5);
             const half* krow = kq ? (const half*) kwork : (const half*) kcache + size_t(row) * width;
             const half* vrow = vq ? (const half*) vwork : (const half*) vcache + size_t(row) * width;
             // A product a group: its heads' queries of every token of the chunk against the group's keys.  cuBLAS
@@ -5257,9 +5492,10 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
 }
 
 #ifdef STRATA_POLY_GDN_MMA
-bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
-                  const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                  float norm_eps, void* stream, bool snapshots) {
+template <bool SIGMOID>
+static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                              const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads,
+                              int rows, float norm_eps, void* stream, bool snapshots) {
     if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
     const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
     kernels::GdnMmaArgs args{};
@@ -5285,14 +5521,29 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
     // if device availability unexpectedly changes after the preflight above.
     if (!kernels::gdn_mma_try(args, stream))
         throw std::runtime_error("GDN MMA: prepared execution became unavailable");
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
     return true;
+}
+
+bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                  const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                  float norm_eps, void* stream, bool snapshots) {
+    return gdn_mma_step_impl<false>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                                    stream, snapshots);
+}
+
+bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                          const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                          float norm_eps, void* stream, bool snapshots) {
+    return gdn_mma_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                                   stream, snapshots);
 }
 #endif
 
-void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
-              const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
-              float* snap, size_t stride, unsigned snaps) {
+template <bool SIGMOID>
+static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                          const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                          float norm_eps, void* stream, float* snap, size_t stride, unsigned snaps) {
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
@@ -5312,7 +5563,21 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
     default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
                                                                   snap, stride, sn);
     }
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+}
+
+void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
+              const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
+              float* snap, size_t stride, unsigned snaps) {
+    gdn_step_impl<false>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
+                         stride, snaps);
+}
+
+void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
+                      const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps,
+                      void* stream, float* snap, size_t stride, unsigned snaps) {
+    gdn_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
+                        stride, snaps);
 }
 
 // A step's sequences one launch a kernel.  Of gdn_step()'s four kernels only the state's update reads a sequence's
@@ -5328,9 +5593,10 @@ void conv4_silu_seqs(const float* x, const SeqStates& seqs, const float* w, floa
     conv4_silu_seqs_kernel<<<dim3(grid(channels, 256), seqs.n), 256, 0, cs(stream)>>>(x, seqs, w, out, channels);
 }
 
-void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
-                   const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                   float norm_eps, void* stream) {
+template <bool SIGMOID>
+static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                               const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                               int n_head, int k_heads, int rows, float norm_eps, void* stream) {
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step_seqs: a head of 32 to 256 values, in 32s");
     if (seqs.n < 1 || seqs.n > SeqStates::kMax) throw std::invalid_argument("gdn_step_seqs: 1 to 32 sequences");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
@@ -5346,7 +5612,21 @@ void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const
     case 8: gdn_state_seqs_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
     default: gdn_state_seqs_kernel<0><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
     }
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+    gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+}
+
+void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
+                   const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                   float norm_eps, void* stream) {
+    gdn_step_seqs_impl<false>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                              stream);
+}
+
+void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                           const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                           int n_head, int k_heads, int rows, float norm_eps, void* stream) {
+    gdn_step_seqs_impl<true>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                             stream);
 }
 
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,

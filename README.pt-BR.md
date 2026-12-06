@@ -7,14 +7,13 @@ Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, 
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img height="28" alt="Used by Linger" src="docs/media/used-by-linger.svg"></a></p>
 
-<p align="center"><img src="docs/media/speed.svg" width="820" alt="Tokens por segundo ao escrever uma resposta: o Qwen3.6-35B-A3B escreve 98 em um notebook com placa de 8 GB e 536 em uma RTX 5090"></p>
+<p align="center"><img src="docs/media/speed.svg" width="820" alt="Tokens por segundo ao escrever uma resposta: o Qwen3.6-35B-A3B escreve 106 em um notebook com placa de 8 GB e 374 em uma RTX 4090 D"></p>
 
 <p align="center"><img src="docs/media/claude-code-demo.gif" width="820" alt="Claude Code em um terminal ao lado do API Monitor do PolyStrata"><br>
 <sub>Claude Code com Qwen3.6-35B-A3B UD-Q3_K_M no notebook com a placa de 8 GB, em tempo real: ele adiciona uma opção <code>--json</code> a um programa pequeno, escreve um teste e roda os testes. O servidor tinha lido o prompt de sistema do Claude Code ao iniciar (<code>"warm_start": true</code>).</sub></p>
 
-<p align="center"><a href="https://github.com/Niko1221/Strata/releases/download/v0.1.10/Pagoda.mp4"><img src="docs/media/pagoda-preview.webp" width="720" alt="Um jardim com pagode em voxels que o modelo do PolyStrata escreveu, rodando no navegador"></a><br>
-<sub>Um jardim com pagode em voxels, feito com um único prompt numa RTX 5070 com o <a href="https://github.com/Niko1221/Strata">Strata</a> (Qwen3.8-Flash-Next IQ3_S, contexto de 128K) ·
-<a href="https://github.com/Niko1221/Strata/releases/download/v0.1.10/Pagoda.mp4">vídeo completo (49 s)</a></sub></p>
+<p align="center"><img src="docs/media/linger-inkling-3d.gif" width="820" alt="Linger com o PolyStrata escrevendo uma vila em 3D"><br>
+<sub><a href="https://github.com/simplexai-labs/linger">Linger</a> com o PolyStrata: o Inkling 2 Mini UD-Q3_K_XL, no notebook com placa de 8 GB e a cerca de 33 tokens por segundo, escreve uma vila low-poly em um único arquivo three.js, e o Linger o abre.</sub></p>
 
 O PolyStrata roda modelos de IA grandes num PC comum, modelos que normalmente precisam de um servidor.
 Eles conversam, escrevem código e funcionam com seus apps e agentes de programação. Nada sai do seu PC.
@@ -41,7 +40,7 @@ notebook com uma placa de 8 GB, e o Groot num PC com uma RTX 5060 de 8 GB.
 - **[Qwen3.6-35B-A3B](docs/models/qwen36.pt-BR.md)**, um arquivo de 13 a 23 GB. Ele também entende imagens.
 - **[Groot 19B-A3B 261023](docs/models/groot.md)**, integração experimental no instalador para três quantizações do
   Bartowski, Q4_K_M, Q6_K e Q8_0 (12,5 a 20,2 GB), com MTP e um projetor de imagens opcional. O Q4_K_M com texto rodou
-  numa RTX 5060 de 8 GB e numa RTX 5090 no Linux; imagens, Q6_K e Q8_0 ainda estão pendentes.
+  numa RTX 5060 de 8 GB e numa RTX 4090 D no Linux; imagens, Q6_K e Q8_0 ainda estão pendentes.
 - **[Inkling 2 Mini](docs/models/inkling.md)** da Thinking Machines, experimental: um arquivo de 9 a 18 GB. Rodou no
   Linux com uma placa NVIDIA de 32 GB e no Windows com uma placa de notebook de 8 GB. Também lê imagens, um pedido de cada vez.
 - **[Clover-35B-A3B-Preview](docs/models/clover.pt-BR.md)** da DiffuSpace, o Qwen3.6-35B-A3B treinado mais para
@@ -74,24 +73,24 @@ Um token é mais ou menos ¾ de uma palavra.
 
 A tabela mostra o tamanho que o instalador escolhe para cada modelo, em tokens por segundo. Os números de cada tamanho, a comparação com o llama.cpp e como foi medido estão na página de cada modelo.
 
-| Modelo | Notebook com placa de 8 GB<br>escreve / lê | RTX 5090<br>escreve / lê | Todos os tamanhos |
+| Modelo | Notebook com placa de 8 GB<br>escreve / lê | RTX 4090 D<br>escreve / lê | Todos os tamanhos |
 | --- | ---: | ---: | --- |
-| LFM2.5-24B-A2B | 87 / 3,955 | 492 / 25,275 | [LFM2.5](docs/models/lfm25.pt-BR.md) |
-| Flint 40B-A2.5B | 66 / 2,648 | 261 / 15,033 | [Flint](docs/models/flint.pt-BR.md) |
-| Qwen3.6-35B-A3B | 98 / 2,445 | 536 / 15,319 | [Qwen3.6](docs/models/qwen36.pt-BR.md) |
-| Clover-35B-A3B-Preview | 77 / 2,266 | 308 / 13,918 | [Clover](docs/models/clover.pt-BR.md) |
-| Ornith 1.5 | 89 / 2,298 | 366 / 14,438 | [Ornith](docs/models/ornith.pt-BR.md) |
-| Gemma 4 26B-A4B | 96 / 2,174 | 370 / 11,478 | [Gemma 4](docs/models/gemma4.pt-BR.md) |
-| Tiel Coder 35B-A3B | 91 / 2,455 | 440 / 15,109 | [Tiel Coder](docs/models/tiel.pt-BR.md) |
-| MiniCPM-V 4.7 35B-A3B | 79 / 2,288 | 331 / 14,615 | [MiniCPM-V](docs/models/minicpmv.pt-BR.md) |
-| Kolibri 1 | 63 / 843 | 207 / 6,133 | [Kolibri 1](docs/models/kolibri.pt-BR.md) |
-| GLM 5.3 Flash | não roda: precisa de uma placa de 32 GB | 52 / 863 | [GLM](docs/models/glm.pt-BR.md) |
-| DeepSeek V4 Flash | não roda: precisa de uma placa de 32 GB | 54 / 1,926 | [DeepSeek](docs/models/deepseek.pt-BR.md) |
-| Inkling 2 Mini | 56 / 887 | 196 / 6,706 | [Inkling 2 Mini](docs/models/inkling.md) |
-| Groot 19B-A3B 261023 | 91 / 2,789 | 458 / 15,634 | [Groot](docs/models/groot.md) |
-| Hy4-Flash | não roda: precisa de 64 GB de RAM | 90-111 / 1,694 | [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) |
+| LFM2.5-24B-A2B | 86 / 4,035 | 365 / 16,669 | [LFM2.5](docs/models/lfm25.pt-BR.md) |
+| Flint 40B-A2.5B | 64 / 2,643 | 166 / 6,301 | [Flint](docs/models/flint.pt-BR.md) |
+| Qwen3.6-35B-A3B | 106 / 2,483 | 374 / 10,672 | [Qwen3.6](docs/models/qwen36.pt-BR.md) |
+| Clover-35B-A3B-Preview | 83 / 2,242 | 250 / 9,891 | [Clover](docs/models/clover.pt-BR.md) |
+| Ornith 1.5 | 87 / 2,362 | 273 / 10,038 | [Ornith](docs/models/ornith.pt-BR.md) |
+| Gemma 4 26B-A4B | 92 / 2,187 | 281 / 7,575 | [Gemma 4](docs/models/gemma4.pt-BR.md) |
+| Tiel Coder 35B-A3B | 89 / 2,517 | 311 / 10,774 | [Tiel Coder](docs/models/tiel.pt-BR.md) |
+| MiniCPM-V 4.7 35B-A3B | 79 / 2,263 | 263 / 10,121 | [MiniCPM-V](docs/models/minicpmv.pt-BR.md) |
+| Kolibri 1 | 66 / 851 | 157 / 3,276 | [Kolibri 1](docs/models/kolibri.pt-BR.md) |
+| GLM 5.3 Flash | não roda: precisa de uma placa de 32 GB | não roda: precisa de 68 GB de RAM | [GLM](docs/models/glm.pt-BR.md) |
+| DeepSeek V4 Flash | não roda: precisa de uma placa de 32 GB | não roda: precisa de 80 GB de RAM | [DeepSeek](docs/models/deepseek.pt-BR.md) |
+| Inkling 2 Mini | 53 / 892 | 221 / 3,106 | [Inkling 2 Mini](docs/models/inkling.md) |
+| Groot 19B-A3B 261023 | 97 / 2,785 | 330 / 10,919 | [Groot](docs/models/groot.md) |
+| Hy4-Flash | não roda: precisa de 64 GB de RAM | não roda: precisa de 64 GB de RAM | [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) |
 
-Notebook: RTX 4070 Laptop (8 GB), Core i7-14700HX, 32 GB de RAM. Estação de trabalho: RTX 5090 (32 GB), Xeon Platinum 8470Q (25 vCPU), 90 a 120 GB de RAM. O Flint é UD-Q3_K_XL no notebook, o tamanho que o instalador escolhe com 32 GB de RAM, e UD-Q4_K_XL na estação de trabalho. O Kolibri 1 é Q2_K nos dois; na estação de trabalho o instalador escolhe o Q4_K_M, que não foi medido.
+Notebook: RTX 4070 Laptop (8 GB), Core i7-14700HX, 32 GB de RAM. Estação de trabalho: RTX 4090 D (24 GB), Xeon Gold 6330, 62 GB de RAM. O Flint é UD-Q3_K_XL no notebook, o tamanho que o instalador escolhe com 32 GB de RAM, e UD-Q4_K_XL na estação de trabalho. O Kolibri 1 é Q2_K nos dois.
 
 O Qwen3.8-Flash-Next e o Hy4-Flash rodam nos motores do projeto [Strata](https://github.com/Niko1221/Strata) e foram medidos por esse projeto. Qwen3.8-Flash-Next num PC com uma RTX 5070 (12 GB) e 64 GB de RAM: IQ2_XS escreve a 79 e lê um prompt de 32K a 2,090 ([todos os tamanhos](docs/models/qwen38.pt-BR.md)). Hy4-Flash numa RTX 5090: escreve entre 90 e 111 e lê um prompt de 128K a 1,694 ([a versão dele](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)).
 
@@ -176,7 +175,7 @@ Como foi medido: [docs/BACKENDS.md](docs/BACKENDS.md#less-of-the-pcs-ram-and-vra
 | [MiniCPM-V 4.7 35B-A3B](docs/models/minicpmv.pt-BR.md) | igual ao de cima; AMD em beta | cerca de 25 GB ao lado de uma placa de 8 GB | 16 a 29 GB | Windows, Linux |
 | [Kolibri 1](docs/models/kolibri.pt-BR.md) | NVIDIA RTX série 20 ou mais nova, 8 GB ou mais | cerca de 33 GB ao lado de uma placa de 8 GB | 29 a 48 GB | Windows, Linux |
 | [Groot 19B-A3B 261023](docs/models/groot.md) (experimental) | backends CUDA/HIP compartilhados; Q4_K_M com texto rodou numa RTX 5060 de 8 GB (pico medido de 7,05 GiB de VRAM, 21,8 GiB de RAM) | cerca de 17 GB ao lado de uma placa de 8 GB para Q4_K_M, estimativa do instalador | 12,5 a 20,2 GB; imagens somam 0,9 GB | Windows, Linux; imagens, Q6_K e Q8_0 não testados |
-| [Inkling 2 Mini](docs/models/inkling.md) (experimental) | NVIDIA, 8 GB ou mais; rodou numa RTX 5090 e numa RTX 4070 Laptop (8 GB, UD-Q3_K_XL) | cerca de 21 GB ao lado de uma placa de 8 GB para UD-Q4_K_XL, estimativa do instalador | 9 a 18 GB | Windows, Linux, Mac (beta) |
+| [Inkling 2 Mini](docs/models/inkling.md) (experimental) | NVIDIA, 8 GB ou mais; rodou numa RTX 4090 D e numa RTX 4070 Laptop (8 GB, UD-Q3_K_XL) | cerca de 21 GB ao lado de uma placa de 8 GB para UD-Q4_K_XL, estimativa do instalador | 9 a 18 GB | Windows, Linux, Mac (beta) |
 | [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) (motor do projeto Strata) | NVIDIA V100 a RTX 50, 8 GB ou mais; AMD RX 6000 a 9000 e Strix Halo; Intel Arc | 64 GB ou mais para SQ-64, 96 GB para SQ-96, 128 GB para SQ-128 | 130 a 181 GB, num SSD | Windows, Linux, Mac |
 
 A RAM é a estimativa do instalador; uma placa maior precisa de menos. O instalador cuida de todo o resto: no Windows ele baixa o motor já compilado e só compila no seu PC num processador sem AVX2, para os modelos próprios do PolyStrata numa placa AMD, ou quando o motor da sua cópia é mais novo que a última versão, e oferece instalar as ferramentas que faltam. Duas ou três placas podem dividir um modelo ([multi-GPU](docs/MULTI_GPU.md)). Placas de vídeo mais antigas, Intel Arc, Macs com Apple Silicon (Qwen3.8-Flash-Next, e Qwen3.6, LFM2.5 e Inkling 2 Mini como beta), Strix Halo e processadores antigos sem AVX2: [a lista completa](docs/INSTALL.md#what-you-need). A placa, a RAM e os tamanhos de cada modelo em detalhe estão na página dele.
@@ -202,7 +201,7 @@ conectar seus apps. Ferramentas de IA também podem instalar, iniciar e parar o 
 [Baixe o PolyStrata](https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip) e descompacte (ou use `git clone`).
 **Windows:** clique duas vezes em **`START-HERE.bat`**. **Linux:** rode **`./setup.sh`** na pasta do PolyStrata.
 
-**Mac (Apple Silicon, M1 a M5, macOS 15 ou mais recente):** instale uma vez as Command Line Tools da Apple (`xcode-select --install` no Terminal; o Xcode em si não é necessário). Depois abra o Terminal na pasta do PolyStrata e rode **`./setup.sh`**. Ele compila o motor do Mac no seu Mac (uns 7 minutos), faz as mesmas perguntas, baixa o modelo e o inicia. Da próxima vez, `./setup.sh` inicia na hora. Qual tamanho cabe no seu Mac e qual a velocidade: [docs/MAC.md](docs/MAC.md). Por padrão ele instala o Qwen3.8-Flash-Next. `./setup.sh --family qwen36` ou `--family lfm25` instala em vez disso o Qwen3.6 ou o LFM2.5 no motor Metal do strata-poly, como beta: num M5 Ultra, o Qwen3.6 UD-Q2_K_XL escreveu 134 tokens/s num chat curto e leu um prompt de 3,768 tokens a 2,978 tokens/s. `--family inkling` instala o Inkling 2 Mini do mesmo jeito: no M5 Ultra, o UD-Q3_K_XL escreveu 74 tokens/s num chat curto, leu um prompt de 32,787 tokens a 2,440 tokens/s e escreveu 61 tokens/s depois; ele lê as imagens na CPU. O instalador também oferece GLM, DeepSeek, Ornith, Gemma 4, Tiel Coder e MiniCPM-V no Mac, mas eles ainda não rodaram lá com os pesos de verdade. Kolibri, Flint e Clover precisam de uma placa NVIDIA ou AMD.
+**Mac (Apple Silicon, M1 a M5, macOS 15 ou mais recente):** instale uma vez as Command Line Tools da Apple (`xcode-select --install` no Terminal; o Xcode em si não é necessário). Depois abra o Terminal na pasta do PolyStrata e rode **`./setup.sh`**. Ele compila o motor do Mac no seu Mac (uns 7 minutos), faz as mesmas perguntas, baixa o modelo e o inicia. Da próxima vez, `./setup.sh` inicia na hora. Qual tamanho cabe no seu Mac e qual a velocidade: [docs/MAC.md](docs/MAC.md). Por padrão ele instala o Qwen3.8-Flash-Next. `./setup.sh --family qwen36` ou `--family lfm25` instala em vez disso o Qwen3.6 ou o LFM2.5 no motor Metal do strata-poly, como beta: num M5 Ultra, o Qwen3.6 UD-Q2_K_XL escreveu 134 tokens/s num chat curto e leu um prompt de 3,768 tokens a 2,978 tokens/s. `--family inkling` instala o Inkling 2 Mini do mesmo jeito: no M5 Ultra, o UD-Q3_K_XL escreveu 105 tokens/s num chat curto, leu um prompt de 32,768 tokens a 2,442 tokens/s e escreveu 107 tokens/s depois; ele lê as imagens na CPU. O instalador também oferece GLM, DeepSeek, Ornith, Gemma 4, Tiel Coder e MiniCPM-V no Mac, mas eles ainda não rodaram lá com os pesos de verdade. Kolibri, Flint e Clover precisam de uma placa NVIDIA ou AMD.
 
 Os passos são os mesmos para NVIDIA e AMD. O instalador encontra sua placa e configura o engine certo para ela.
 Ele faz algumas perguntas:
@@ -213,8 +212,9 @@ Ele faz algumas perguntas:
 
 Aperte Enter em cada uma para usar a resposta recomendada. Depois ele baixa o modelo (cerca de 70 GB para o
 Qwen3.8-Flash-Next, 79 a 114 GB para o GLM 5.3 Flash, 91 GB para o DeepSeek V4 Flash, 29 a 48 GB para o Kolibri 1, 11 a 42 GB para os outros oito) e o inicia.
-Se o download parar, rode de novo: ele continua de onde parou. Seu navegador abre o app do PolyStrata em
-`http://127.0.0.1:8080`.
+Se o download parar, rode de novo: ele continua de onde parou. Quando o modelo fica pronto,
+a API dele fica em `http://127.0.0.1:8080/v1`. Se você quiser um app para conversar com ele, recomendamos o
+[Linger](https://github.com/simplexai-labs/linger). Qualquer app que fale a API da OpenAI ou da Anthropic também funciona.
 
 Os catorze estão na lista de modelos do instalador. `./setup.sh --family glm`, `deepseek`, `lfm25`, `flint`, `qwen36`, `clover`, `ornith`,
 `gemma4`, `tiel`, `minicpmv`, `kolibri`, `groot` ou `inkling` vai direto para um deles ([o que ele pergunta e grava](docs/GLM.md#install), em inglês).
@@ -225,6 +225,7 @@ Os catorze estão na lista de modelos do instalador. `./setup.sh --family glm`, 
 
 **Da próxima vez**, rode `START-HERE.bat` (ou `./setup.sh`) de novo. Ele inicia na hora e não baixa nada duas
 vezes. Feche a janela para parar o modelo. `UPDATE.bat` (`./setup.sh --update`) atualiza o PolyStrata sem iniciá-lo.
+Vindo do 0.1.45-poly.10 ou anterior: os arquivos do setup agora ficam em `terminal/` ([o que mudar](docs/INSTALL.md#coming-from-0145-poly10-or-older)).
 Atualização, várias placas, onde ficam os arquivos e todas as opções: [docs/INSTALL.md](docs/INSTALL.md).
 
 **É rápido no seu PC?** Rode `tools/BENCH.bat` (`tools/bench.sh`): uns 5-10 minutos; ele mede o chat, prompts de 4K/16K e uma sessão no estilo agente com as suas próprias configurações e escreve um relatório para compartilhar ([como](docs/COMMUNITY_BENCHMARKS.md#run-the-benchmark)).
@@ -255,19 +256,19 @@ O que é cada tamanho, o download, a RAM que ele precisa ao lado de outras placa
 
 ## Como usar
 
-Os catorze modelos são usados do mesmo jeito: o mesmo app, a mesma API.
+Os catorze modelos são usados do mesmo jeito, pela mesma API.
 
-<p align="center"><img src="docs/media/runpagoda.png" width="900" alt="A aba Monitor do app PolyStrata ao lado de um agente de programação"><br>
-<sub>O <b>Monitor</b> do app PolyStrata (à esquerda) enquanto um agente de programação escreve o jardim com pagode do vídeo (à direita). Uma captura de tela do <a href="https://github.com/Niko1221/Strata">Strata</a>.</sub></p>
+<p align="center"><a href="https://github.com/simplexai-labs/linger"><img src="docs/media/linger-desktop.jpg" width="900" alt="Linger num Mac: uma sala de chat onde os agentes contam o que fizeram, ao lado das janelas do Chrome em que eles trabalham"></a><br>
+<sub><a href="https://github.com/simplexai-labs/linger">Linger</a>: vários agentes dividem um computador e o navegador em que você já está logado. Uma imagem do projeto Linger.</sub></p>
 
-- **No navegador:** abra `http://127.0.0.1:8080`. Lá tem o **Chat**, um **Monitor** ao vivo do modelo e da sua
-  GPU/CPU/RAM, o **Requests**, que abre o [monitor de requisições da API](docs/DETAILS.md#api-request-monitor) numa aba
-  própria depois de ligado, e o **About** com as configurações e os endereços. Com mais de um modelo instalado, a lista no
-  topo troca entre eles; a troca começa um chat novo, e **Undo** traz o anterior de volta.
+- **Como seu agente pessoal:** recomendamos o [Linger](https://github.com/simplexai-labs/linger). Baixe para Mac (Apple Silicon), Windows ou Linux na
+  [versão mais recente](https://github.com/simplexai-labs/linger/releases/latest).
 - **No terminal:** `python polystrata.py --model <name>` na pasta do PolyStrata abre um chat com um modelo instalado, e
   `--list-models` lista todos ([mais](docs/INSTALL.md#the-terminal)).
-- **Como seu agente pessoal:** baixe o [Linger](https://github.com/simplexai-labs/linger) para [Mac (Apple Silicon)](https://github.com/simplexai-labs/linger/releases/download/desktop-v0.1.2/Linger-0.1.2-macos-arm64.dmg) ·
-  [Windows](https://github.com/simplexai-labs/linger/releases/download/desktop-v0.1.2/Linger-0.1.2-windows-x64-setup.exe) · [Linux](https://github.com/simplexai-labs/linger/releases/download/desktop-v0.1.2/Linger-0.1.2-linux-x64.tar.gz).
+- **No navegador:** `http://127.0.0.1:8080` tem um **Monitor** ao vivo do modelo e da sua
+  GPU/CPU/RAM, o **Requests**, que abre o [monitor de requisições da API](docs/DETAILS.md#api-request-monitor) numa aba
+  própria depois de ligado, e o **About** com as configurações e os endereços. Com mais de um modelo instalado, a lista no
+  topo troca entre eles.
 - **Seus apps e agentes de programação:** adicione um provedor "OpenAI-compatible" com a URL base
   **`http://127.0.0.1:8080/v1`**. Qualquer chave de API e qualquer nome de modelo funcionam.
   - Apps que usam a API da Anthropic: `http://127.0.0.1:8080/v1/messages` (Claude Code:
@@ -275,7 +276,7 @@ Os catorze modelos são usados do mesmo jeito: o mesmo app, a mesma API.
     ([por quê](docs/FAQ.md#can-i-use-it-with-claude-code-codex-or-other-apps))).
   - Codex CLI e outros apps que usam a OpenAI Responses API: `/v1/responses`
     ([configuração](docs/DETAILS.md#the-responses-api-and-codex-cli)).
-- **Raciocínio:** escolha **off, low, medium ou high** no menu do chat ou no "reasoning effort" do seu app. Off é o
+- **Raciocínio:** escolha **off, low, medium ou high** na opção "reasoning effort" do seu app. Off é o
   mais rápido. High é o melhor para perguntas difíceis.
 - **Do seu celular ou de outro PC:** `START-HERE.bat --setup --host 0.0.0.0 --api-key <secret>`. Sempre defina uma chave.
 
@@ -283,12 +284,12 @@ Onde eles diferem:
 
 | | Qwen3.8-Flash-Next | GLM 5.3 Flash | DeepSeek V4 Flash | LFM2.5-24B-A2B | Flint 40B-A2.5B | Kolibri 1 | Qwen3.6-35B-A3B, Clover-35B-A3B-Preview, Ornith 1.5, Gemma 4 26B-A4B, Tiel Coder 35B-A3B, MiniCPM-V 4.7 35B-A3B |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Imagens** | Responda sim para "Images?" na instalação. Depois clique em **Picture** no chat, ou anexe imagens no seu app. Com menos de 24 GB de memória de vídeo, o codificador de imagens roda no processador, tanto na NVIDIA quanto na AMD. | Ainda não. | Ele só lê texto. | Ele só lê texto. | Ele só lê texto. | Ele só lê texto. | Responda sim para "Images?" na instalação, e depois como no Qwen3.8-Flash-Next. Numa placa com menos de 16 GB, o codificador de imagens roda no processador, e uma imagem leva alguns segundos. O Clover só lê texto. |
+| **Imagens** | Responda sim para "Images?" na instalação. Depois anexe imagens no seu app. Com menos de 24 GB de memória de vídeo, o codificador de imagens roda no processador, tanto na NVIDIA quanto na AMD. | Ainda não. | Ele só lê texto. | Ele só lê texto. | Ele só lê texto. | Ele só lê texto. | Responda sim para "Images?" na instalação, e depois como no Qwen3.8-Flash-Next. Numa placa com menos de 16 GB, o codificador de imagens roda no processador, e uma imagem leva alguns segundos. O Clover só lê texto. |
 | **Uma requisição por vez** | Por padrão, o PolyStrata responde uma requisição e as outras esperam. Para responder várias ao mesmo tempo, defina `"parallel": 2` ([BATCHING.md](docs/BATCHING.md)). Numa placa de 12 GB, isso deixa cada resposta mais lenta. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. |
 | **Várias conversas** | Por padrão várias ficam na RAM enquanto houver espaço, então as mensagens seguintes e os agentes que se revezam começam em segundos ([detalhes](docs/DETAILS.md#conversation-cache)). | A última é mantida. A instalação pergunta se deve manter várias na RAM, para que um agente e seus subagentes se revezem sem que os prompts sejam lidos de novo ([como](docs/GLM.md#several-conversations-at-once)). | Como o GLM 5.3 Flash. | Como o GLM 5.3 Flash. | Como o GLM 5.3 Flash. | Como o GLM 5.3 Flash. | Como o GLM 5.3 Flash. |
 | **Prompts longos** | O PolyStrata lê a primeira mensagem de uma conversa inteira, cerca de 1 minuto a cada 30,000 tokens. As mensagens seguintes começam em segundos. | A primeira mensagem é lida inteira, cerca de 40 segundos a cada 30,000 tokens. | A primeira mensagem é lida inteira, cerca de 29 segundos a cada 30,000 tokens. | A primeira mensagem é lida inteira: 30,000 tokens levam 1,3 a 1,5 segundo na estação de trabalho e 8 a 10 segundos no notebook de 8 GB. | A primeira mensagem é lida inteira: 30,000 tokens levam cerca de 2,3 segundos na estação de trabalho e 15 a 22 segundos no notebook de 8 GB. | A primeira mensagem é lida inteira: 30,000 tokens levam com Q2_K cerca de 6 segundos na estação de trabalho e cerca de 40 segundos no notebook de 8 GB. | A primeira mensagem é lida por inteiro: 30,000 tokens levam 4 a 5 segundos na estação de trabalho e 14 a 27 segundos no notebook de 8 GB. |
 
-Mais: [onde suas conversas ficam salvas](docs/INSTALL.md#where-things-are-stored), [a API](docs/DETAILS.md#using-it).
+Mais: [onde os arquivos ficam salvos](docs/INSTALL.md#where-things-are-stored), [a API](docs/DETAILS.md#using-it).
 
 ### Opcional: mais velocidade com uma placa quando o modelo inteiro cabe na RAM
 
