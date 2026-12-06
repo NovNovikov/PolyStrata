@@ -15,15 +15,18 @@ struct SessionSaveReclaimed {
 // Called BEFORE session_save_checkpoints selects a pointer into chain. Probe after each
 // eviction: freed capacity is not necessarily physical RAM returned by the allocator.
 // No allocation is needed here. Unknown telemetry / sizes cannot justify cache eviction.
-// Preserve explicit pins, required semantic anchors, and the checkpoint used for the admission estimate.
+// Preserve explicit pins and the required semantic set (or the legacy choice for a non-semantic SAVE).
 template<class Probe>
 SessionSaveReclaimed session_save_reclaim(std::vector<ConversationCheckpoint>& chain,
                                         ConversationCache& cache, const SessionSaveLive& live,
                                         uint64_t floor, Probe available,
-                                        const std::vector<int64_t>& semantic_anchors = {}) {
+                                        const std::vector<int64_t>& semantic_anchors = {},
+                                        bool stream_save = false) {
     SessionSaveReclaimed out;
-    const auto* selected = session_deepest_checkpoint(chain);
-    const uint64_t need = session_save_peak_bytes(selected, live);
+    const auto* selected = semantic_anchors.empty() ? session_deepest_checkpoint(chain) : nullptr;
+    const uint64_t need = semantic_anchors.empty() ? session_save_peak_bytes(selected, live)
+                        : stream_save ? session_stream_peak_bytes(live)
+                                      : session_save_required_peak_bytes(chain, live, semantic_anchors);
     auto room = available();
     auto done = [&] { return !room || need == UINT64_MAX || conversation_memory_admit(room, need, floor); };
     if (done()) return out;

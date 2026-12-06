@@ -1317,6 +1317,29 @@ uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const Se
     return n;
 }
 
+static const ConversationCheckpoint* checkpoint_at_position(const std::vector<ConversationCheckpoint>& chain,
+                                                             int64_t pos) {
+    if (pos <= 0) return nullptr;
+    for (const auto& c : chain)
+        if (c.ids.size() == uint64_t(pos)) return &c;
+    return nullptr;
+}
+
+static uint64_t session_save_add_checkpoint(uint64_t need, const ConversationCheckpoint& c) {
+    return sat_add(need, sat_mul(2, c.bytes()));  // the list handed to capture and the copy in the image
+}
+
+uint64_t session_save_required_peak_bytes(const std::vector<ConversationCheckpoint>& chain,
+                                          const SessionSaveLive& live, const std::vector<int64_t>& anchors) {
+    uint64_t need = session_save_peak_bytes(nullptr, live);
+    for (const int64_t pos : anchors) {
+        const auto* c = checkpoint_at_position(chain, pos);
+        if (!c) return UINT64_MAX;
+        need = session_save_add_checkpoint(need, *c);
+    }
+    return need;
+}
+
 uint64_t session_stream_peak_bytes(const SessionSaveLive& live) {
     uint64_t n = sat_add(kBlock, uint64_t(1) << 20);                          // write buffer, small vectors
     n = sat_add(n, sat_mul(live.tokens, sizeof(int32_t)));                    // its token list
@@ -1328,8 +1351,47 @@ uint64_t session_stream_peak_bytes(const SessionSaveLive& live) {
 bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why,
-                              size_t max_checkpoints) {
+                              size_t max_checkpoints, const std::vector<int64_t>& semantic_anchors,
+                              int64_t semantic_tail) {
     out.clear();
+    if (!semantic_anchors.empty()) {
+        if (semantic_anchors.size() > max_checkpoints) {
+            why = "the session checkpoint limit is smaller than the required semantic set";
+            return false;
+        }
+        // Select by reference first: unrelated checkpoints must not spend any SAVE RAM.
+        std::vector<const ConversationCheckpoint*> required;
+        required.reserve(semantic_anchors.size());
+        uint64_t need = session_save_peak_bytes(nullptr, live);
+        for (auto it = semantic_anchors.rbegin(); it != semantic_anchors.rend(); ++it) {
+            const auto* c = checkpoint_at_position(chain, *it);
+            if (!c) {
+                why = "a requested semantic checkpoint is missing";
+                return false;
+            }
+            required.push_back(c);
+            need = session_save_add_checkpoint(need, *c);
+        }
+        // Both admission decisions happen before the first copy. Partial semantic files are not valid.
+        if (admit && !admit(need, why)) return false;
+        const ConversationCheckpoint* tail = nullptr;
+        if (required.size() < max_checkpoints &&
+            !std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), semantic_tail)) {
+            tail = checkpoint_at_position(chain, semantic_tail);
+            std::string optional_why;
+            if (tail && admit && !admit(session_save_add_checkpoint(need, *tail), optional_why)) tail = nullptr;
+        }
+        out.reserve(required.size() + (tail != nullptr));
+        for (const auto* c : required) {
+            if (tail && tail->ids.size() > c->ids.size()) {
+                out.push_back(*tail);
+                tail = nullptr;
+            }
+            out.push_back(*c);
+        }
+        if (tail) out.push_back(*tail);
+        return true;
+    }
     if (chain.empty()) return true;
     // every checkpoint RAM admits, deepest first: a file carrying them lets a prompt that DIVERGES from
     // the stored conversation resume at the deepest checkpoint under the divergence, not only at the end
@@ -1344,7 +1406,7 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
     if (max_checkpoints < order.size()) order.resize(max_checkpoints);
     uint64_t need = session_save_peak_bytes(nullptr, live);
     for (const ConversationCheckpoint* c : order) {
-        const uint64_t next = sat_add(need, sat_mul(2, c->bytes()));   // the list and the image's copy
+        const uint64_t next = session_save_add_checkpoint(need, *c);
         std::string w;
         if (admit && !admit(next, w)) {
             if (out.empty()) { why = w; return false; }   // the deepest one refused: nothing to save

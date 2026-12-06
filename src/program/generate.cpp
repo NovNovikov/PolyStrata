@@ -15544,12 +15544,9 @@ int main(int argc, char** argv) {
                     };
                     double capture_ms = 0;
                     try {
-                        // RAM PREFLIGHT for the save (not a reservation), BEFORE anything is copied: the deepest
-                        // checkpoint is chosen by reference, and the copies it will take (the list below and the one
-                        // in `meta`), the copied live running state with its tokens and images, the K/V source
-                        // directory and the 16 MiB write buffer are asked for above the parking floor.  Only the
-                        // deepest checkpoint goes to disk (the next turn's resume point); the K/V is streamed from
-                        // the authoritative pools straight into the file, without a full host capture.
+                        // RAM preflight before copying: the live state, any admitted checkpoint copies,
+                        // the K/V directory and the write buffer must fit above the parking floor.
+                        // The K/V itself streams from the authoritative pools.
                         strata::core::SessionSaveLive sl;
                         {
                             strata::core::ConversationStateSizes z;
@@ -15568,7 +15565,8 @@ int main(int argc, char** argv) {
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         if (o.session_save_reclaim) {
                             const auto freed = strata::core::session_save_reclaim(
-                                checks, conversations, sl, floor, strata::core::available_host_bytes, semantic_anchors);
+                                checks, conversations, sl, floor, strata::core::available_host_bytes,
+                                semantic_anchors, o.session_stream_save);
                             if (freed.bytes || freed.checkpoints || freed.parked) {
                                 // A removed tail must not mark a later checkpoint at this length as a tail.
                                 if (tail_ckpt_len >= 0 && std::none_of(checks.begin(), checks.end(), [&](const auto& c) {
@@ -15635,7 +15633,8 @@ int main(int argc, char** argv) {
                                 if (c.ids) saved_positions.push_back(c.ids->size());
                         } else {
                         if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why,
-                                                                    (size_t) std::max(o.prompt_cache, 1))) {
+                                                                    (size_t) std::max(o.prompt_cache, 1),
+                                                                    semantic_anchors, semantic_tail)) {
                             refuse(why, strata::core::SessionError::memory);
                             continue;
                         }
@@ -15649,16 +15648,6 @@ int main(int argc, char** argv) {
                                                                          err)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
-                        }
-                        if (!semantic_anchors.empty()) {
-                            auto& cs = meta.checkpoints;
-                            cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const auto& c) {
-                                return !wanted_checkpoint(c.ids.size());
-                            }), cs.end());
-                            const bool missing = std::any_of(semantic_anchors.begin(), semantic_anchors.end(), [&](int64_t p) {
-                                return std::none_of(cs.begin(), cs.end(), [&](const auto& c) { return (int64_t) c.ids.size() == p; });
-                            });
-                            if (missing) { refuse("a requested semantic checkpoint is missing", strata::core::SessionError::memory); continue; }
                         }
                         kept = meta.checkpoints.size();
                         capture_ms = ms();

@@ -722,6 +722,52 @@ int main() {
         check(session_phase_limit_s(0) == 60 && session_phase_limit_s(1198691396) == 60 + (1198691396 >> 22) &&
               session_phase_limit_s(UINT64_MAX) == 3600, "phase limit: 60 s + 1 s per 4 MiB, at most an hour");
     }
+    // Copying SAVE filters before spending RAM, and optional tail copies never crowd out the anchors.
+    {
+        const std::vector<ConversationCheckpoint> chain{
+            checkpoint(150, 2), checkpoint(140, 3), checkpoint(130, 4),
+            checkpoint(100, 5), checkpoint(80, 6), checkpoint(10, 7)};
+        const std::vector<int64_t> anchors{10, 80, 130};
+        const SessionSaveLive live{};
+        const uint64_t need = session_save_peak_bytes(nullptr, live) +
+                              2 * (chain[2].bytes() + chain[4].bytes() + chain[5].bytes());
+        const uint64_t with_tail = need + 2 * chain[0].bytes();
+        std::vector<ConversationCheckpoint> out;
+        std::vector<uint64_t> asked;
+        std::string why;
+        uint64_t budget = with_tail;
+        const auto admit = [&](uint64_t bytes, std::string& w) {
+            check(out.empty(), "semantic SAVE: all admission decisions precede the first copy");
+            asked.push_back(bytes);
+            if (bytes <= budget) return true;
+            w = "low RAM";
+            return false;
+        };
+        check(session_save_checkpoints(chain, live, admit, out, why, 6, anchors, 150) &&
+              asked == std::vector<uint64_t>{need, with_tail} && out.size() == 4 &&
+              same_checkpoint(out[0], chain[0]) && same_checkpoint(out[1], chain[2]) &&
+              same_checkpoint(out[2], chain[4]) && same_checkpoint(out[3], chain[5]),
+              "semantic SAVE: four-state budget saves the three anchors plus tail, not unrelated deeper states");
+        budget = need;
+        asked.clear();
+        check(session_save_checkpoints(chain, live, admit, out, why, 6, anchors, 150) &&
+              asked == std::vector<uint64_t>{need, with_tail} && out.size() == 3 &&
+              same_checkpoint(out[0], chain[2]) && same_checkpoint(out[1], chain[4]) &&
+              same_checkpoint(out[2], chain[5]), "semantic SAVE: drop optional tail before any required anchor");
+        asked.clear();
+        check(session_save_checkpoints(chain, live, admit, out, why, 3, anchors, 150) &&
+              asked == std::vector<uint64_t>{need} && out.size() == 3,
+              "semantic SAVE: reserve the file's slots for the required set");
+        budget = need - 1;
+        asked.clear();
+        check(!session_save_checkpoints(chain, live, admit, out, why, 6, anchors, 150) &&
+              asked == std::vector<uint64_t>{need} && out.empty() && why == "low RAM",
+              "semantic SAVE: insufficient RAM refuses before copying any part of the required set");
+        asked.clear();
+        check(!session_save_checkpoints(chain, live, admit, out, why, 6, {10, 81, 130}, 150) &&
+              asked.empty() && out.empty() && why == "a requested semantic checkpoint is missing",
+              "semantic SAVE: a missing anchor refuses before admission");
+    }
     // A: the SAVE's RAM preflight comes BEFORE the checkpoint is copied
     {
         std::vector<ConversationCheckpoint> chain;
