@@ -76,6 +76,22 @@ int main() {
               "do not capture a non-anchor or a future anchor at resume");
         check(!capture_resume_anchor(resume, anchors, [](int64_t) { return false; }),
               "propagate a fatal capture error at the resume boundary");
+        using strata::program::conv_cache::clear_semantic_checkpoints;
+        using strata::program::conv_cache::discard_replaced_tail;
+        constexpr int64_t old_tail = 80000;
+        std::vector<int64_t> required{10000, old_tail};
+        int64_t semantic_tail = 99999;
+        check(semantic_resume(90000, required, {10000, old_tail}) == 90000,
+              "an old message tail already supplies a required anchor behind resume");
+        check(!discard_replaced_tail(old_tail, old_tail, required),
+              "a new message tail must not delete the old tail once it is required");
+        check(discard_replaced_tail(old_tail, old_tail, {10000}),
+              "ordinary tail replacement still discards the old optional checkpoint");
+        check(!discard_replaced_tail(10000, old_tail, {}) && !discard_replaced_tail(10000, -1, {}),
+              "tail replacement does not delete unrelated checkpoints");
+        clear_semantic_checkpoints(required, semantic_tail);
+        check(required.empty() && semantic_tail == -1,
+              "RESTORE into a different session leaves no old anchors or semantic tail for SAVE");
         const uint64_t stamps[] = {1, 2, 3, 4, 5, 6};
         const bool protected_semantic[] = {false, true, true, true, false, false};
         check(eviction_victim(stamps, 6, 5, nullptr, protected_semantic) == 4,

@@ -31,6 +31,18 @@
 
 namespace strata::program::conv_cache {
 
+// Required anchors and the optional semantic tail belong to the current request, not the disk image.
+inline void clear_semantic_checkpoints(std::vector<int64_t>& anchors, int64_t& semantic_tail) {
+    anchors.clear();
+    semantic_tail = -1;
+}
+
+// A reused message tail can become required for the new request without being recaptured.
+inline bool discard_replaced_tail(int64_t length, int64_t previous_tail, const std::vector<int64_t>& anchors) {
+    return previous_tail >= 0 && length == previous_tail &&
+           !std::binary_search(anchors.begin(), anchors.end(), length);
+}
+
 // Recreate the first missing semantic anchor behind the current state from the nearest earlier checkpoint.
 // Returns the original resume when no rewind is needed. `available` contains matching checkpoints only.
 inline int64_t semantic_resume(int64_t resume, const std::vector<int64_t>& anchors,
