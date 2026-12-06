@@ -190,7 +190,7 @@ def entry_pairs(meta: dict) -> list[tuple[int, str]]:
 
 
 def find_best(dir: Path, ids, keys: str, model: str, floor: int,
-              entries=None, max_saved_tokens: int = 0) -> tuple[str, dict] | None:
+              entries=None, max_saved_tokens: int = 0, image_keys=None) -> tuple[str, dict] | None:
     """The longest stored prefix this prompt starts with (keys equal, prefix hash equal).
 
     The matched prefix length decides first: that is as deep as a restore can mount.
@@ -221,7 +221,7 @@ def find_best(dir: Path, ids, keys: str, model: str, floor: int,
     if not want:
         return None
     hashes = prefix_hashes(ids, sorted(want))
-    best: tuple[tuple[int, int], str, dict] | None = None
+    best: tuple[tuple[int, int, int], str, dict] | None = None
     for session, meta in entries:
         try:
             size = int(meta.get("ntokens") or 0)
@@ -230,7 +230,8 @@ def find_best(dir: Path, ids, keys: str, model: str, floor: int,
         for length, sha in entry_pairs(meta):
             if length not in hashes or hashes[length] != sha:
                 continue
-            rank = (length, -max(0, size - length))   # longer match first; past that, the state that mounts whole
+            same_images = int(bool(image_keys) and meta.get("image_keys") == image_keys)
+            rank = (length, same_images, -max(0, size - length))
             if best is None or rank > best[0]:
                 best = (rank, session, meta)
     if best is not None:

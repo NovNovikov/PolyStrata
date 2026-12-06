@@ -415,6 +415,9 @@ int main() {
         Fake e;
         Conversations<Fake> kept(e, o);
         auto prompt = text(77, 1000);
+        // take_pictures() represents visual rows by negative IDs derived from the image embeddings.
+        prompt[600] = -101;
+        prompt[601] = -102;
         const auto read = [&](const std::vector<int32_t>& ids, const std::vector<int64_t>& anchors) {
             const int64_t from = kept.resume(ids, &anchors);
             std::vector<std::pair<int64_t, uint8_t*>> due;
@@ -471,8 +474,16 @@ int main() {
                   Conversations<Fake>::SLoad::ok && cold.holds(prompt),
               "a fresh engine restores the saved state bit for bit");
         auto fork = prompt;
-        fork[600] ^= 1;
-        check(restored.resume(fork, &moved) == 500, "a branch reuses the last matching real checkpoint");
+        fork[600] = -201;
+        fork[601] = -202;
+        const int64_t image_from = restored.resume(fork, &moved);
+        check(image_from == 500, "changed image reuses the checkpoint before it, not one after it");
+        for (int64_t i = image_from; i < (int64_t) fork.size(); ++i) {
+            restored.before(i, i + 1 == (int64_t) fork.size());
+            cold.eval(fork.data() + i, 1);
+            restored.read(fork.data() + i, 1);
+        }
+        check(cold.holds(fork), "changed image is reread into the restored state");
         std::filesystem::remove_all(own);
     }
 

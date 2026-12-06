@@ -3956,6 +3956,12 @@ class Service:
         if not pairs:
             return
         sha_full = pairs[0][1]
+        # Placeholder IDs alone do not distinguish two images with the same row count. Keep their files
+        # distinct, while retaining token-only prefix hashes so a state before an image can still match.
+        image_keys = (sampling or {}).get("strata_img_keys")
+        if (isinstance(image_keys, list) and image_keys and
+                all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k) for k in image_keys)):
+            sha_full = hashlib.sha256((sha_full + ":" + ",".join(image_keys)).encode("ascii")).hexdigest()
         entries = self._auto_index.entries(store)
         try:
             if auto_sessions.covered(store, self.model, keys, sha_full, entries):
@@ -3997,6 +4003,7 @@ class Service:
                                                       "ntokens": pairs[0][0] if pairs else len(full),
                                                       "saved_tokens": int(r.get("tokens") or len(full)),
                                                       "sha256": sha_full,
+                                                      "image_keys": image_keys if isinstance(image_keys, list) else [],
                                                       "prefixes": [[length, sha] for length, sha in pairs],
                                                       "bytes": int(r.get("bytes") or 0)})
             self._auto_index.invalidate()
@@ -4021,7 +4028,8 @@ class Service:
             entries = self._auto_index.entries(store)
             # A checkpoint after a short system prompt is still useful in a long request.
             found = auto_sessions.find_best(store, ids, keys, self.model, 1, entries,
-                                            int(getattr(self.engine, "max_context", 0) or 0))
+                                            int(getattr(self.engine, "max_context", 0) or 0),
+                                            (sampling or {}).get("strata_img_keys"))
         except OSError:
             return 0
         if found is None:
@@ -4997,7 +5005,13 @@ class Service:
             literal = self.tok.encode(mark, parse_special=False)
             begin, end = ([one(around[0])], [one(around[1])]) if around else ([], [])
             out, k = [], 0
+            # A checkpoint is a prefix length, so map it before consuming the token at that boundary.
+            # Mapping only requested boundaries avoids another prompt-sized allocation.
+            wanted = set(checkpoint_positions)
+            mapped = []
             for j, t in enumerate(ids):
+                if j in wanted:
+                    mapped.append(len(out))
                 if t == pad and (k < len(encoded) if start is None else j > 0 and ids[j - 1] == start):
                     # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
                     if k == len(encoded):
@@ -5010,6 +5024,7 @@ class Service:
                     out.append(t)
             if k != len(encoded):
                 raise ValueError("the prompt and its images do not match")
+            checkpoint_positions = sorted({p for p in mapped if 0 < p < len(out) - 1})
             ids = out
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -5054,11 +5069,8 @@ class Service:
             write_temporary(combined, [p for p, _ in encoded])
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
-        # Image rows expand one placeholder into many engine tokens, so text-prefix positions would no longer be
-        # valid. The existing end checkpoint still covers those requests; textual chats get the three assistant
-        # history anchors. Thread-local state follows the request through _run without exposing an internal field in
-        # any API request or response.
-        self.checkpoints.positions = [] if images else checkpoint_positions
+        # Thread-local state follows the request through _run without exposing an internal field in the API.
+        self.checkpoints.positions = checkpoint_positions
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt

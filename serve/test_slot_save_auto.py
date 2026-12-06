@@ -365,6 +365,27 @@ class Hooks(unittest.TestCase):
         other = {**new_pic, "temperature": 0.3}              # only a knob differs: the state still mounts
         self.assertEqual(self.svc.auto_restore_session(again, other), 2050)
 
+    def test_same_placeholder_tokens_with_changed_picture_save_separate_files(self):
+        self.svc.slot_save_auto = True
+        self.engine.saved = len(self.ids)
+        self.engine.saved_marks = [100, 1500, len(self.ids)]
+        first = {**self.sampling(), "strata_img_keys": ["aaaaaaaaaaaaaaaa"]}
+        changed = {**self.sampling(), "strata_img_keys": ["bbbbbbbbbbbbbbbb"]}
+        self.svc.auto_save_session(self.ids, [], first)
+        self.svc.auto_save_session(self.ids, [], changed)
+        entries = auto.list_entries(auto.auto_dir(self.dir.name))
+        self.assertEqual(len(entries), 2)
+        self.assertNotEqual(entries[0][0], entries[1][0])
+        for _, meta in entries:
+            self.assertEqual([p for p, _ in auto.entry_pairs(meta)], [len(self.ids), 1500, 100])
+        store = auto.auto_dir(self.dir.name)
+        keys = self.svc.auto_session_keys(self.ids, changed)
+        found = auto.find_best(store, self.ids, keys, self.svc.model, 1, entries,
+                               image_keys=changed["strata_img_keys"])
+        self.assertEqual(found[1]["image_keys"], changed["strata_img_keys"])
+        self.svc.auto_save_session(self.ids, [], changed)
+        self.assertEqual(len(auto.list_entries(auto.auto_dir(self.dir.name))), 2)
+
     def test_save_below_floor_skipped(self):
         self.svc.slot_save_auto = True
         self.svc.auto_save_session(make_ids(100), [1], self.sampling())
