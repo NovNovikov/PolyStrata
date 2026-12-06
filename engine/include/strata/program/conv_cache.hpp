@@ -45,6 +45,13 @@ inline int64_t semantic_resume(int64_t resume, const std::vector<int64_t>& ancho
     return resume;
 }
 
+// The engine already holds the prefix at this boundary. Capture it before reading more tokens;
+// anchors strictly behind it are handled by semantic_resume, and later ones by the prompt cuts.
+template<class Capture>
+bool capture_resume_anchor(int64_t at, const std::vector<int64_t>& anchors, Capture capture) {
+    return !std::binary_search(anchors.begin(), anchors.end(), at) || capture(at);
+}
+
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
 /// are the items' last-use stamps; the caller owns the chain and erases the returned index.  Pure and
 /// deterministic so conv_cache_test.cpp can walk the scenarios by hand.

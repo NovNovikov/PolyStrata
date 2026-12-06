@@ -4,6 +4,8 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 
+#include <algorithm>
+
 namespace strata::core {
 
 struct SessionSaveReclaimed {
@@ -13,11 +15,12 @@ struct SessionSaveReclaimed {
 // Called BEFORE session_save_checkpoints selects a pointer into chain. Probe after each
 // eviction: freed capacity is not necessarily physical RAM returned by the allocator.
 // No allocation is needed here. Unknown telemetry / sizes cannot justify cache eviction.
-// Preserve every explicit pin and exactly the checkpoint the file would have selected.
+// Preserve explicit pins, required semantic anchors, and the checkpoint used for the admission estimate.
 template<class Probe>
 SessionSaveReclaimed session_save_reclaim(std::vector<ConversationCheckpoint>& chain,
                                         ConversationCache& cache, const SessionSaveLive& live,
-                                        uint64_t floor, Probe available) {
+                                        uint64_t floor, Probe available,
+                                        const std::vector<int64_t>& semantic_anchors = {}) {
     SessionSaveReclaimed out;
     const auto* selected = session_deepest_checkpoint(chain);
     const uint64_t need = session_save_peak_bytes(selected, live);
@@ -41,7 +44,8 @@ SessionSaveReclaimed session_save_reclaim(std::vector<ConversationCheckpoint>& c
     size_t keep = selected ? size_t(selected - chain.data()) : chain.size();
     // Erase from the back to preserve order, ties and the selected checkpoint's storage.
     for (size_t i = chain.size(); i-- > 0;) {
-        if (i == keep || chain[i].pinned) continue;
+        if (i == keep || chain[i].pinned ||
+            std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), int64_t(chain[i].ids.size()))) continue;
         out.bytes += chain[i].bytes();
         chain.erase(chain.begin() + static_cast<std::ptrdiff_t>(i));
         if (i < keep) --keep;

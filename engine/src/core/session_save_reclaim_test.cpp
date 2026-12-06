@@ -106,6 +106,28 @@ int main() {
               && out.empty() && why == "low RAM", "still refused before copying when reclamation is insufficient");
     }
     {
+        std::vector<ConversationCheckpoint> chain{
+            checkpoint(100), checkpoint(200), checkpoint(300, true),
+            checkpoint(400), checkpoint(500), checkpoint(600)};
+        const std::vector<int64_t> anchors{100, 400};
+        const auto* anchor_storage = chain[3].gdn.data();
+        ConversationCache cache(1u << 20, 10);
+        park(cache, 10);
+        deny_alloc = true;
+        const auto r = session_save_reclaim(chain, cache, live, floor,
+                                            [] { return std::optional<uint64_t>(0); }, anchors);
+        deny_alloc = false;
+        check(r.checkpoints == 3 && r.parked == 1 && chain.size() == 3,
+              "reclaim optional checkpoints and parked slots under pressure");
+        check(chain[0].ids.size() == 100 && chain[1].ids.size() == 300 && chain[1].pinned &&
+              chain[2].ids.size() == 400 && chain[2].gdn.data() == anchor_storage && !chain[2].pinned,
+              "all semantic anchors and explicit pins survive in order without copying or retagging");
+        std::vector<ConversationCheckpoint> out; std::string why;
+        check(session_save_checkpoints(chain, live, [](uint64_t, std::string&) { return true; }, out, why) &&
+              out.size() == 3 && out.front().ids.size() == 400 && out.back().ids.size() == 100,
+              "both required anchors still reach copying SAVE after reclaim");
+    }
+    {
         std::vector<ConversationCheckpoint> chain;
         ConversationCache cache(0, 0);
         auto r = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); });

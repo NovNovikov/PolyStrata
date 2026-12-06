@@ -65,6 +65,18 @@ int main() {
               "missing first semantic checkpoint: restart at zero");
         check(semantic_resume(400, {100, 500, 700}, {100, 300}) == 400,
               "future checkpoints do not cause a rewind");
+        using strata::program::conv_cache::capture_resume_anchor;
+        const std::vector<int64_t> anchors{100, 150000, 170000};
+        const auto resume = semantic_resume(150000, anchors, {100, 149000});
+        check(resume == 150000, "an anchor at the live boundary does not rewind");
+        std::vector<int64_t> captured;
+        const auto capture = [&](int64_t p) { captured.push_back(p); return true; };
+        check(capture_resume_anchor(resume, anchors, capture) && captured == std::vector<int64_t>{150000},
+              "capture the missing boundary from the current state before reading more tokens");
+        check(capture_resume_anchor(149000, anchors, capture) && captured.size() == 1,
+              "do not capture a non-anchor or a future anchor at resume");
+        check(!capture_resume_anchor(resume, anchors, [](int64_t) { return false; }),
+              "propagate a fatal capture error at the resume boundary");
         const uint64_t stamps[] = {1, 2, 3, 4, 5, 6};
         const bool protected_semantic[] = {false, true, true, true, false, false};
         check(eviction_victim(stamps, 6, 5, nullptr, protected_semantic) == 4,
