@@ -14631,9 +14631,12 @@ int main(int argc, char** argv) {
             }
             c.used = ++check_clock;
             if (seg_plan.chunk > 0 && L > seg_plan.from && L < seg_plan.to) c.plan = seg_plan;   // inside a planned segment
-            if (as_tail) {   // only one tail checkpoint stays alive: the previous request's goes
+            if (as_tail) {   // replace the designation, but retain an old tail that is now required
                 const int64_t old_tail = tail_ckpt_len;
-                auto old = [&](const ConvCheckpoint& k) { return old_tail >= 0 && (int64_t) k.ids.size() == old_tail; };
+                auto old = [&](const ConvCheckpoint& k) {
+                    return strata::program::conv_cache::discard_replaced_tail((int64_t) k.ids.size(),
+                                                                              old_tail, semantic_anchors);
+                };
                 if (ckpt_pool.on())
                     ckpt_pool.erase_if(checks, old);
                 else
@@ -18764,6 +18767,10 @@ int main(int argc, char** argv) {
                     live = std::move(image.live.ids);
                     live_imgs = std::move(image.live.imgs);
                     checks = std::move(image.checkpoints);
+                    // The disk image has no request-local anchors or tail designation. Discard the old
+                    // session's policy only after the new state has been restored successfully.
+                    strata::program::conv_cache::clear_semantic_checkpoints(semantic_anchors, semantic_tail);
+                    tail_ckpt_len = -1;
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;
                     live_ok = true;
@@ -19122,8 +19129,7 @@ int main(int argc, char** argv) {
                 wait_before[(size_t) r] = remote_experts[(size_t) r].ms_wait();
             }
             cur = ids;
-            semantic_anchors.clear();
-            semantic_tail = -1;
+            strata::program::conv_cache::clear_semantic_checkpoints(semantic_anchors, semantic_tail);
             if (req_ckpt && !req_anchors.empty() && (o.prompt_cache < 5 || o.batch > 0 || !stages.empty() || multi_gpu))
                 std::fprintf(stderr, "strata serve: semantic disk checkpoints need --prompt-cache 5 or more and one non-batched GPU; using the ordinary cache\n");
             if (req_ckpt && o.prompt_cache >= 5 && o.batch <= 0 && stages.empty() && !multi_gpu) {
