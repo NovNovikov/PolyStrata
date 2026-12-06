@@ -12472,7 +12472,7 @@ int main(int argc, char** argv) {
                 const int64_t old_tail = tail_ckpt_len;
                 auto old = [&](const ConvCheckpoint& k) {
                     return strata::program::conv_cache::discard_replaced_tail((int64_t) k.ids.size(),
-                                                                              old_tail, semantic_anchors);
+                                                                              old_tail, k.pinned, semantic_anchors);
                 };
                 if (ckpt_pool.on())
                     ckpt_pool.erase_if(checks, old);

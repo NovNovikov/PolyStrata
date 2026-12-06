@@ -83,11 +83,13 @@ int main() {
         int64_t semantic_tail = 99999;
         check(semantic_resume(90000, required, {10000, old_tail}) == 90000,
               "an old message tail already supplies a required anchor behind resume");
-        check(!discard_replaced_tail(old_tail, old_tail, required),
+        check(!discard_replaced_tail(old_tail, old_tail, false, required),
               "a new message tail must not delete the old tail once it is required");
-        check(discard_replaced_tail(old_tail, old_tail, {10000}),
+        check(!discard_replaced_tail(old_tail, old_tail, true, {}),
+              "a new message tail must not delete an explicitly pinned old tail without semantic anchors");
+        check(discard_replaced_tail(old_tail, old_tail, false, {10000}),
               "ordinary tail replacement still discards the old optional checkpoint");
-        check(!discard_replaced_tail(10000, old_tail, {}) && !discard_replaced_tail(10000, -1, {}),
+        check(!discard_replaced_tail(10000, old_tail, false, {}) && !discard_replaced_tail(10000, -1, false, {}),
               "tail replacement does not delete unrelated checkpoints");
         clear_semantic_checkpoints(required, semantic_tail);
         check(required.empty() && semantic_tail == -1,
