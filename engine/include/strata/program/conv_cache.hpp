@@ -26,8 +26,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <vector>
 
 namespace strata::program::conv_cache {
+
+// Recreate the first missing semantic anchor behind the current state from the nearest earlier checkpoint.
+// Returns the original resume when no rewind is needed. `available` contains matching checkpoints only.
+inline int64_t semantic_resume(int64_t resume, const std::vector<int64_t>& anchors,
+                               const std::vector<int64_t>& available) {
+    for (const int64_t p : anchors) {
+        if (p >= resume) break;
+        if (std::find(available.begin(), available.end(), p) != available.end()) continue;
+        int64_t earlier = 0;
+        for (const int64_t c : available) if (c <= p) earlier = std::max(earlier, c);
+        return earlier;
+    }
+    return resume;
+}
 
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
 /// are the items' last-use stamps; the caller owns the chain and erases the returned index.  Pure and

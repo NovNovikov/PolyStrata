@@ -55,6 +55,21 @@ int64_t reuse_after_edit(bool spread, int64_t root, int64_t turn, int turns, int
 }
 
 int main() {
+    {
+        using strata::program::conv_cache::semantic_resume;
+        check(semantic_resume(900, {100, 400, 700}, {100, 400, 700, 800}) == 900,
+              "semantic checkpoints already present: keep the fast resume");
+        check(semantic_resume(900, {100, 500, 700}, {100, 400, 700, 800}) == 400,
+              "missing semantic checkpoint: rewind to nearest earlier state");
+        check(semantic_resume(900, {100, 500, 700}, {400, 700, 800}) == 0,
+              "missing first semantic checkpoint: restart at zero");
+        check(semantic_resume(400, {100, 500, 700}, {100, 300}) == 400,
+              "future checkpoints do not cause a rewind");
+        const uint64_t stamps[] = {1, 2, 3, 4, 5, 6};
+        const bool protected_semantic[] = {false, true, true, true, false, false};
+        check(eviction_victim(stamps, 6, 5, nullptr, protected_semantic) == 4,
+              "semantic checkpoints survive normal eviction");
+    }
     std::printf("conv_cache_test\n");
     {   // --prompt-cache-spread: 200 turns of 1,000 tokens after a 9,525-token system prompt, 6 checkpoints
         const int64_t end = 9525 + 200 * 1000;

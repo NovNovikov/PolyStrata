@@ -13340,6 +13340,8 @@ int main(int argc, char** argv) {
         // --short-read's default (64) is a class default where the staged fused entry takes the pieces the windows would otherwise read (Prefill::short_read_default); the user's own value wins
         if (!o.short_read_set) o.short_read = strata::prefill::Prefill::short_read_default(o.short_read);
         std::vector<ConvCheckpoint> checks;
+        std::vector<int64_t> semantic_anchors;
+        int64_t semantic_tail = -1;
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
         // continues from, the first cell built from a real row (kva_floor.hpp).  Empty without KVA.
         strata::prefill::KvaFloorRegistry kva_floors;
@@ -14217,9 +14219,10 @@ int main(int argc, char** argv) {
                 // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
                 std::unique_ptr<bool[]> pin_flags;
                 for (const ConvCheckpoint& k : checks)
-                    if (k.pinned) {
+                    if (k.pinned || std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), (int64_t) k.ids.size())) {
                         pin_flags.reset(new bool[checks.size()]);
-                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
+                        for (size_t i = 0; i < checks.size(); ++i)
+                            pin_flags[i] = checks[i].pinned || std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), (int64_t) checks[i].ids.size());
                         break;
                     }
                 std::vector<int64_t> lens;
@@ -17887,6 +17890,11 @@ int main(int argc, char** argv) {
                 if (save) {
                     if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
                     size_t bytes = 0, kept = 0;
+                    std::vector<size_t> saved_positions;
+                    const auto wanted_checkpoint = [&](size_t p) {
+                        return semantic_anchors.empty() || (int64_t) p == semantic_tail ||
+                               std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), (int64_t) p);
+                    };
                     double capture_ms = 0;
                     try {
                         // RAM PREFLIGHT for the save (not a reservation), BEFORE anything is copied: the deepest
@@ -17960,6 +17968,16 @@ int main(int argc, char** argv) {
                                 refuse(err, strata::core::SessionError::io);
                                 continue;
                             }
+                            if (!semantic_anchors.empty()) {
+                                auto& cs = stream.checkpoints;
+                                cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const auto& c) {
+                                    return !c.ids || !wanted_checkpoint(c.ids->size());
+                                }), cs.end());
+                                const bool missing = std::any_of(semantic_anchors.begin(), semantic_anchors.end(), [&](int64_t p) {
+                                    return std::none_of(cs.begin(), cs.end(), [&](const auto& c) { return c.ids && (int64_t) c.ids->size() == p; });
+                                });
+                                if (missing) { refuse("a requested semantic checkpoint is missing", strata::core::SessionError::memory); continue; }
+                            }
                             capture_ms = ms();
                             kept = stream.checkpoints.size();
                             if (!strata::core::session_file_write_stream(path, stream, sources, id, bytes,
@@ -17967,6 +17985,8 @@ int main(int argc, char** argv) {
                                 refuse(err, st.error, st.published);
                                 continue;
                             }
+                            for (const auto& c : stream.checkpoints)
+                                if (c.ids) saved_positions.push_back(c.ids->size());
                         } else {
                         if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why,
                                                                     (size_t) std::max(o.prompt_cache, 1))) {
@@ -17984,11 +18004,23 @@ int main(int argc, char** argv) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
+                        if (!semantic_anchors.empty()) {
+                            auto& cs = meta.checkpoints;
+                            cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const auto& c) {
+                                return !wanted_checkpoint(c.ids.size());
+                            }), cs.end());
+                            const bool missing = std::any_of(semantic_anchors.begin(), semantic_anchors.end(), [&](int64_t p) {
+                                return std::none_of(cs.begin(), cs.end(), [&](const auto& c) { return (int64_t) c.ids.size() == p; });
+                            });
+                            if (missing) { refuse("a requested semantic checkpoint is missing", strata::core::SessionError::memory); continue; }
+                        }
+                        kept = meta.checkpoints.size();
                         capture_ms = ms();
                         if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
                             refuse(err, st.error, st.published);
                             continue;
                         }
+                        for (const auto& c : meta.checkpoints) saved_positions.push_back(c.ids.size());
                         }
                         if (st.dir_flush_unsupported)
                             std::fprintf(stderr, "strata serve: session saved to %s; this filesystem cannot flush a "
@@ -18000,6 +18032,13 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
                                  "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
                                  path.c_str(), ms(), capture_ms);
+                    saved_positions.push_back(live.size());
+                    std::sort(saved_positions.begin(), saved_positions.end());
+                    saved_positions.erase(std::unique(saved_positions.begin(), saved_positions.end()), saved_positions.end());
+                    std::printf("INFO session_checkpoints=");
+                    for (size_t i = 0; i < saved_positions.size(); ++i)
+                        std::printf("%s%zu", i ? "," : "", saved_positions[i]);
+                    std::printf("\n");
                     std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
                 } else {
                     strata::core::SavedConversation image;
@@ -18136,6 +18175,7 @@ int main(int argc, char** argv) {
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
             // when that reaches --prompt-cache-root.  Absent = checkpointed as before.
             int req_ckpt = 1;
+            std::vector<int64_t> req_anchors;
             // prefill=1 (with max_new 0): split serving.  Read the prompt as a request would, up to the place where the first
             // verify window starts (the session holds n - 1 tokens, exactly what a next turn that continues it needs), and
             // stop: no token is made.  A SAVE after it is the hand-over to another engine (docs/SPLIT_SERVE.md).
@@ -18180,6 +18220,18 @@ int main(int argc, char** argv) {
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
+                    else if (key == "checkpoints") {
+                        const char* p = tok.c_str() + eq + 1;
+                        while (*p) {
+                            char* e = nullptr;
+                            const long long v = std::strtoll(p, &e, 10);
+                            if (e == p || v <= 0 || (*e && *e != ',')) { req_anchors.clear(); break; }
+                            req_anchors.push_back(v);
+                            if (!*e) break;
+                            p = e + 1;
+                        }
+                        if (req_anchors.size() > 3) req_anchors.clear();
+                    }
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "hold") {
@@ -18420,6 +18472,18 @@ int main(int argc, char** argv) {
                 wait_before[(size_t) r] = remote_experts[(size_t) r].ms_wait();
             }
             cur = ids;
+            semantic_anchors.clear();
+            semantic_tail = -1;
+            if (req_ckpt && !req_anchors.empty() && (o.prompt_cache < 5 || o.batch > 0 || !stages.empty() || multi_gpu))
+                std::fprintf(stderr, "strata serve: semantic disk checkpoints need --prompt-cache 5 or more and one non-batched GPU; using the ordinary cache\n");
+            if (req_ckpt && o.prompt_cache >= 5 && o.batch <= 0 && stages.empty() && !multi_gpu) {
+                for (const int64_t p : req_anchors)
+                    if (p > 0 && p < n - 1 && (!geni || !row_ptr[(size_t) p - 1] || !row_ptr[(size_t) p]))
+                        semantic_anchors.push_back(p);
+                std::sort(semantic_anchors.begin(), semantic_anchors.end());
+                semantic_anchors.erase(std::unique(semantic_anchors.begin(), semantic_anchors.end()), semantic_anchors.end());
+                if (!semantic_anchors.empty()) semantic_tail = n - 1;
+            }
             const Clock::time_point r0 = Clock::now();
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
             tr("r0");
@@ -19256,6 +19320,30 @@ int main(int argc, char** argv) {
                 live_ok = false;
                 checks.clear();
                 cvec_cached = want_cvec;
+            }
+            // A requested anchor behind a reused state must actually exist; rewind to the closest older
+            // matching checkpoint so the missing anchor can be captured during the normal prompt read.
+            if (!semantic_anchors.empty()) {
+                std::vector<int64_t> available;
+                for (const ConvCheckpoint& c : checks) if (starts_with(c.ids, c.imgs)) available.push_back((int64_t) c.ids.size());
+                const int64_t earlier = strata::program::conv_cache::semantic_resume(resume, semantic_anchors, available);
+                if (earlier < resume) {
+                    if (from_live && live_ok && park_worth) {
+                        // The normal async park may move checkpoints away; this rewind still needs them.
+                        auto move_policy = std::move(park_drops);
+                        park_drops = nullptr;
+                        const bool parked_ok = park_current(0);
+                        park_drops = std::move(move_policy);
+                        if (!parked_ok) {
+                            std::printf("ERR parking the conversation before a semantic checkpoint rewind failed\n");
+                            return 1;
+                        }
+                    }
+                    resume = earlier;
+                    from_live = false;
+                    lent_slot = -1;
+                    resume_plan = {};
+                }
             }
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
@@ -20718,10 +20806,11 @@ int main(int argc, char** argv) {
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
+            cuts.insert(cuts.end(), semantic_anchors.begin(), semantic_anchors.end());
             if (pin_at >= 0) {
                 cuts.push_back(pin_at);
-                std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
+            std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             int64_t at = read_from;
             // STRATA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
@@ -20805,8 +20894,10 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
+                if ((to == turn_at || to == root_at || to == message_at || to == pin_at || to == semantic_tail ||
+                     std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), to)) &&
+                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at &&
+                                   !std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), to))) {
                     if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
                         std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                         return 1;
