@@ -15568,7 +15568,7 @@ int main(int argc, char** argv) {
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         if (o.session_save_reclaim) {
                             const auto freed = strata::core::session_save_reclaim(
-                                checks, conversations, sl, floor, strata::core::available_host_bytes);
+                                checks, conversations, sl, floor, strata::core::available_host_bytes, semantic_anchors);
                             if (freed.bytes || freed.checkpoints || freed.parked) {
                                 // A removed tail must not mark a later checkpoint at this length as a tail.
                                 if (tail_ckpt_len >= 0 && std::none_of(checks.begin(), checks.end(), [&](const auto& c) {
@@ -18058,6 +18058,20 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+            auto capture_checkpoint = [&](int64_t pos, bool as_tail) {
+                if (checkpoint_at(pos, nullptr, as_tail)) return true;
+                if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
+                    std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
+                    return false;
+                }
+                std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
+                                     "above); the request goes on without it\n", (long long) pos);
+                return true;
+            };
+            // At a reused boundary the state is already exact. checkpoint_at reuses any existing snapshot.
+            if (!strata::program::conv_cache::capture_resume_anchor(at, semantic_anchors, [&](int64_t pos) {
+                    return capture_checkpoint(pos, false);
+                })) return 1;
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
@@ -18119,15 +18133,9 @@ int main(int argc, char** argv) {
                 at = to;
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at || to == semantic_tail ||
                      std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), to)) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at &&
-                                   !std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), to))) {
-                    if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
-                        std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
-                        return 1;
-                    }
-                    std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
-                                         "above); the request goes on without it\n", (long long) to);
-                }
+                    !capture_checkpoint(to, to == message_at && to != turn_at && to != root_at && to != pin_at &&
+                                        !std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), to)))
+                    return 1;
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
                 if (trace && to == message_at)
