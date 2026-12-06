@@ -3895,7 +3895,7 @@ class Service:
     # them changes one byte of a saved state, so none of them may decide whether one mounts.
     SAMPLING_KNOBS = frozenset(("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
                                 "frequency_penalty", "presence_penalty", "penalty_last_n", "seed",
-                                "strata_checkpoint", "strata_img_keys",       # strata_img_keys: #2228
+                                "strata_checkpoint", "strata_img_keys", "strata_img_spans",
                                 "image_pad"))                                  # 2026-11-22: the rest of #2228
 
     def _auto_store(self):
@@ -4004,6 +4004,8 @@ class Service:
                                                       "saved_tokens": int(r.get("tokens") or len(full)),
                                                       "sha256": sha_full,
                                                       "image_keys": image_keys if isinstance(image_keys, list) else [],
+                                                      "image_spans": (sampling or {}).get("strata_img_spans")
+                                                      if image_keys else [],
                                                       "prefixes": [[length, sha] for length, sha in pairs],
                                                       "bytes": int(r.get("bytes") or 0)})
             self._auto_index.invalidate()
@@ -4029,7 +4031,8 @@ class Service:
             # A checkpoint after a short system prompt is still useful in a long request.
             found = auto_sessions.find_best(store, ids, keys, self.model, 1, entries,
                                             int(getattr(self.engine, "max_context", 0) or 0),
-                                            (sampling or {}).get("strata_img_keys"))
+                                            (sampling or {}).get("strata_img_keys"),
+                                            (sampling or {}).get("strata_img_spans"))
         except OSError:
             return 0
         if found is None:
@@ -4072,7 +4075,9 @@ class Service:
             return 0
         lengths = [length for length, _ in auto_sessions.entry_pairs(meta) if 0 < length <= len(ids)]
         hashes = auto_sessions.prefix_hashes(ids, lengths)
-        n = max((length for length, sha in auto_sessions.entry_pairs(meta) if hashes.get(length) == sha), default=0)
+        n = max((length for length, sha in auto_sessions.entry_pairs(meta)
+                 if hashes.get(length) == sha and auto_sessions.images_match_prefix(
+                     meta.get("image_spans"), (sampling or {}).get("strata_img_spans"), length)), default=0)
         # Honest wording.  The engine's own ms covers its whole answer: the already-held
         # short-circuit (session_file_held, engine 57d503b3) reads the file's head only
         # (~860 KB for a 180K conversation) and answers in milliseconds, while a real
@@ -4967,6 +4972,7 @@ class Service:
         checkpoint_positions = self.assistant_checkpoint_positions(messages, tools, kwargs, ids)
         self.embeddings.path = None
         self.embeddings.keys = None
+        self.embeddings.spans = None
         if images:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
@@ -5005,6 +5011,7 @@ class Service:
             literal = self.tok.encode(mark, parse_special=False)
             begin, end = ([one(around[0])], [one(around[1])]) if around else ([], [])
             out, k = [], 0
+            image_spans = []
             # A checkpoint is a prefix length, so map it before consuming the token at that boundary.
             # Mapping only requested boundaries avoids another prompt-sized allocation.
             wanted = set(checkpoint_positions)
@@ -5016,6 +5023,8 @@ class Service:
                     # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
                     if k == len(encoded):
                         raise ValueError("the prompt and its images do not match")
+                    image_spans.append([len(out) + len(begin), len(out) + len(begin) + encoded[k][1],
+                                        Path(encoded[k][0]).stem[:16]])
                     out += begin + [pad] * encoded[k][1] + end
                     k += 1
                 elif t == pad:
@@ -5066,6 +5075,7 @@ class Service:
             # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
             # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
+            self.embeddings.spans = image_spans
             write_temporary(combined, [p for p, _ in encoded])
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
@@ -5353,8 +5363,11 @@ class Service:
         if self.warm_start and tools and not emb:
             self.keep_start(ids)
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
+        img_spans, self.embeddings.spans = getattr(self.embeddings, "spans", None), None
         if emb and img_keys:
-            sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
+            sampling = {**(sampling or {}), "strata_img_keys": img_keys, "strata_img_spans": img_spans}
+        elif not emb:
+            sampling = {**(sampling or {}), "strata_img_spans": []}
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,

@@ -189,8 +189,36 @@ def entry_pairs(meta: dict) -> list[tuple[int, str]]:
         return []
 
 
+def images_match_prefix(saved, current, length: int) -> bool:
+    """Whether image identities and their positions agree inside this token prefix.
+
+    A legacy file has no image coordinates. Before the request's first image it remains a candidate;
+    beyond that, do not claim a match which the index cannot verify. The engine still checks every restore.
+    """
+    if current is None:
+        return True  # legacy caller without image coordinates
+    def prefix(spans):
+        if not isinstance(spans, list):
+            return None
+        out = []
+        for item in spans:
+            if (not isinstance(item, (list, tuple)) or len(item) != 3 or
+                    not isinstance(item[0], int) or not isinstance(item[1], int) or
+                    isinstance(item[0], bool) or isinstance(item[1], bool) or
+                    item[0] < 0 or item[1] <= item[0] or not isinstance(item[2], str)):
+                return None
+            if item[0] < length:
+                out.append(tuple(item))
+        return out
+    actual = prefix(current)
+    if actual is None:
+        return False
+    old = prefix(saved)
+    return not actual if old is None else old == actual
+
+
 def find_best(dir: Path, ids, keys: str, model: str, floor: int,
-              entries=None, max_saved_tokens: int = 0, image_keys=None) -> tuple[str, dict] | None:
+              entries=None, max_saved_tokens: int = 0, image_keys=None, image_spans=None) -> tuple[str, dict] | None:
     """The longest stored prefix this prompt starts with (keys equal, prefix hash equal).
 
     The matched prefix length decides first: that is as deep as a restore can mount.
@@ -228,7 +256,8 @@ def find_best(dir: Path, ids, keys: str, model: str, floor: int,
         except (TypeError, ValueError):
             size = 0
         for length, sha in entry_pairs(meta):
-            if length not in hashes or hashes[length] != sha:
+            if (length not in hashes or hashes[length] != sha or
+                    not images_match_prefix(meta.get("image_spans"), image_spans, length)):
                 continue
             same_images = int(bool(image_keys) and meta.get("image_keys") == image_keys)
             rank = (length, same_images, -max(0, size - length))

@@ -54,6 +54,7 @@ class MultimodalCheckpoints(unittest.TestCase):
         self.assertEqual(points, [3, 6, 14])
         self.assertEqual(out[3:6], [pad] * 3)
         self.assertEqual(out[9:14], [pad] * 5)
+        self.assertEqual(self.svc.embeddings.spans, [[3, 6, 'a'], [9, 14, 'b']])
         self.assertEqual(self.vision.calls, ['a', 'b'])
 
     def test_before_after_and_wrapping_tokens(self):
@@ -63,6 +64,7 @@ class MultimodalCheckpoints(unittest.TestCase):
                                           around=('<|vision_start|>', '<|vision_end|>'))
         self.assertEqual(points, [1, 3, 8])
         self.assertEqual(out[4:7], [pad] * 3)
+        self.assertEqual(self.svc.embeddings.spans, [[4, 7, 'a']])
 
     def test_picture_before_or_after_all_checkpoints(self):
         pad = self.tok.encode('<|image_pad|>', parse_special=True)[0]

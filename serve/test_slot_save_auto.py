@@ -66,6 +66,28 @@ class Store(unittest.TestCase):
         self.assertIsNotNone(found)
         self.assertEqual(found[1]["ntokens"], 2500)
 
+    def test_find_best_compares_images_at_each_checkpoint(self):
+        ids = make_ids(2000)
+        sha = auto.prefix_hashes(ids, [200, 1500, 1600])
+        keys_a = [[300, 310, "a"]]
+        keys_b = [[300, 310, "b"]]
+        entries = [
+            ("a.bin", {"model": MODEL, "keys": KEYS, "ntokens": 1500, "image_spans": keys_a,
+                       "prefixes": [[1500, sha[1500]], [200, sha[200]]]}),
+            ("b.bin", {"model": MODEL, "keys": KEYS, "ntokens": 1600, "image_spans": keys_b,
+                       "prefixes": [[1600, sha[1600]], [200, sha[200]]]}),
+        ]
+        self.assertEqual(auto.find_best(self.store, ids, KEYS, MODEL, 1, entries,
+                                      image_spans=keys_a)[0], "a.bin")
+        # A later image does not affect a checkpoint before that image.
+        self.assertEqual(auto.find_best(self.store, ids, KEYS, MODEL, 1, entries,
+                                      image_spans=keys_a + [[1800, 1810, "c"]])[0], "a.bin")
+        # When both earlier images differ, the common checkpoint before them still works.
+        self.assertEqual(auto.find_best(self.store, ids, KEYS, MODEL, 1, entries,
+                                      image_spans=[[300, 310, "c"]])[1]["prefixes"][-1][0], 200)
+        self.assertTrue(auto.images_match_prefix(None, keys_a, 200))
+        self.assertFalse(auto.images_match_prefix(None, keys_a, 1500))
+
     def put_pairs(self, ids, lengths):
         """A file with indexed turn-boundary prefixes, like the engine's stage-2 metas."""
         session = auto.entry_name(auto.prefix_sha(ids, len(ids)), len(ids))
