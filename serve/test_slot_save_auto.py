@@ -408,6 +408,21 @@ class Hooks(unittest.TestCase):
         self.svc.auto_save_session(self.ids, [], changed)
         self.assertEqual(len(auto.list_entries(auto.auto_dir(self.dir.name))), 2)
 
+    def test_old_image_metadata_does_not_suppress_new_coordinates(self):
+        self.svc.slot_save_auto = True
+        self.engine.saved = len(self.ids)
+        self.engine.saved_marks = [100, 1500, len(self.ids)]
+        old = {**self.sampling(), "strata_img_keys": ["aaaaaaaaaaaaaaaa"]}
+        new = {**old, "strata_img_spans": [[500, 510, "aaaaaaaaaaaaaaaa"]]}
+        self.svc.auto_save_session(self.ids, [], old)
+        self.svc.auto_save_session(self.ids, [], new)
+        entries = auto.list_entries(auto.auto_dir(self.dir.name))
+        self.assertEqual(len(entries), 2)
+        found = auto.find_best(auto.auto_dir(self.dir.name), self.ids,
+                               self.svc.auto_session_keys(self.ids, new), self.svc.model, 1, entries,
+                               image_spans=new["strata_img_spans"])
+        self.assertEqual(found[1]["image_spans"], new["strata_img_spans"])
+
     def test_save_below_floor_skipped(self):
         self.svc.slot_save_auto = True
         self.svc.auto_save_session(make_ids(100), [1], self.sampling())

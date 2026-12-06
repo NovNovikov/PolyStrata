@@ -3961,7 +3961,12 @@ class Service:
         image_keys = (sampling or {}).get("strata_img_keys")
         if (isinstance(image_keys, list) and image_keys and
                 all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k) for k in image_keys)):
-            sha_full = hashlib.sha256((sha_full + ":" + ",".join(image_keys)).encode("ascii")).hexdigest()
+            identity = sha_full + ":" + ",".join(image_keys)
+            spans = (sampling or {}).get("strata_img_spans")
+            if isinstance(spans, list):
+                # Files indexed before coordinates were recorded must not suppress a new usable index.
+                identity += ":spans:" + json.dumps(spans, separators=(",", ":"), ensure_ascii=True)
+            sha_full = hashlib.sha256(identity.encode("ascii")).hexdigest()
         entries = self._auto_index.entries(store)
         try:
             if auto_sessions.covered(store, self.model, keys, sha_full, entries):
