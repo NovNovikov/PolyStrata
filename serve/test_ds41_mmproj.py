@@ -55,10 +55,11 @@ class DeepSeekPictures(unittest.TestCase):
             engine.lines.put('DONE 0 1 0 0 stop 0 0 0')
             engine.turn_ids = set()
             svc.engine = engine
+            svc.model_arch = 'deepseek41'
             list(svc._run(result, False, None, 8, {}, threading.Event()))
             sent = engine.proc.stdin.getvalue()
             self.assertTrue(sent.startswith('GENI '))
-            self.assertIn(' checkpoints=1,9,19 ', sent)
+            self.assertIn(' marks=1,9,19 ', sent)
             self.assertFalse(path.exists())
 
     def test_refused_context_removes_dsi(self):

@@ -1358,7 +1358,8 @@ class StrataEngine:
             return ""
         valid = sorted({p for p in points if isinstance(p, int) and not isinstance(p, bool)
                         and 0 < p < len(ids) - 1})
-        return " checkpoints=" + ",".join(str(p) for p in valid) if valid else ""
+        key = "marks" if (sampling or {}).get("strata_ds4_marks") is True else "checkpoints"
+        return f" {key}=" + ",".join(str(p) for p in valid) if valid else ""
 
     def _send(self, text: str):
         btrace("send>", text[:60])
@@ -3896,7 +3897,7 @@ class Service:
     # them changes one byte of a saved state, so none of them may decide whether one mounts.
     SAMPLING_KNOBS = frozenset(("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
                                 "frequency_penalty", "presence_penalty", "penalty_last_n", "seed",
-                                "strata_checkpoint", "strata_img_keys", "strata_img_spans",
+                                "strata_checkpoint", "strata_img_keys", "strata_img_spans", "strata_ds4_marks",
                                 "image_pad"))                                  # 2026-11-22: the rest of #2228
 
     def _auto_store(self):
@@ -5315,6 +5316,8 @@ class Service:
         checkpoints = getattr(self.checkpoints, "positions", [])
         if checkpoints and (sampling or {}).get("strata_checkpoint") is not False:
             sampling = {**(sampling or {}), "strata_checkpoints": checkpoints}
+            if self.model_arch == "deepseek41":
+                sampling["strata_ds4_marks"] = True
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
         # Issue 16: a reply as long as the context has left (no max_tokens, or fit_max_tokens) was cut by the context,
