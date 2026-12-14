@@ -73,6 +73,7 @@ from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import images as images_api  # noqa: E402
 from serve import slot_save_auto as auto_sessions  # noqa: E402
+from serve.ds_pictures import DsPictures  # noqa: E402
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -4978,7 +4979,20 @@ class Service:
         self.embeddings.path = None
         self.embeddings.keys = None
         self.embeddings.spans = None
-        if images:
+        ds_images = bool(images) and isinstance(self.vision, DsPictures)
+        if ds_images:
+            def ds_fetch(src):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                src = fetched[src] if src in fetched else Vision.download(src) if src.startswith(("http://", "https://")) else src
+                return Vision.load(src) if isinstance(src, str) else src
+            data = [ds_fetch(src) for src in images]
+            ids, ds_path, image_spans, checkpoint_positions = self.vision.build(ids, data, checkpoint_positions)
+            self.embeddings.path = ds_path
+            self.embeddings.pad = self.vision.image_token
+            self.embeddings.spans = image_spans
+            self.embeddings.keys = [s[2] for s in image_spans]
+        if images and not ds_images:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
@@ -5043,11 +5057,13 @@ class Service:
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
+                self.drop_embeddings()
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
             # a failed restart leaves max_context 0: check against the last known context, so the request reaches
             # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
             ctx = getattr(self.engine, "known_ctx", 0)
             if ctx <= 0:
+                self.drop_embeddings()
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
         room = ctx - CTX_SLACK - len(ids)
         fit = self.fit_max_tokens or self.drop_oldest
@@ -5056,6 +5072,7 @@ class Service:
                 # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
                 # other refusals (engine starting, images) keep it: the same prompt comes back and its encode is reused.
                 self.forget_prompt(encoded_ids)
+                self.drop_embeddings()
                 raise ValueError("request exceeds the context window: "
                                  f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
                                  f"({ctx}); requests are never truncated")
@@ -5063,13 +5080,14 @@ class Service:
         elif max_new > room:
             if not fit:
                 self.forget_prompt(encoded_ids)
+                self.drop_embeddings()
                 raise ValueError("request exceeds the context window: "
                                  f"prompt ({len(ids)} tokens) + max tokens ({max_new}) exceeds the context "
                                  f"({ctx}); requests are never truncated. Send a smaller "
                                  f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
                                  "model's strata-<model>.json to shorten it to the room left (#545)")
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
-        if images:
+        if images and not ds_images:
             # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
             # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
             # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
@@ -8020,6 +8038,10 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     card groups).  SystemExit for
     a config that cannot be used, RuntimeError for an engine that does not start."""
     vision = None
+    if cfg.get("ds4_pictures") is True:
+        vision = DsPictures.from_config(cfg)
+        if vision is None:
+            raise SystemExit("[strata] DeepSeek pictures requested but the pack has no vision tower or --vision is off")
     env = child_env(cfg)
     sampling_defaults = sampling_defaults_from_config(cfg)
     if sampling_defaults:
