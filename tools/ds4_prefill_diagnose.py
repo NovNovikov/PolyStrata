@@ -261,6 +261,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", required=True, help="existing engine config JSON")
     ap.add_argument("--exe", help="use a separate diagnostic engine executable; does not change the config")
+    ap.add_argument("--initial-profile", type=Path, help="use a fixed expert-profile snapshot, copied into this run")
     ap.add_argument("--out", type=Path, required=True, help="new results directory, must not exist")
     ap.add_argument("--prefix-tokens", type=int, default=16384)
     ap.add_argument("--tail-tokens", type=int, default=4096)
@@ -301,6 +302,8 @@ def main(argv=None):
     else:
         profile_index = None
         profile_source = Path(args[args.index("--pack") + 1]) / "expert-profile.bin"
+    if a.initial_profile is not None:
+        profile_source = a.initial_profile.resolve(strict=True)
     if profile_source is not None:
         profile_copy = out / "expert-profile.bin"
         if profile_source.is_file():

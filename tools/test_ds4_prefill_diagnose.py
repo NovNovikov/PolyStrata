@@ -142,6 +142,8 @@ class DiagnosticTest(unittest.TestCase):
             pack.mkdir()
             original = pack / "expert-profile.bin"
             original.write_bytes(b"profile")
+            snapshot = root / "snapshot.bin"
+            snapshot.write_bytes(b"fixed snapshot")
             cfg = root / "config.json"
             cfg.write_text(json.dumps({"exe": sys.executable, "args": ["--pack", str(pack)],
                                        "tokenizer": str(root)}), encoding="utf-8")
@@ -149,9 +151,10 @@ class DiagnosticTest(unittest.TestCase):
             with mock.patch.object(d.Tokenizer, "from_dir", return_value=FakeTokenizer()), \
                  mock.patch.object(d, "build_inputs", return_value=([1, 2], {"words": [3, 4], "technical": [5, 6]})), \
                  mock.patch.object(d, "Engine", FakeEngine):
-                self.assertEqual(d.main(["--config", str(cfg), "--out", str(output), "--rounds", "1"]), 0)
+                self.assertEqual(d.main(["--config", str(cfg), "--out", str(output), "--rounds", "1", "--initial-profile", str(snapshot)]), 0)
             self.assertEqual(original.read_bytes(), b"profile")
-            self.assertEqual((output / "expert-profile.bin").read_bytes(), b"profile")
+            self.assertEqual(snapshot.read_bytes(), b"fixed snapshot")
+            self.assertEqual((output / "expert-profile.bin").read_bytes(), b"fixed snapshot")
             rows = [json.loads(x) for x in (output / "requests.jsonl").read_text().splitlines()]
             self.assertEqual(len(rows), 8)
             self.assertEqual(len(json.loads((output / "summary.json").read_text())), 8)
@@ -191,6 +194,7 @@ class DiagnosticTest(unittest.TestCase):
             self.assertEqual(len(rows), 4)
             self.assertEqual({r["mode"] for r in rows}, {"continued", "fresh_tail"})
             self.assertTrue((output / "warmup.json").exists())
+
 
 
 if __name__ == "__main__":
