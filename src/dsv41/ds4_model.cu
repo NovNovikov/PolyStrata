@@ -80,6 +80,10 @@ extern "C" void ds4_busy_end();
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+
+// Device workers run independently. Only the opt-in profiler reads this tag.
+static thread_local int ds4_diag_chunk = -1;
 
 #if defined(_MSC_VER)
 #define strtok_r strtok_s
@@ -837,6 +841,14 @@ struct Chunk {
     int *bc_pin = nullptr, *bc_dev = nullptr;
     uint64_t n_batch = 0;
     double wait_ms = 0;                      // the compute waiting for a read
+    struct PrefillDmaDiag {
+        uint64_t blocks = 0, calls = 0, bytes = 0;
+        double read_wait_ms = 0;
+        std::unordered_set<uint64_t> pairs;
+    };
+    bool prefill_diag = false;
+    std::vector<PrefillDmaDiag> prefill_dma;
+    std::unordered_set<uint64_t> prefill_dma_pairs;
     // (DS4_PROF: where copy_ahead's time goes - the host staging copy, the DMA issues, the waits for a slot)
     double dbg_stage_ms = 0, dbg_dma_ms = 0, dbg_evt_ms = 0;
     uint64_t it_file = 0, it_ram = 0, it_spec = 0, it_spec_unused = 0;
@@ -1841,6 +1853,7 @@ struct Model::Impl {
         int dev;
         cudaEvent_t ev;
         int stage;
+        int chunk;
     };
     std::mutex prof_mu;
     std::vector<ProfMark> prof_marks;
@@ -1940,7 +1953,7 @@ struct Model::Impl {
             prof_failed = true;
             return;
         }
-        prof_marks.push_back({d.id, e, stage});
+        prof_marks.push_back({d.id, e, stage, ds4_diag_chunk});
     }
     void prof_collect() {
         if (!prof_window && !prof_chunk) return;
@@ -1953,11 +1966,17 @@ struct Model::Impl {
         std::lock_guard<std::mutex> lk(prof_mu);
         const bool chunk_sample = prof_chunk;
         bool sample_ok = !prof_failed;
-        double sample_ms[6] = {};
+        double sample_ms[16] = {};
+        std::map<std::pair<int, int>, std::array<double, 11>> chunk_ms;
         std::vector<std::pair<int, cudaEvent_t>> last;
         int current_dev = -1;
         if (sample_ok) {
             for (const ProfMark& m : prof_marks) {
+                if (m.stage < 0 || m.stage >= (chunk_sample ? 11 : 6)) {
+                    std::fprintf(stderr, "ds4: profiling disabled: invalid stage %d\n", m.stage);
+                    sample_ok = false;
+                    break;
+                }
                 if (m.dev < 0 || (size_t) m.dev >= prof_pool.size()) {
                     std::fprintf(stderr, "ds4: profiling disabled: CUDA device %d is outside the event pool\n", m.dev);
                     sample_ok = false;
@@ -1984,6 +2003,8 @@ struct Model::Impl {
                         break;
                     }
                     sample_ms[m.stage] += ms;
+                    if (chunk_sample && m.chunk >= 0)
+                        chunk_ms[{m.dev, m.chunk}][(size_t) m.stage] += ms;
                     it->second = m.ev;
                 } else {
                     last.push_back({m.dev, m.ev});
@@ -1991,8 +2012,13 @@ struct Model::Impl {
             }
         }
         if (sample_ok) {
+            for (const auto& entry : chunk_ms)
+                std::fprintf(stderr, "ds4 prefill chunk GPU%d chunk=%d between_ms=%.3f attn_rest_ms=%.3f shared_ms=%.3f moe_wait_ms=%.3f engram_ms=%.3f attn_mhc_ms=%.3f attn_proj_ms=%.3f compressor_ms=%.3f q_rope_ms=%.3f sparse_ms=%.3f router_ms=%.3f scope=gpu-stream-events\n",
+                             entry.first.first, entry.first.second, entry.second[0], entry.second[1],
+                             entry.second[2], entry.second[3], entry.second[4], entry.second[5],
+                             entry.second[6], entry.second[7], entry.second[8], entry.second[9], entry.second[10]);
             double* total = chunk_sample ? cprof_ms : st.prof_ms;
-            const int stages = chunk_sample ? 4 : 6;
+            const int stages = chunk_sample ? 11 : 6;
             for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
             for (const ProfMark& m : prof_marks) prof_pool[(size_t) m.dev].push_back(m.ev);
             prof_marks.clear();
@@ -5298,6 +5324,18 @@ struct Model::Impl {
                                      cudaMemcpyHostToDevice, c.cs));
             } else
                 CK(cudaMemcpyAsync(dst + lay.trellis[2], it.src[2], mx_part_bytes(l, 2), cudaMemcpyHostToDevice, c.cs));
+            if (c.prefill_diag && it.k >= 0 && (size_t) it.k < c.prefill_dma.size()) {
+                auto& q = c.prefill_dma[(size_t) it.k];
+                const uint64_t key = ((uint64_t) (uint32_t) it.il << 32) | (uint32_t) it.e;
+                const size_t down = l.nm > 1
+                    ? (size_t) g.dim * gg::type_row_bytes(gg::expert_type(l.lay, 2), g.ff / l.nm)
+                    : mx_part_bytes(l, 2);
+                ++q.blocks;
+                q.calls += 3;
+                q.bytes += (uint64_t) mx_read_len(l, 0) + (uint64_t) mx_read_len(l, 1) + (uint64_t) down;
+                q.pairs.insert(key);
+                c.prefill_dma_pairs.insert(key);
+            }
             CK(cudaEventRecord(c.ring_fill[r], c.cs));
             if (it.stage >= 0) CK(cudaEventRecord(c.stage_ev[(size_t) it.stage], c.cs));
             c.stream_bytes += (double) unit(l);
@@ -5405,7 +5443,10 @@ struct Model::Impl {
                     const Chunk::Item& it = fit(c, c.n_read);
                     if (it.stage >= 0) CK(cudaEventSynchronize(c.stage_ev[(size_t) it.stage]));
                 }
-                c.wait_ms += now_ms() - tw;
+                const double waited = now_ms() - tw;
+                c.wait_ms += waited;
+                if (c.prefill_diag && k >= 0 && (size_t) k < c.prefill_dma.size())
+                    c.prefill_dma[(size_t) k].read_wait_ms += waited;
                 continue;
             }
             const int n = (int) (i1 - i0);
@@ -13026,7 +13067,10 @@ struct Model::Impl {
                     }
                 }
                 const bool kvo = run.kv_only(k, il);
-                if (!run_layer(L0, 0, p0, T, wp, S, err, run, k, il)) return false;
+                if (c.prefill_diag) ds4_diag_chunk = k;
+                const bool diag_layer_ok = run_layer(L0, 0, p0, T, wp, S, err, run, k, il);
+                ds4_diag_chunk = -1;
+                if (!diag_layer_ok) return false;
                 if (eg_mark != (size_t) -1) erg.copied(eg_mark);   // (its copy is recorded: the slot may be refilled)
                 if (dump_l != nullptr) dump_layer(d, c.h, il, p0, T);
                 if (kvo) continue;   // (no layer after it reads this chunk's state)
@@ -13067,6 +13111,8 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
+        const char* diag = std::getenv("DS4_PREFILL_DIAG");
+        c.prefill_diag = diag != nullptr && std::atoi(diag) != 0;
         Streamer S;
         const int B = std::max(1, c.ring_n / Chunk::kParts);
         if (c.flow) {   // (the flow decides its streams as the layers route; nothing planned here)
@@ -13074,6 +13120,11 @@ struct Model::Impl {
             CK(cudaStreamSynchronize(c.cs));
             flow_release_pins(c);   // (review 2) pins from a run that ended early: released before its items are dropped
             c.items.clear();
+            if (c.prefill_diag) {
+                c.prefill_dma.clear();
+                c.prefill_dma.resize(run.T.size());
+                c.prefill_dma_pairs.clear();
+            }
             c.base = c.n_read = c.n_dma = c.n_comp = 0;
             c.n_file = 0;
             std::fill(c.stage_item.begin(), c.stage_item.end(), -1);
@@ -13254,7 +13305,10 @@ struct Model::Impl {
                                              (size_t) nr, cudaMemcpyDeviceToHost, s));
                     }
                 }
-                if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
+                if (c.prefill_diag) ds4_diag_chunk = k;
+                const bool diag_layer_ok = run_layer(L0, mi, p0, T, wp, S, err, run, k, il);
+                ds4_diag_chunk = -1;
+                if (!diag_layer_ok) return false;
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
                 if (last && mi == 0 && il + 1 < g.nl) {   // the hand-off, once the next group took the chunk before last
@@ -14247,6 +14301,20 @@ struct Model::Impl {
                              (unsigned long long) c.it_file, fb, fb / std::max(1e-3, ms / 1000.0), db, bb,
                              (unsigned long long) c.it_ram, rb, lcs, (unsigned long long) c.it_spec,
                              (unsigned long long) c.it_spec_unused, c.wait_ms, dbgs);
+                if (c.prefill_diag) {
+                    uint64_t blocks = 0;
+                    for (size_t k = 0; k < c.prefill_dma.size(); ++k) {
+                        const auto& q = c.prefill_dma[k];
+                        blocks += q.blocks;
+                        std::fprintf(stderr, "ds4 prefill dma CUDA%d chunk=%zu blocks=%llu calls=%llu bytes=%llu unique=%zu repeats=%llu read_wait_ms=%.3f\n",
+                                     devs[di].id, k, (unsigned long long) q.blocks, (unsigned long long) q.calls,
+                                     (unsigned long long) q.bytes, q.pairs.size(),
+                                     (unsigned long long) (q.blocks - q.pairs.size()), q.read_wait_ms);
+                    }
+                    std::fprintf(stderr, "ds4 prefill dma total CUDA%d blocks=%llu unique=%zu repeats=%llu scope=flow-h2d-enqueued\n",
+                                 devs[di].id, (unsigned long long) blocks, c.prefill_dma_pairs.size(),
+                                 (unsigned long long) (blocks - c.prefill_dma_pairs.size()));
+                }
             }
         }
         if (pm.on && run.T.size() == 1 && took == n) {   // (the picks' spread for pick_path: the CPU-lane experts this run picked)

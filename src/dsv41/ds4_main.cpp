@@ -1359,6 +1359,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             if (!inner.empty()) n = rest;
             // (the prompt's end: the last token in the same run, the checkpoint before it kept on the way)
             const bool fin = done + n == total;
+            // Opt-in diagnostic: a complete feed's wall time, including its checkpoint work.
+            static const bool feed_diag = [] {
+                const char* v = std::getenv("DS4_PREFILL_DIAG");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            const double diag_start = feed_diag ? now_ms() : 0.0;
             const double f0 = tail_at >= 0 ? now_ms() : 0.0;   // (TailCost: the run's wall time)
             size_t took = n;   // (fewer: a yield - the model ended the run early, the rest a later piece's)
             m.set_yield(inner.empty() ? yield_fn : nullptr);
@@ -1383,6 +1389,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 if (ok) took = (size_t) m.fed();
             }
             m.set_yield(nullptr);
+            if (feed_diag)
+                std::fprintf(stderr, "ds4 prefill feed pos=%zu tokens=%zu took=%zu final=%d marks=%zu ms=%.3f ok=%d\n",
+                             done, n, took, fin ? 1 : 0, inner.size(), now_ms() - diag_start, ok ? 1 : 0);
             if (ok && tail_at >= 0 && took == n) {
                 const bool after = done >= (size_t) tail_at;
                 (after ? ms_tail : ms_main) += now_ms() - f0;
