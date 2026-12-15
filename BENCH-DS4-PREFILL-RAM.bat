@@ -31,8 +31,8 @@ set "DS4_TRACE="
 set "DS4_PREFILL_DIAG="
 set "DS4_COPY_GB="
 echo One model load, one series, three rounds of identical-token comparisons.
-echo Experts must all fit in RAM: the test verifies the engine report and file reads.
-echo This test forces RAM copy and can put heavy pressure on system memory.
+echo DSpark stays unloaded; expert swaps and expert VRAM borrowing are disabled.
+echo The test keeps the engine RAM guard and refuses incomplete placement or missing flow diagnostics.
 echo It does not modify the working config or model profile.
 echo Results: %RUNROOT%
 "%PY%" -u "%SCRIPT%" --config "%CONFIG%" --exe "%EXE%" --out "%RUNROOT%" --rounds 3 --engine-diag --yoco-off --spec-prefetch-off --no-expert-cache
