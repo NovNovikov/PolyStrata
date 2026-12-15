@@ -366,6 +366,15 @@ class Slots(unittest.TestCase):
         self.assertEqual(s, 200, b)
         self.assertFalse(self.engine.ended)
 
+    def test_ds4_session_note_is_not_a_restore_reply(self):
+        Path(self.dir.name, "ds4.bin").write_bytes(b"x")
+        self.engine.script = ["NOTE sessions: folder C:\\slots: 0 conversation(s) kept from earlier runs (0.00 GB)\n",
+                              "RESTORED 12 34 5.0\n"]
+        status, body = self.post("/slots/0?action=restore", {"filename": "ds4.bin"})
+        self.assertEqual(status, 200, body)
+        self.assertFalse(self.engine.ended)
+        self.assertFalse(self.engine.proc.killed)
+
     def test_typed_refusals_have_their_own_codes(self):
         """R5: the engine's category decides the status, never the words of the message."""
         cases = [("storage", "No space left on device", 507), ("storage", "espace insuffisant", 507),

@@ -2291,6 +2291,8 @@ class StrataEngine:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
             f = line.split()
             head = f[0] if f else ""
+            if line.startswith("NOTE sessions:"):           # DS4's asynchronous slot notification is not a reply
+                continue                                    # nor a heartbeat for a stalled file operation
             if head == "SESSION":                          # a large file moving: progress, and a heartbeat
                 try:
                     if len(f) != 3:
