@@ -16,6 +16,7 @@
 #include "transfer_audit.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -33,6 +35,7 @@
 #include <io.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -64,6 +67,42 @@ public:
     static constexpr uint32_t kVersionDelta = 4;      // the payloads packed, and the header names the parent
     static constexpr uint32_t kVersionBranch = 5;     // the parent's part ends where this file's rows begin
     static constexpr size_t kParentBytes = 64;        // the parent's name in the header, zero-padded
+
+    // The server's stdin/stdout is UTF-8. Do not lose characters to the Windows
+    // ANSI code page when splitting a command into its directory and file name.
+    static std::filesystem::path from_utf8(const std::string& value) {
+#if defined(__cpp_char8_t)
+        return std::filesystem::path(std::u8string(value.begin(), value.end()));
+#else
+        return std::filesystem::u8path(value);
+#endif
+    }
+
+    static std::string to_utf8(const std::filesystem::path& path) {
+        const auto value = path.u8string();
+        return std::string(value.begin(), value.end());
+    }
+
+    // Header links are single UTF-8 filenames in the same store. Do not feed
+    // them back through Windows' ANSI code page or follow a malformed link.
+    static std::optional<std::filesystem::path> parent_name(const std::string& value) {
+        if (value.empty() || value == "." || value == "..") return std::nullopt;
+        try {
+            const auto leaf = from_utf8(value);
+            if (leaf == leaf.filename() && to_utf8(leaf) == value) return leaf;
+        } catch (const std::system_error&) {
+            // An unconvertible name cannot be safely resolved or evicted.
+        }
+        return std::nullopt;
+    }
+
+    // SAVE/RESTORE have exactly one argument: all the remaining text, including
+    // internal spaces. Lines::read already removed the final CR/LF.
+    static std::string path_argument(const std::string& line, size_t start) {
+        const auto at = line.find_first_not_of(' ', start);
+        if (at == std::string::npos || line.find_first_of("\r\n\0", at, 3) != std::string::npos) return {};
+        return line.substr(at);
+    }
 
     // A parked conversation's name: stable for the same token stream, so a repark overwrites its own file.
     // `serial` makes it another file: a delta adds to another one, and its parent has to keep its name.
@@ -142,6 +181,7 @@ public:
         int64_t prompt = 0;
         uint64_t sb = 0, rb = 0;
         uint64_t n_seq = 0, n_marks = 0, n_rows = 0;
+        int64_t file_bytes = 0;  // descriptor size; negative on a storage error
         uint32_t version = 0;
         std::string parent;
         uint64_t branch_at = 0;
@@ -211,13 +251,24 @@ public:
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (ec) return false;
-        const std::filesystem::path tmp = dir / (name + ".tmp");
+        const std::filesystem::path dst = dir / from_utf8(name);
+        // Never truncate an unrelated .tmp or another SAVE's in-progress file. Keep
+        // PARK's reserved scratch name and fail closed on a collision there.
+        const auto tick = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+        std::filesystem::path tmp;
         FILE* f = nullptr;
+        for (unsigned attempt = 0; attempt < 8; ++attempt) {
+            if (park) { tmp = dst; tmp += ".tmp"; }
+            else tmp = dst.parent_path() / (".poly-save-" + std::to_string(tick + attempt) + ".tmp");
+            if (tmp == dst) continue;
 #if defined(_WIN32)
-        _wfopen_s(&f, tmp.c_str(), park ? L"wbx" : L"wb");
+            const int error = _wfopen_s(&f, tmp.c_str(), L"wbx");
 #else
-        f = std::fopen(tmp.c_str(), park ? "wbx" : "wb");
+            f = std::fopen(tmp.c_str(), "wbx");
+            const int error = errno;
 #endif
+            if (f || park || error != EEXIST) break;
+        }
         if (!f) return false;
         // An exception from an allocation or payload capture must not strand the temporary.
         struct Temp {
@@ -397,6 +448,10 @@ public:
         std::fprintf(stderr, "write_stream: seq=%zu marks=%zu rows=%zu ok=%d\n", seq.size(), marks.size(),
                      rows.size(), (int) ok);
 #endif
+        // patch() leaves the stream at EOF. After rename another writer may
+        // immediately own the path; report the bytes we actually published.
+        const int64_t written = ok ? tell(f) : -1;
+        if (ok && written < 0) { ok = false; fail = "the file position could not be read"; }
         if (std::fclose(file.release()) != 0 && ok) {
             ok = false;
             fail = "the file could not be closed";
@@ -406,7 +461,6 @@ public:
             if (st) { st->fail = fail; st->no_room = no_room; }
             return false;
         }
-        const std::filesystem::path dst = dir / name;
         if (park) {
             const auto existing = std::filesystem::symlink_status(dst, ec);
             if ((ec && ec != std::errc::no_such_file_or_directory) ||
@@ -436,8 +490,8 @@ public:
             }
 #endif
         } else {
-            // Keep the explicit SAVE replacement protocol unchanged.
-            std::filesystem::remove(dst, ec);
+            // Same-directory replacement in one operation (MoveFileExW with
+            // REPLACE_EXISTING on MSVC). On failure the previous SAVE is still live.
             std::filesystem::rename(tmp, dst, ec);
             if (!ec) scratch.exists = false;
         }
@@ -451,14 +505,12 @@ public:
         if (st) {
             st->published = true;
             st->dir_flush_unsupported = flushed == 1;
-            std::error_code nix;
-            const auto sz = std::filesystem::file_size(dst, nix);
-            st->bytes = !nix ? (size_t) sz : 0;
+            st->bytes = (size_t) written;
         }
         return flushed >= 0;
     }
 
-    static bool head_ok(const std::filesystem::path& path, FILE* f, Head0& v, uint64_t& room) {
+    static bool head_ok(const std::filesystem::path&, FILE* f, Head0& v, uint64_t& room) {
         uint32_t magic = 0, version = 0;
         if (!get(f, magic) || !get(f, version) || magic != kMagic ||
             (version != kVersion && version != kVersionPacked && version != kVersionDelta &&
@@ -480,9 +532,17 @@ public:
             if (!get(f, v.branch_at)) return false;
             head_bytes += 8;
         }
-        std::error_code ec;
-        const uint64_t file_bytes = (uint64_t) std::filesystem::file_size(path, ec);
-        if (ec) return false;
+        // A concurrent atomic SAVE may already have replaced this path. Mixing
+        // its new size with our old header can falsely reject a valid file as
+        // corrupt, causing the server to discard a good auto-save.
+#ifdef _WIN32
+        v.file_bytes = ::_filelengthi64(::_fileno(f));
+#else
+        struct stat st{};
+        v.file_bytes = ::fstat(::fileno(f), &st) == 0 ? (int64_t) st.st_size : -1;
+#endif
+        if (v.file_bytes < 0) return false;
+        const auto file_bytes = (uint64_t) v.file_bytes;
         room = file_bytes >= head_bytes ? file_bytes - head_bytes : 0;   // the header's own bytes come off first
         if (v.n_seq > room / 4) return false;            // the seq's bytes alone will not fit this file
         room -= v.n_seq * 4;
@@ -545,6 +605,7 @@ public:
         h.seq.resize((size_t) open.n_seq);
         if (open.n_seq && PA_FREAD(h.seq.data(), sizeof(int32_t), h.seq.size(), f) != h.seq.size())
             return std::nullopt;
+        h.bytes = (size_t) open.file_bytes;
         h.prompt = open.prompt;
         h.sb = open.sb;
         h.rb = open.rb;
@@ -694,6 +755,7 @@ public:
             std::fclose(f);
             return std::nullopt;
         }
+        h.bytes = (size_t) open.file_bytes;
         h.prompt = open.prompt;
         h.sb = open.sb;
         h.rb = open.rb;
@@ -730,9 +792,6 @@ public:
         }
         std::fclose(f);
         if (!ok) return std::nullopt;
-        std::error_code ec;
-        h.bytes = (size_t) std::filesystem::file_size(path, ec);
-        if (ec) return std::nullopt;
         return h;
     }
 
@@ -1038,7 +1097,9 @@ public:
             std::fclose(f);
             if (!ok) return false;
             if (open.parent.empty()) return true;
-            at = at.parent_path() / open.parent;
+            const auto parent = parent_name(open.parent);
+            if (!parent) return false;
+            at = at.parent_path() / *parent;
         }
         return false;   // a chain that does not end
     }

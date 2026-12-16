@@ -136,26 +136,38 @@ the resume point and requested anchors, not every historical state in a long
 chain. Other positions stay indexed on disk. A shorter context can still
 reuse a fitting branch of a larger ancestor. Under memory pressure a resume
 point that is neither an anchor nor the prompt-end checkpoint can be used
-just for the device transfer and then released. Retained copies still have
-to respect the growth floor. For three distinct earlier semantic anchors plus
-the prompt-end checkpoint, use at least `--prompt-cache 4`; a smaller limit
-can prevent SAVE and is not silently increased.
+just for the device transfer and then released. Required anchors and the
+prompt-end state need physical room, not additional parking headroom.
+Optional warm history still observes the floor. For three distinct earlier
+semantic anchors plus the prompt-end checkpoint, use at least
+`--prompt-cache 4`; a smaller limit can prevent SAVE and is not silently
+increased.
 
 The RAM checks are independent:
 
 - The new buffers, including the temporary ones, have to fit in available
   host memory while the old conversation is still live. The sample respects
   host, cgroup and configured memory limits. Unknown availability refuses.
-- Only a **positive lasting increase** must leave
-  `--conversation-cache-min-free-mib` free. The outgoing slot's own heap
-  storage can offset this increase; shared or mapped payloads cannot. A
-  same-size replacement may use the reserve temporarily.
+- A stand-alone RESTORE replaces the **one active conversation**. Its IDs
+  and checkpoints can use available RAM even below
+  `--conversation-cache-min-free-mib`. This includes a first load and files
+  saved with a different prompt-cache setting. Repeating RESTORE does not
+  add a parked slot per load.
+- The floor protects **optional cache growth**. Without `--session-dir`,
+  RESTORE can normally keep a second copy of the active device rows for RAM
+  parking. If the copy would not fit or its net growth would cross the floor,
+  RESTORE streams the rows instead. SAVE can also stream them. A later RAM
+  park checks headroom even if all the rows already have host copies.
+  Planned LRU victims can offset lasting growth with their private heap
+  storage, never the incoming physical peak. A refused park evicts nothing.
+  Disk parking and its separate disk budget are unchanged.
 
 RESTORE logs bytes, not rounded MiB. `resident` counts retained token IDs,
 checkpoint bytes, any retained row bytes and their entry/Spill objects.
 `temporary` counts the record index, one packed decoding window (up to 1 MiB,
-zero for raw files) and, with `--session-dir`, one reusable row buffer.
-Without that directory the host keeps rows directly instead. `peak` is the
+zero for raw files) and, for `row_mode=streamed`, one reusable row buffer.
+`growth` reports the increase after releasing the outgoing slot's own
+storage, not a second allocation or an automatic refusal. `peak` is the
 sum of these **new** buffers. `file` is the disk size, not a RAM requirement.
 These are requested buffers, not measured RSS or a guarantee against
 concurrent activity, allocation overhead, or device/driver failures.

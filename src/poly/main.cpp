@@ -63,6 +63,7 @@ using strata::poly::Engine;
 using strata::poly::Guesses;
 using strata::poly::KvFmt;
 using strata::poly::Options;
+using strata::poly::SessionFile;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -700,9 +701,9 @@ int serve(Session& ss, const Options& o) {
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 (long long) engine.vram_free_mib(), o.no_disk ? 0 : 1, (int) slots.size());
     if (!ss.flags.o.session_dir.empty())
-        std::printf("INFO session_dir=%s session_max_mib=%lld\n", ss.flags.o.session_dir.string().c_str(),
+        std::printf("INFO session_dir=%s session_max_mib=%lld\n", SessionFile::to_utf8(ss.flags.o.session_dir).c_str(),
                     (long long) ss.flags.o.session_max_mib);
-    std::printf("READY %d stop\n", engine.max_context());
+    std::printf("READY %d stop poly_auto_v1\n", engine.max_context());
     std::fflush(stdout);
 
     static Lines lines;   // its thread may still be in a read when this function returns
@@ -827,20 +828,28 @@ int serve(Session& ss, const Options& o) {
         // write whole sessions to their store and come back with them.  The answers' shapes and refusal words
         // are the Qwen engine's (src/program/generate.cpp): the server reads the lines without caring which
         // engine speaks them, and the same store gives it both.
-        if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+        const bool compare = line.rfind("AUTORESTORE ", 0) == 0;
+        if (compare || line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
             const bool want = line.rfind("SAVE ", 0) == 0;
-            std::string path = line.substr(want ? 5 : 8);
-            const std::string::size_type at = path.find_first_not_of(' ');
-            if (at == std::string::npos) path.clear();
-            else {
-                const std::string::size_type sp = path.find(' ', at);
-                path = path.substr(at, (sp == std::string::npos ? path.size() : sp) - at);
+            strata::poly::AutoRestore query;
+            size_t start = want ? 5 : 8;
+            std::string path;
+            try {
+                if (!compare || query.parse(line, engine.max_context(), start, engine.n_vocab()))
+                    path = SessionFile::path_argument(line, start);
+            } catch (const std::bad_alloc&) {
+                std::printf("SERR memory 0 cannot allocate session command\n");
+                std::fflush(stdout);
+                continue;
             }
             const auto refuse = [](const char* kind, bool published, const std::string& reason) {
                 std::printf("SERR %s %c %s\n", kind, published ? '1' : '0', reason.c_str());
             };
             // what the Qwen engine refuses on its own flags, with its own words
-            if (o.batch > 0) {
+            if (compare && (o.batch > 0 || !o.layer_split.empty() || path.empty())) {
+                // A protocol/feature mismatch says nothing about the file.
+                std::printf("AUTOSKIP unsupported\n");
+            } else if (o.batch > 0) {
                 refuse("invalid", false, "session files do not support --batch (parallel requests)");
             } else if (!o.layer_split.empty()) {
                 refuse("invalid", false, "session files do not support --layer-split");
@@ -850,9 +859,9 @@ int serve(Session& ss, const Options& o) {
                 bool published = false;
                 size_t bytes = 0;
                 try {
-                    const std::filesystem::path p(path);
+                    const auto p = SessionFile::from_utf8(path);
                     const std::filesystem::path dir = p.parent_path();
-                    const std::string name = p.filename().string();
+                    const std::string name = SessionFile::to_utf8(p.filename());
                     const std::filesystem::path home = dir.empty() ? std::filesystem::path(".") : dir;
                     if (name.empty()) {   // a path without a file name is not a file: no save
                         refuse("invalid", false, "missing path");
@@ -919,35 +928,38 @@ int serve(Session& ss, const Options& o) {
                 // next prefill seconds of rewarming, which is what reads as a slow prompt.  The peek touches
                 // the file's head only; any doubt falls through to the sideload, which reports refusals
                 // exactly as it always did.
-                {
-                    int64_t held_tokens = 0;
-                    size_t held_bytes = 0;
-                    const Clock::time_point t_hold = Clock::now();
-                    if (ss.kept.holds_file(path, held_tokens, held_bytes)) {
-                        std::fprintf(stderr, "strata-poly: session restore %s: the live session already holds it "
-                                             "(%lld tokens), nothing read\n",
-                                     path.c_str(), (long long) held_tokens);
-                        std::printf("RESTORED %lld %zu %.1f\n", (long long) held_tokens, held_bytes,
-                                    ms_since(t_hold));
-                        std::fflush(stdout);
-                        continue;
-                    }
-                }
                 bool touched = false;   // the engine's writes began: the answer to all failures after is fatal
                 int64_t tokens = 0;
                 size_t bytes = 0;
                 std::string err;
                 try {
                     std::error_code ec;
-                    const uint64_t file_bytes = std::filesystem::file_size(std::filesystem::path(path), ec);
+                    const auto source = SessionFile::from_utf8(path);
+                    {
+                        int64_t held_tokens = 0;
+                        size_t held_bytes = 0;
+                        const Clock::time_point t_hold = Clock::now();
+                        if (!compare && ss.kept.holds_file(source, held_tokens, held_bytes)) {
+                            std::fprintf(stderr, "strata-poly: session restore %s: the live session already holds it "
+                                                 "(%lld tokens), nothing read\n",
+                                         path.c_str(), (long long) held_tokens);
+                            std::printf("RESTORED %lld %zu %.1f\n", (long long) held_tokens, held_bytes,
+                                        ms_since(t_hold));
+                            std::fflush(stdout);
+                            continue;
+                        }
+                    }
+                    const uint64_t file_bytes = std::filesystem::file_size(source, ec);
                     const Clock::time_point t0 = Clock::now();
                     std::printf("SWAIT read %lld\n",
                                 (long long) session_phase_limit_s(ec ? 0 : file_bytes));
                     std::fflush(stdout);
                     strata::poly::Conversations<Engine>::SLoad in =
-                        ss.kept.sideload(std::filesystem::path(path), ss.flags.min_free_mib, err, tokens, bytes,
-                                         touched);
-                    if (in != strata::poly::Conversations<Engine>::SLoad::ok) {
+                        ss.kept.sideload(source, ss.flags.min_free_mib, err, tokens, bytes,
+                                         touched, compare ? &query : nullptr);
+                    if (in == Conversations<Engine>::SLoad::keep_live) {
+                        std::printf("AUTOSKIP %lld %lld\n", (long long) query.live, (long long) query.candidate);
+                    } else if (in != strata::poly::Conversations<Engine>::SLoad::ok) {
                         if (touched) {
                             std::printf("FATAL restoring the session file failed after the device state was "
                                         "changed: %s\n", err.c_str());
