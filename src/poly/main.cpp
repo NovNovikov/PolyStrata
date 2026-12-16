@@ -368,7 +368,7 @@ struct Session {
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
 
     Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup)
-        : engine(e), eos(std::move(eos_ids)), flags(f), kept(e, with_floor(f)),
+        : engine(e), eos(std::move(eos_ids)), flags(f), kept(e, with_floor(f, e.max_context())),
           most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
           look(lookup > 0 && most > 1),
           repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096),
@@ -377,9 +377,12 @@ struct Session {
               return v && std::strcmp(v, "1") == 0;
           }()) {}
 
-    static CacheOptions with_floor(const CacheFlags& f) {
+    static CacheOptions with_floor(const CacheFlags& f, int max_context) {
         CacheOptions o = f.o;
         o.log = stderr;
+        o.restore_max_tokens = (uint64_t) max_context;
+        o.restore_floor_bytes = (uint64_t) f.min_free_mib << 20;
+        o.restore_available = [] { return strata::core::available_host_bytes(); };
         o.session_min_free_bytes = (uint64_t) f.min_save_free_mib << 20;
         o.admit = [floor = (uint64_t) f.min_free_mib << 20](size_t bytes) {
             return strata::core::conversation_memory_admit(strata::core::available_host_bytes(), bytes, floor);
@@ -931,7 +934,7 @@ int serve(Session& ss, const Options& o) {
                     }
                 }
                 bool touched = false;   // the engine's writes began: the answer to all failures after is fatal
-                long long tokens = 0;
+                int64_t tokens = 0;
                 size_t bytes = 0;
                 std::string err;
                 try {
@@ -945,13 +948,19 @@ int serve(Session& ss, const Options& o) {
                         ss.kept.sideload(std::filesystem::path(path), ss.flags.min_free_mib, err, tokens, bytes,
                                          touched);
                     if (in != strata::poly::Conversations<Engine>::SLoad::ok) {
-                        refuse(in == strata::poly::Conversations<Engine>::SLoad::no_ram ? "memory" : "invalid",
-                               false, err);
+                        if (touched) {
+                            std::printf("FATAL restoring the session file failed after the device state was "
+                                        "changed: %s\n", err.c_str());
+                            std::fflush(stdout);
+                            return 1;
+                        }
+                        using Load = strata::poly::Conversations<Engine>::SLoad;
+                        refuse(in == Load::no_ram ? "memory" : in == Load::io ? "io" : "invalid", false, err);
                     } else {
                         std::fprintf(stderr, "strata-poly: session restored %lld tokens, %zu bytes from %s in "
                                              "%.1f ms\n",
-                                     tokens, bytes, path.c_str(), ms_since(t0));
-                        std::printf("RESTORED %lld %zu %.1f\n", tokens, bytes, ms_since(t0));
+                                     (long long) tokens, bytes, path.c_str(), ms_since(t0));
+                        std::printf("RESTORED %lld %zu %.1f\n", (long long) tokens, bytes, ms_since(t0));
                     }
                 } catch (const std::exception& e) {   // the device state may have changed halfway: answer to none
                     std::fprintf(stderr, "strata-poly: session restore %s failed: %s\n", path.c_str(), e.what());

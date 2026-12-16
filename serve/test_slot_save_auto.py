@@ -242,6 +242,10 @@ class FakeProc:
         elif cmd == "RESTORE":
             if self.engine.fail_dead:
                 self.engine.lines.put(None)
+            elif self.engine.fail_ram == "io":
+                self.engine.lines.put("SERR io 0 I/O failure reading the session file\n")
+            elif self.engine.fail_ram == "typed":
+                self.engine.lines.put("SERR memory 0 physical peak exceeds available bytes\n")
             elif self.engine.fail_ram:
                 self.engine.lines.put(
                     "SERR memory 0 session file: not enough RAM to read it (1291 MiB plus a floor of "
@@ -478,10 +482,11 @@ class Hooks(unittest.TestCase):
         self.svc.slot_save_auto = True
         self.svc.auto_save_session(self.ids, [1, 2], self.sampling())
         (session, _), = auto.list_entries(auto.auto_dir(self.dir.name))
-        self.engine.fail_ram = True
-        n = self.svc.auto_restore_session(self.ids + [1, 2, 3], self.sampling())
-        self.assertEqual(n, 0)
-        self.assertEqual([s for s, _ in auto.list_entries(auto.auto_dir(self.dir.name))], [session])
+        for refusal in (True, "typed", "io"):
+            self.engine.fail_ram = refusal
+            n = self.svc.auto_restore_session(self.ids + [1, 2, 3], self.sampling())
+            self.assertEqual(n, 0)
+            self.assertEqual([s for s, _ in auto.list_entries(auto.auto_dir(self.dir.name))], [session])
         self.engine.fail_ram = False
         n = self.svc.auto_restore_session(self.ids + [1, 2, 3], self.sampling())
         self.assertEqual(n, 2002)

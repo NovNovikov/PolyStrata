@@ -24,6 +24,9 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <new>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -51,6 +54,10 @@ struct CacheOptions {
     uint64_t session_min_free_bytes = 0; ///< preserve this much free disk when staging a park
     size_t fail_session_remove = 0;      ///< CPU test: refuse the N-th removal in a parking transaction
     bool fail_session_publish = false;   ///< CPU test: refuse publishing a fully staged park
+    // RESTORE, unlike parking, needs separate physical-peak and retained-growth checks.
+    std::function<std::optional<uint64_t>()> restore_available;
+    uint64_t restore_max_tokens = INT64_MAX;
+    uint64_t restore_floor_bytes = 0;    ///< GEN: only positive growth of retained disk states
     int fail_blob_at = 0;                ///< a test's lever: the N-th blob allocation comes out null; 0: none
 };
 
@@ -86,10 +93,12 @@ public:
         if (desired) checkpoints_at(*desired);
         size_t best = cur_;
         int64_t at = 0, same = 0;
+        ++clock_;
         const auto pick = [&]() {
             best = cur_;
             at = 0, same = 0;
             for (size_t i = 0; i < slots_.size(); ++i) {
+                if (i != cur_ && slots_[i].missed == clock_) continue;
                 const int64_t c = common(slots_[i].seq, ids);
                 int64_t r = reach(i, c, n);
                 // A missing requested point behind the resume position must be recreated.
@@ -100,17 +109,24 @@ public:
                         if (p >= r) break;
                         const bool present = std::any_of(s.marks.begin(), s.marks.end(),
                                                           [p](const Checkpoint& m) { return m.pos == p && m.state; }) ||
-                                             std::find(s.disk_marks.begin(), s.disk_marks.end(), p) != s.disk_marks.end();
+                                             (s.missed != clock_ && std::find(s.disk_marks.begin(), s.disk_marks.end(), p)
+                                                                    != s.disk_marks.end());
                         if (!present) { r = reach(i, std::min(c, p), n); break; }
                     }
                 }
                 if (r > at || (r == at && i == cur_)) best = i, at = r, same = c;
             }
         };
+        DiskRead staged;
         pick();
-        ++clock_;
-        while (at > 0 && !slots_[best].disk.empty() && !materialize(best)) {
-            slots_[best] = Slot{};   // the file is gone or not this engine's any more: look at what is left
+        while (at > 0 && !slots_[best].disk.empty() && slots_[best].missed != clock_) {
+            try {
+                if (materialize(best, at, n - 1, staged)) break;
+            } catch (const std::bad_alloc&) {
+                // Allocation pressure need not last until even the next request.
+            }
+            staged = {};
+            slots_[best].missed = clock_;   // skip the file, not the live KV or the next GEN
             pick();
         }
         if (at == 0) {
@@ -119,25 +135,25 @@ public:
             slots_[cur_] = Slot{};
             e_.reset();
         } else if (best != cur_ || at < len(cur())) {
-            const bool disk_in = best != cur_ && !slots_[best].disk.empty();
-            if (best != cur_ && !enter(best, at)) {
-                // the file vanished or its memory ran out while the engine came onto it: a prompt nothing kept
-                // starts like, the leaving one parks if it can, as the at==0 way does
-                if (!cur().seq.empty() && park(slots_.size())) cur_ = take(cur_);
-                slots_[cur_] = Slot{};
-                e_.reset();
+            const bool parked = best != cur_ && !slots_[best].disk.empty();
+            if (best != cur_ && !enter(best, at, staged)) {
+                // The old conversation has already been parked if possible. No second park
+                // may read back partially replaced rows. Restart this prompt from a clean KV.
                 at = 0;
             } else {
-                const uint8_t* state = state_at(cur(), at);
-                std::vector<uint8_t> kept_state;   // a conversation come back from a file: branch() would free the blob
-                if ((disk_in || !slots_[cur_].disk.empty()) && state)
-                    kept_state.assign(state, state + e_.state_bytes());
+                // Keep one owner through branch(), not a second copy of a potentially huge state.
+                const auto& source = staged.replace_live ? staged.marks : cur().marks;
+                const BlobPtr state = staged.loan ? staged.loan : checkpoint(source, at);
                 // The conversation is left at `at`.  If the prompt the client sent for it went on from there, the
                 // client may send that again, so the conversation is parked and this one goes on in a copy.
-                if (!o_.keep_branches || same >= cur().prompt || !branch(at)) cut(cur(), at);
-                e_.load_state(kept_state.empty() ? state_at(cur(), at) : kept_state.data(), at);
+                if (!o_.keep_branches || same >= cur().prompt || !branch(at, parked, staged.replace_live))
+                    cut(cur(), at);
+                e_.load_state(state->data(), at);
             }
         }
+        // The uncut live marks were needed by park() if the prompt branched.
+        if (staged.replace_live) cur().marks = std::move(staged.marks);
+        if (!staged.chain.empty() && o_.checkpoints > 0) trim_marks(cur());
         cur().stamp = clock_;
         // every way resume() leaves the engine at the conversation's last token (read(), branch()/cut(), adopt());
         // the server's reads then keep the two in step until the next resume()
@@ -221,12 +237,13 @@ public:
 
     /// A read was given up part way: what it left in the engine is not the conversation's, and the checkpoints
     /// inside it are not taken.  The conversation goes back to its last checkpoint, which the engine is left
-    /// at, or is forgotten when it has none.  Returns where the conversation is then.
+    /// at. A borrowed disk checkpoint has no retained state: return its registration
+    /// for the next GEN instead of forgetting it or shortening it to an older anchor.
     int64_t rewind() {
         due_.clear();
         Slot& s = cur();
-        if (s.marks.empty()) {
-            slots_[cur_] = Slot{};
+        if (s.marks.empty() || borrowed(s)) {
+            drop();
             e_.reset();
             return 0;
         }
@@ -239,6 +256,7 @@ public:
     void prompt_was(int64_t n) { cur().prompt = std::min(n, len(cur())); }
     /// After an engine error: the conversation being read is lost.  The caller resets the engine.
     void drop() {
+        if (borrowed(cur()) && return_loan()) cur_ = take(cur_);
         slots_[cur_] = Slot{};
         due_.clear();
     }
@@ -268,7 +286,7 @@ public:
     }
 
     enum class SOut { saved, empty, io, storage, memory, checkpoint };
-    enum class SLoad { ok, missing, unreadable, foreign, no_ram };
+    enum class SLoad { ok, missing, unreadable, foreign, no_ram, io };
 
     /// SAVE <path>: the current conversation whole.  Its rows go to the engine's end and the state there is in
     /// the file, so a return from a restart reads the conversation on from its last token.  The blobs the host
@@ -308,10 +326,8 @@ public:
                 }
             }
         }
-        if (!cur().disk.empty() && !materialize(cur_)) {   // the blobs are still in the conversation's file
-            slots_[cur_] = Slot{};
-            return SOut::empty;
-        }
+        // A live slot already owns its marks. Its parking file is only the base of
+        // a future delta; reopening it here would discard marks added since the GEN.
         Slot& s = cur();
         if (!complete()) return SOut::empty;
         const int64_t end = len(s), from = saved(s);
@@ -366,7 +382,11 @@ public:
             }
             for (const int64_t p : anchors_) {
                 if (std::none_of(parts.begin(), parts.end(), [p](const auto& m) { return m.first == p; })) {
-                    if (flaw) *flaw = "a requested checkpoint state is missing";
+                    const size_t required = anchors_.size() + (size_t) (s.prompt > 1 &&
+                        !std::binary_search(anchors_.begin(), anchors_.end(), s.prompt - 1));
+                    if (flaw) *flaw = required > (size_t) o_.checkpoints
+                        ? "requested checkpoints and prompt end exceed --prompt-cache"
+                        : "a requested checkpoint state is missing";
                     return SOut::checkpoint;
                 }
             }
@@ -414,7 +434,12 @@ public:
         std::error_code ec;
         const auto size = std::filesystem::file_size(path, ec);
         if (ec) return false;                               // no file: the mount reports it as it always did
-        const std::optional<SessionFile::Head> head = SessionFile::read_identity(path);
+        std::optional<SessionFile::Head> head;
+        try {
+            head = SessionFile::read_identity(path, live.seq.size());
+        } catch (const std::bad_alloc&) {
+            return false;   // the real RESTORE reports the memory refusal
+        }
         if (!head || !head->parent.empty()) return false;   // a chain file holds only part of a conversation
         if (head->sb != e_.state_bytes() || head->rb != e_.row_bytes()) return false;
         const int64_t n = (int64_t) head->seq.size();
@@ -425,53 +450,34 @@ public:
         return true;
     }
 
-    /// RESTORE <path>: the file's conversation takes the engine whole; the outgoing one is given up, as the
-    /// Qwen engine's restore does (the parked ones stay).  `floor` is the RAM floor, the conversation cache's
-    /// (`conversation-cache-min-free-mib`).  What is asked before the engine is touched: the parse's peak and
-    /// then the blobs, that copy the payloads Р Р†Р вЂљРІР‚Сњ short twice (a first short gives the sessions' copies up, as
-    /// Qwen's reclaim does), or the file unknown, not this engine's format any more, or no RAM, is a refusal
-    /// `err` says.  The engine's writes begin after; a failure there is not this method's to answer Р Р†Р вЂљРІР‚Сњ the
-    /// caller stops the engine, for a device state change began.  `touched` is set once the engine's writes
-    /// begin: the caller answers a failure after it with the protocol's fatal line, and refuses before it.
+    /// RESTORE <path>: stage a replacement for the live slot, never for the parked ones.
+    /// No refusal before device writes consumes any existing state. A fault after the first
+    /// device write is fatal: claiming the old KV was intact would silently corrupt the next GEN.
     SLoad sideload(const std::filesystem::path& path, int64_t floor_mib, std::string& err, int64_t& tokens,
                    size_t& file_bytes, bool& touched) {
+        err.clear();
         tokens = 0;
         file_bytes = 0;
         touched = false;
-        std::error_code ec;
-        const auto size = std::filesystem::file_size(path, ec);
-        if (ec) {
-            err = "not found";
-            return SLoad::missing;
+        try {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(path, ec);
+            if (ec) {
+                if (ec != std::errc::no_such_file_or_directory) {
+                    err = "cannot read session file size";
+                    return SLoad::io;
+                }
+                err = "not found";
+                return SLoad::missing;
+            }
+            file_bytes = (size_t) size;
+            return mount(path, floor_mib, err, tokens, file_bytes, touched);
+        } catch (const std::bad_alloc&) {
+            if (touched) throw;
+            // Keep the memory discriminator used by the server to retain a valid auto-save.
+            err = "not enough RAM to read it: allocation failed before changing device state";
+            return SLoad::no_ram;
         }
-        file_bytes = (size_t) size;
-        const std::string why = std::to_string(size >> 20) + " MiB plus a floor of " +
-                                std::to_string(floor_mib) + " MiB needed";
-        std::optional<SessionFile::Head> head = SessionFile::read_head(path);
-        if (!head || head->seq.empty()) {
-            err = "unreadable: not the format this engine writes";
-            return SLoad::unreadable;
-        }
-        if (head->sb != e_.state_bytes() || head->rb != e_.row_bytes()) {   // not this engine's any more
-            err = "the model or its shapes have changed since the file was written";
-            return SLoad::unreadable;
-        }
-        // The host keeps a conversation's rows only when the host is where a parked conversation's rows live.
-        // With a session dir the rows are in the file and in the engine, so the file's records are read one at a
-        // time and the host lets go of each one as it goes into the engine: a restore then needs room for one
-        // record, not for the whole conversation.
-        const bool keep_rows = o_.session_dir.empty();
-        const size_t ask = keep_rows ? (size_t) head->payload
-                                     : (size_t) (head->marks_bytes + head->max_record);
-        if (o_.admit && !o_.admit(ask)) {
-            size_t was = 0;   // the sessions' copies go up; the file replaces the sessions wholesale, as Qwen does
-            for (const Slot& z : slots_) was += droppings(z);
-            for (Slot& z : slots_) z = Slot{};
-            err = "not enough RAM to read it (" + why + ", " + std::to_string(was >> 20) +
-                  " MiB of the sessions' copies was given up for it)";
-            if (o_.admit && !o_.admit(ask)) return SLoad::no_ram;
-        }
-        return mount(path, *head, err, tokens, (size_t) size, touched);
     }
 
     /// The bytes the engine holds that the SAVE of the whole session takes: the seq, the rows it did not save
@@ -500,148 +506,6 @@ public:
     size_t evictions() const { return evictions_; }
 
 private:
-    // sideload's placement: the conversation's blobs from the file (all the RAM questions answered before),
-    // the engine's writes last.  `tokens` is what the engine holds, the file's conversation when its rows reach
-    // its end and the deepest checkpoint row-covered when they do not (its tail is the next prompts' to redo).
-    SLoad mount(const std::filesystem::path& path, SessionFile::Head& head, std::string& err, int64_t& tokens,
-                size_t file_bytes, bool& touched) {
-        // The host keeps a conversation's rows only when the host is where a parked conversation's rows live.
-        // With a session dir the rows are in the file and in the engine, so the file's records are read one at a
-        // time and the host lets go of each one as it goes into the engine: a restore then needs room for one
-        // record, not for the whole conversation.  Without a session dir the host is where the rows live, and
-        // they are read as they were.
-        if (o_.session_dir.empty()) return mount_blobs(path, err, tokens, file_bytes, touched);
-        const int64_t rows_last = head.rows_last;
-        // the file's rows reach to the deepest checkpoint that the rows cover: the marks past them are dropped
-        int64_t end = 0;
-        for (const int64_t p : head.mark_pos)
-            if (p <= rows_last) end = std::max(end, p);
-        if (!end) {
-            err = "unreadable: the file holds checkpoints no row covers";
-            return SLoad::unreadable;
-        }
-        std::vector<Checkpoint> marks;
-        std::vector<Rows> rows;
-        bool no_ram = false;
-        bool engine_touched = false;
-        const bool ok = SessionFile::read_packed(
-            path, head, [&](const SessionFile::Record& r, std::vector<uint8_t>&& packed, uint32_t version) {
-                if (r.kind == SessionFile::Record::kMark) {
-                    const BlobPtr b = blob(r.raw);
-                    if (!b) {
-                        no_ram = true;
-                        return false;
-                    }
-                    if (!SessionFile::unpack(version, packed.data(), packed.size(), b->data(), r.raw)) return false;
-                    marks.push_back({r.pos, b});
-                    return true;
-                }
-                const int64_t a = r.first, b = std::min(r.first + r.keep, end);
-                if (a >= b) return true;   // the rows past the deepest checkpoint are not the conversation's
-                if (!engine_touched) {
-                    // the engine is written to from here on: a failure after this is not this method's to answer
-                    engine_touched = true;
-                    touched = true;
-                    e_.reset();
-                    slots_[cur_] = Slot{};
-                }
-                // the rows go into the engine now, and the host lets go of them: the file is where they live
-                std::vector<uint8_t> tmp((size_t) r.raw);
-                if (!SessionFile::unpack(version, packed.data(), packed.size(), tmp.data(), r.raw)) return false;
-                e_.load_rows(tmp.data(), r.first, r.count, a, b - a);
-                return true;
-            });
-        if (!ok) {
-            err = no_ram ? "not enough RAM to read it: the file's payloads would not stay in RAM"
-                          : "unreadable: not the format this engine writes";
-            return no_ram ? SLoad::no_ram : SLoad::unreadable;
-        }
-        if (!engine_touched) {
-            err = "unreadable: the file holds no rows";
-            return SLoad::unreadable;
-        }
-        Slot s;
-        s.seq = std::move(head.seq);
-        s.prompt = head.prompt;
-        s.stamp = ++clock_;
-        s.marks = std::move(marks);
-        s.rows = std::move(rows);
-        cut(s, rows_last);              // the file's tail past its rows is the next prompts' to read again
-        if (s.marks.empty()) {          // the chain did not reach a row-covered place
-            err = "unreadable: the file holds checkpoints no row covers";
-            return SLoad::unreadable;
-        }
-        const int64_t at = s.marks.back().pos;   // the state at the deepest row-covered checkpoint
-        e_.load_state(s.marks.back().state->data(), at);
-        const bool at_end = at == rows_last && at == len(s);   // the rows and the state both reach the last token
-        s.held = at_end;
-        slots_[cur_] = std::move(s);
-        tokens = len(slots_[cur_]);
-        if (o_.log)
-            std::fprintf(o_.log,
-                         "strata-poly: session restored %lld tokens of %zu bytes, %zu marks, the engine at "
-                         "%lld%s\n",
-                         (long long) tokens, file_bytes, slots_[cur_].marks.size(), (long long) at,
-                         at_end ? "" : " (the file's tail is cut where its rows end)");
-        return SLoad::ok;
-    }
-
-    // A restore without a session dir: the host is where a conversation's rows live, so they are all read first
-    // and the engine is written to afterwards, so that a refusal touches no engine state.
-    SLoad mount_blobs(const std::filesystem::path& path, std::string& err, int64_t& tokens, size_t file_bytes,
-                      bool& touched) {
-        std::vector<int32_t> seq;
-        int64_t prompt = 0;
-        uint64_t sb = 0, rb = 0;
-        std::vector<Checkpoint> marks;
-        std::vector<Rows> rows;
-        bool no_ram = false;
-        if (!load_blobs(path, seq, prompt, sb, rb, marks, rows, no_ram)) {
-            if (no_ram) {
-                err = "not enough RAM to read it: the file's payloads would not stay in RAM";
-                return SLoad::no_ram;
-            }
-            err = "unreadable: not the format this engine writes";
-            return SLoad::unreadable;
-        }
-        int64_t rows_last = 0;
-        for (const Rows& r : rows) rows_last = std::max(rows_last, r.first + r.keep);
-        Slot s;
-        s.seq = std::move(seq);
-        s.prompt = prompt;
-        s.stamp = ++clock_;
-        s.marks = std::move(marks);
-        s.rows = std::move(rows);
-        cut(s, rows_last);              // the file's tail past its rows is the next prompts' to read again
-        if (s.marks.empty()) {          // the chain did not reach a row-covered place
-            err = "unreadable: the file holds checkpoints no row covers";
-            return SLoad::unreadable;
-        }
-        const int64_t end = s.marks.back().pos;   // the state at the deepest row-covered checkpoint
-        // from here on the engine is written to: a failure ends it, the caller stops the server off this
-        touched = true;
-        e_.reset();
-        slots_[cur_] = Slot{};
-        for (const Rows& r : s.rows) {
-            const int64_t a = r.first, b = std::min(r.first + r.keep, end);
-            if (a < b) e_.load_rows(r.blob->data(), r.first, r.count, a, b - a);
-        }
-        e_.load_state(s.marks.back().state->data(), end);
-        const bool at_end = end == rows_last && end == len(s);   // the rows and the state both reach the last token
-        s.held = at_end;
-        slots_[cur_] = std::move(s);
-        tokens = len(slots_[cur_]);
-        if (o_.log)
-            std::fprintf(o_.log,
-                         "strata-poly: session restored %lld tokens of %zu bytes, %zu marks, the engine at "
-                         "%lld%s\n",
-                         (long long) tokens, file_bytes, slots_[cur_].marks.size(), (long long) end,
-                         at_end ? "" : " (the file's tail is cut where its rows end)");
-        return SLoad::ok;
-    }
-
-
-private:
     using Clock = std::chrono::steady_clock;
 
     using Blob = Spill;
@@ -656,30 +520,6 @@ private:
         int64_t first, count, keep;
     };
 
-    // The file's payloads, read straight into blobs: the file's bytes are never in RAM twice.  False: the
-    // file is not readable (the caller says so) or there is no memory for a payload (`no_ram` says which).
-    bool load_blobs(const std::filesystem::path& path, std::vector<int32_t>& seq, int64_t& prompt,
-                    uint64_t& sb, uint64_t& rb, std::vector<Checkpoint>& marks, std::vector<Rows>& rows,
-                    bool& no_ram) {
-        no_ram = false;
-        SessionFile::Head head;
-        const auto take = [&](const SessionFile::Record& r) -> uint8_t* {
-            const BlobPtr b = blob((size_t) r.raw);
-            if (!b) {
-                no_ram = true;
-                return nullptr;
-            }
-            if (r.kind == SessionFile::Record::kMark) marks.push_back({r.pos, b});
-            else rows.push_back({b, r.first, r.count, r.keep});
-            return b->data();
-        };
-        if (!SessionFile::read_into(path, head, take)) return false;
-        seq = std::move(head.seq);
-        prompt = head.prompt;
-        sb = head.sb;
-        rb = head.rb;
-        return true;
-    }
     struct Slot {
         std::vector<int32_t> seq;
         int64_t prompt = 0;             // seq's first tokens that the client sent
@@ -689,34 +529,172 @@ private:
         bool held = false;              ///< the engine sits at this conversation's last token
         std::string disk;               // the session file that holds the blobs; empty: they are here
         std::vector<int64_t> disk_marks;  // where that file's checkpoints are, while its blobs are in it
-        bool materialized = false;      ///< the file's checkpoints are in the host, its rows are still in the file
-        // One file of the chain a conversation's rows come from: a file may hold only what came after its
-        // parent's rows, and the chain of them is the conversation.
-        struct File {
-            std::string name;      // the file's name in the session dir
-            uint64_t rows_at = 0;  // where its rows' records start
-            uint64_t n_rows = 0;   // how many rows' records it holds
-            uint32_t version = 0;  // the file's version
-            uint64_t rows_from = 0;  // where this file's rows begin: the parent's part ends there
-        };
-        std::vector<File> chain;        // the files the rows come from, the root first
+        uint64_t missed = 0;             // GEN that could not read this parking file
         uint64_t disk_rows_end = 0;     // where the rows in the files reach
+    };
+    struct DiskRead {
+        struct Piece {
+            std::filesystem::path path;
+            SessionFile::Restore in;
+            uint64_t from = 0, to = 0;
+        };
+        std::vector<Piece> chain;
+        std::vector<uint8_t> decoder, rows;
+        std::vector<Checkpoint> marks;
+        bool replace_live = false;  // compact active prefix to install only after branch/cut
+        BlobPtr loan;   // target needed only for load_state(), not retained past resume()
+        uint64_t backed = 0;
     };
     struct Held {
         size_t count = 0, bytes = 0;
     };
 
-    // The bytes the host holds for a slot (its session-file blobs are on the disk and count nothing).  A blob
-    // parked conversations share between them counts once.
-    static size_t droppings(const Slot& s) {
-        std::vector<const Blob*> seen;
-        for (const Checkpoint& m : s.marks) seen.push_back(m.state.get());
-        for (const Rows& r : s.rows) seen.push_back(r.blob.get());
-        std::sort(seen.begin(), seen.end());
-        seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-        size_t b = 0;
-        for (const Blob* p : seen) b += p->bytes();
-        return b;
+    // Requested buffers, not file size or an estimate of process RSS. The index and decoder
+    // stay allocated throughout the load. The old live state stays allocated too: credit retiring
+    // bytes only against long-lived growth and only for storage this slot owns alone.
+    struct RestoreBudget {
+        uint64_t resident = 0, retiring = 0, temporary = 0, peak = 0, growth = 0;
+        uint64_t marks = 0, rows = 0, row_buffer = 0;
+
+        static bool add(uint64_t& total, uint64_t bytes) {
+            if (bytes > SIZE_MAX - total) return false;
+            total += bytes;
+            return true;
+        }
+
+        bool measure(const SessionFile::Restore& in, bool keep_rows, const Slot& old) {
+            resident = (uint64_t) in.end * sizeof(int32_t);
+            for (size_t i = 0; i < in.marks; ++i) {
+                if (!add(marks, in.records[i].bytes) || !add(resident, sizeof(Checkpoint) + sizeof(Blob)))
+                    return false;
+            }
+            for (size_t i = 0; i < in.rows; ++i) {
+                if (keep_rows) {
+                    if (!add(rows, in.row(i).bytes) || !add(resident, sizeof(Rows) + sizeof(Blob))) return false;
+                } else {
+                    row_buffer = std::max(row_buffer, in.row(i).bytes);
+                }
+            }
+            if (!add(resident, marks) || !add(resident, rows) || !add(temporary, in.index_bytes()) ||
+                !add(temporary, in.scratch) || !add(temporary, row_buffer) ||
+                !add(peak, resident) || !add(peak, temporary)) return false;
+
+            retiring = old.seq.size() * sizeof(int32_t) + old.marks.size() * sizeof(Checkpoint) +
+                       old.rows.size() * sizeof(Rows);
+            const auto credit = [&](const BlobPtr& b) {
+                if (b && b.use_count() == 1) retiring += sizeof(Blob) + b->heap_bytes();
+            };
+            for (const auto& m : old.marks) credit(m.state);
+            for (const auto& r : old.rows) credit(r.blob);
+            growth = resident > retiring ? resident - retiring : 0;
+            return true;
+        }
+    };
+
+    SLoad mount(const std::filesystem::path& path, int64_t floor_mib, std::string& err, int64_t& tokens,
+                size_t file_bytes, bool& touched) {
+        SessionFile::Restore in;
+        const auto invalid = [&]() {
+            if (!in.file || std::ferror(in.file.get())) {
+                err = "I/O failure reading the session file";
+                return SLoad::io;
+            }
+            err = "unreadable: invalid or incomplete stand-alone session";
+            return SLoad::unreadable;
+        };
+        if (!in.open(path, o_.restore_max_tokens)) return invalid();
+        if (in.head.sb != e_.state_bytes() || in.head.rb != e_.row_bytes()) {
+            err = "the model or its shapes have changed since the file was written";
+            return SLoad::unreadable;
+        }
+        // Sample before allocating even the record index; count it once in the physical peak.
+        std::optional<uint64_t> available;
+        if (o_.restore_available) available = o_.restore_available();
+        if (o_.restore_available && (!available || *available < in.index_bytes())) {
+            err = "not enough RAM to read it: index=" + std::to_string(in.index_bytes()) +
+                  " bytes, available=" + (available ? std::to_string(*available) : "unknown");
+            return SLoad::no_ram;
+        }
+        const bool keep_rows = o_.session_dir.empty();
+        RestoreBudget b;
+        if (!in.index() || !b.measure(in, keep_rows, cur())) return invalid();
+        const uint64_t floor = floor_mib <= 0 ? 0 : (uint64_t) floor_mib > (UINT64_MAX >> 20)
+                                                       ? UINT64_MAX : (uint64_t) floor_mib << 20;
+        const char* refusal = nullptr;
+        if (available) {
+            if (b.peak > *available) refusal = "physical peak";
+            else if (b.growth && floor > *available - b.growth) refusal = "retained growth";
+        } else if (o_.admit && !o_.admit((size_t) b.peak)) {
+            refusal = "host policy";  // compatibility for embedders without a telemetry callback
+        }
+        const std::string detail = "bytes: resident=" + std::to_string(b.resident) +
+            " marks=" + std::to_string(b.marks) + " rows=" + std::to_string(b.rows) +
+            " retiring=" + std::to_string(b.retiring) + " growth=" + std::to_string(b.growth) +
+            " temporary=" + std::to_string(b.temporary) + " row_buffer=" + std::to_string(b.row_buffer) +
+            " decoder=" + std::to_string(in.scratch) + " index=" + std::to_string(in.index_bytes()) +
+            " peak=" + std::to_string(b.peak) +
+            " available=" + (available ? std::to_string(*available) : "unmetered") +
+            " growth_floor=" + std::to_string(floor) + " file=" + std::to_string(file_bytes);
+        if (o_.log) std::fprintf(o_.log, "strata-poly: RESTORE %s: %s\n", refusal ? refusal : "admitted", detail.c_str());
+        if (refusal) {
+            err = std::string("not enough RAM to read it: ") + refusal + " (" + detail + ")";
+            return SLoad::no_ram;
+        }
+
+        // All host allocations and validation of packed runs precede device writes. Do not copy
+        // a packed record into memory alongside its unpacked state. Partial rows still need the
+        // original count for layer strides, not merely the number of rows used by this branch.
+        Slot candidate;
+        if (!in.ids(candidate.seq)) return invalid();
+        candidate.prompt = std::min(in.head.prompt, in.end);
+        candidate.marks.reserve(in.marks);
+        if (keep_rows) candidate.rows.reserve(in.rows);
+        std::vector<uint8_t> decoder(in.scratch), buffer((size_t) b.row_buffer);
+        const auto capture = [&](const SessionFile::Restore::Entry& r) -> BlobPtr {
+            auto out = blob((size_t) r.bytes);
+            if (!out) throw std::bad_alloc();
+            return in.decode(r, out->data(), decoder) ? out : nullptr;
+        };
+        for (size_t i = 0; i < in.marks; ++i) {
+            const auto& m = in.records[i];
+            auto state = capture(m);
+            if (!state) return invalid();
+            candidate.marks.push_back({m.pos, std::move(state)});
+        }
+        for (size_t i = 0; i < in.rows; ++i) {
+            const auto& r = in.row(i);
+            if (keep_rows) {
+                auto data = capture(r);
+                if (!data) return invalid();
+                candidate.rows.push_back({std::move(data), r.pos, r.count, std::min(r.keep, in.end - r.pos)});
+            } else if (in.head.version != SessionFile::kVersion && !in.decode(r, nullptr, decoder)) {
+                return invalid();
+            }
+        }
+        for (size_t i = 0; i < in.rows; ++i) {
+            const auto& r = in.row(i);
+            if (!keep_rows && !in.decode(r, buffer.data(), decoder)) return invalid();
+            const uint8_t* src = keep_rows ? candidate.rows[i].blob->data() : buffer.data();
+            if (!touched) {
+                touched = true;
+                e_.reset();
+            }
+            e_.load_rows(src, r.pos, r.count, r.pos, std::min(r.keep, in.end - r.pos));
+        }
+        e_.load_state(candidate.marks.back().state->data(), in.end);
+        candidate.held = true;
+        candidate.stamp = ++clock_;
+        cur() = std::move(candidate);
+        semantic_ = false;
+        anchors_.clear();
+        due_.clear();
+        after_.clear();
+        tokens = in.end;
+        if (o_.log)
+            std::fprintf(o_.log, "strata-poly: session restored %lld tokens of %zu bytes, %zu marks, the engine at "
+                         "%lld%s\n", (long long) tokens, file_bytes, in.marks, (long long) in.end,
+                         (uint64_t) tokens == in.head.n_seq ? "" : " (cut at last row-covered state)");
+        return SLoad::ok;
     }
 
     Slot& cur() { return slots_[cur_]; }
@@ -736,19 +714,17 @@ private:
         const Slot& s = slots_[i];
         if (i == cur_ && s.held && same > 0 && same == len(s) && n > same) return same;   // the engine is right there
         int64_t at = 0;
-        if (!s.disk.empty()) {
+        if (!s.disk.empty() && s.missed != clock_)
             for (const int64_t p : s.disk_marks)
-                if (p <= std::min(same, n - 1)) at = p;
-            return at;
-        }
+                if (p <= std::min(same, n - 1)) at = std::max(at, p);
         for (const Checkpoint& m : s.marks)
-            if (m.pos <= std::min(same, n - 1)) at = m.pos;
+            if (m.pos <= std::min(same, n - 1)) at = std::max(at, m.pos);
         return at;
     }
 
-    static const uint8_t* state_at(const Slot& s, int64_t at) {
-        for (const Checkpoint& m : s.marks)
-            if (m.pos == at) return m.state->data();
+    static BlobPtr checkpoint(const std::vector<Checkpoint>& marks, int64_t at) {
+        for (const Checkpoint& m : marks)
+            if (m.pos == at) return m.state;
         return nullptr;   // resume() only goes to positions reach() found
     }
 
@@ -767,12 +743,16 @@ private:
         const BlobPtr b = blob(e_.state_bytes());
         if (!b) return nullptr;
         s.marks.push_back({at, b});
+        trim_marks(s);
+        return b;
+    }
+
+    void trim_marks(Slot& s) {
         while (s.marks.size() > (size_t) o_.checkpoints) {
             std::vector<int64_t> pos;
             for (const Checkpoint& m : s.marks) pos.push_back(m.pos);
             s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos));
         }
-        return b;
     }
 
     // Of more checkpoints than are kept, the one that goes: the one whose neighbours are closest together.  The
@@ -785,6 +765,11 @@ private:
             const int64_t g = pos[k + 1] - (k ? pos[k - 1] : 0);
             if (g < gap) gap = g, drop = k;
         }
+        // At an exact fit (e.g. three anchors plus the new prompt end in
+        // four slots), the previous end is less important than an anchor.
+        if (gap == INT64_MAX && semantic_ && pos.size() >= 2 &&
+            !std::binary_search(anchors_.begin(), anchors_.end(), pos[pos.size() - 2]))
+            return pos.size() - 2;
         return drop;
     }
 
@@ -841,6 +826,38 @@ private:
         return extra == 0 || !o_.admit || o_.admit(extra);
     }
 
+    // After a transient restore the deepest state is indexed only on disk. A
+    // cancelled read or a switch before the first new checkpoint must not consume
+    // that registration. Never discard newer or RAM-only checkpoints this way.
+    static bool borrowed(const Slot& s) {
+        return !s.disk.empty() && !s.disk_marks.empty() && (uint64_t) s.disk_marks.back() <= s.disk_rows_end &&
+               (s.marks.empty() || s.marks.back().pos < s.disk_marks.back()) &&
+               std::all_of(s.marks.begin(), s.marks.end(), [&](const Checkpoint& m) {
+                   return std::binary_search(s.disk_marks.begin(), s.disk_marks.end(), m.pos);
+               });
+    }
+
+    // branch() may already have kept the full conversation. A second,
+    // shorter registration could evict the original in a one-slot cache,
+    // whether the prefix was borrowed or retained in memory.
+    bool registered_elsewhere(const Slot& s, int64_t end) const {
+        for (const Slot& other : slots_)
+            if (&other != &s && other.disk == s.disk && !other.disk_marks.empty() &&
+                other.disk_marks.back() >= end) return true;
+        return false;
+    }
+
+    bool return_loan() {
+        Slot& s = cur();
+        const int64_t end = s.disk_marks.back();
+        if (registered_elsewhere(s, end)) return false;
+        cut(s, end);
+        s.marks = std::vector<Checkpoint>{};
+        s.rows.clear();
+        s.held = false;
+        return true;
+    }
+
     // Copies the rows the current conversation still has only in the engine, up to its last checkpoint; what it
     // read after that cannot be come back to and is dropped.  With a session dir the whole conversation goes to a
     // file there instead of the host memory.  False: it cannot be kept.
@@ -849,6 +866,7 @@ private:
         audit::HostSpan audit_span(__FILE__, __LINE__, "session-park-total");
         Slot& s = cur();
         const bool disk = !o_.session_dir.empty();
+        if (borrowed(s)) return return_loan();
         if ((o_.park_mib < 1 && !disk) || o_.park_slots < 1 || s.marks.empty() || s.marks.back().pos < o_.park_min)
             return false;
         const Clock::time_point t0 = Clock::now();
@@ -914,9 +932,10 @@ private:
             }
             SessionFile::WStat st;
             if (!whole && rows.empty() && parts.empty()) {
-                // nothing new: the file stays as it is, and the conversation keeps it
+                // nothing new: keep only one registration of this backed prefix
+                if (registered_elsewhere(s, end)) return false;
                 cut(s, end);
-                s.marks.clear();
+                s.marks = std::vector<Checkpoint>{};
                 s.rows.clear();
                 s.held = false;
                 say("parked", end, t0, cur_);
@@ -932,8 +951,8 @@ private:
                         s.disk_marks.push_back(m.pos);
                 }
                 s.disk_rows_end = (uint64_t) end;
-                s.chain.clear();
-                s.marks.clear();
+                std::sort(s.disk_marks.begin(), s.disk_marks.end());
+                s.marks = std::vector<Checkpoint>{};
                 s.rows.clear();
                 if (o_.log)
                     std::fprintf(o_.log, "strata-poly: session file %s: %zu bytes\n", name.c_str(), st.bytes);
@@ -964,31 +983,28 @@ private:
         return out;
     }
     // Slot i takes the engine, with its rows before `need` back in the caches.  The conversation that leaves is
-    // parked if it can be.  Rows that both have from the same blob are in the caches already.  False: the
-    // incoming conversation's file would not come in; the engine and the leaving conversation stand as they were.
-    bool enter(size_t i, int64_t need) {
+    // parked if it can be. A late I/O error invalidates partially replaced KV; reset
+    // before recomputing the prompt and leave its disk registration available for retry.
+    bool enter(size_t i, int64_t need, DiskRead& staged) {
         const Clock::time_point t0 = Clock::now();
-        if (!slots_[i].materialized && !slots_[i].disk.empty() && !materialize(i)) {
-            slots_[i] = Slot{};
-            return false;
-        }
-        e_.reset();   // the leaving conversation's state, ahead positions and the row-pool lower bound go first
         int64_t have = 0;
         for (size_t k = 0; k < slots_[i].rows.size() && k < cur().rows.size() &&
                            slots_[i].rows[k].blob == cur().rows[k].blob; ++k) {
             have = slots_[i].rows[k].first + std::min(slots_[i].rows[k].keep, cur().rows[k].keep);
             if (slots_[i].rows[k].keep != cur().rows[k].keep) break;
         }
-        if (cur().seq.empty() || !park(i)) slots_[cur_] = Slot{};
+        const bool parked = !cur().seq.empty() && park(i);
+        if (!parked) slots_[cur_] = Slot{};
+        e_.reset();
         if (!slots_[i].disk.empty()) {
-            // the rows come from the file, one record at a time: the leaving conversation was parked before
-            // this, so the engine's rows are still the leaving one's where the park read them
-            if (!load_rows_from_file(i, need)) {
-                slots_[i] = Slot{};
+            if (!load_rows_from_file(staged, need)) {
+                if (parked) cur_ = take(cur_);
+                slots_[cur_] = Slot{};
+                e_.reset();
                 return false;
             }
-            // the file is still the conversation's home: the rows are in it, and the next park adds to it
-            slots_[i].materialized = false;
+            slots_[i].marks = std::move(staged.marks);
+            slots_[i].disk_rows_end = staged.backed;
         } else {
             for (const Rows& r : slots_[i].rows) {
                 const int64_t a = std::max(r.first, have), b = std::min(r.first + r.keep, need);
@@ -1003,7 +1019,7 @@ private:
 
     // Parks the current conversation whole and goes on at `at` in a copy of its start, which shares what is
     // saved.  False: it cannot be parked.
-    bool branch(int64_t at) {
+    bool branch(int64_t at, bool parked, bool staged_prefix) {
         const size_t from = cur_;
         // the copy keeps its start's checkpoints and rows: taken before park() clears them, which park()
         // does when the session dir takes them into a file, else the copy would be a sequence nothing
@@ -1012,12 +1028,19 @@ private:
         std::vector<Rows> rows;
         {
             const Slot& a = slots_[from];
-            for (const Checkpoint& m : a.marks)
-                if (m.pos <= at) marks.push_back(m);
+            if (!staged_prefix)
+                for (const Checkpoint& m : a.marks)
+                    if (m.pos <= at) marks.push_back(m);
             for (const Rows& r : a.rows)
                 if (r.first < at) rows.push_back({r.blob, r.first, r.count, std::min(r.keep, at - r.first)});
         }
-        if (!park(slots_.size())) return false;
+        if (parked) {
+            // The incoming slot is already wholly on disk. Its in-RAM marks are
+            // just the selected prefix, not an instruction to truncate the original.
+            if (len(cur()) < o_.park_min) return false;
+            cur().marks = std::vector<Checkpoint>{};
+            cur().held = false;
+        } else if (!park(slots_.size())) return false;
         const size_t to = take(from);
         const Slot& a = slots_[from];
         Slot b;
@@ -1029,7 +1052,6 @@ private:
         // original's up to there, and the file it adds to holds them.  The rows past the divergence are the
         // original's own, and the copy does not have them.
         b.disk = a.disk;
-        b.chain = a.chain;
         b.disk_rows_end = (uint64_t) at;
         for (const int64_t p : a.disk_marks)
             if (p <= at) b.disk_marks.push_back(p);
@@ -1060,12 +1082,13 @@ private:
             uint64_t branch_at = 0;
             uint32_t version = 0;
             std::string parent;
+            std::vector<int64_t> marks;
         };
         std::vector<Info> infos;
         for (const auto& [when, path] : files) {
             const std::optional<SessionFile::Head> h = SessionFile::read_head(path);
             if (!h || h->seq.empty()) continue;
-            infos.push_back({path, when, (uint64_t) h->rows_last, h->branch_at, h->version, h->parent});
+            infos.push_back({path, when, (uint64_t) h->rows_last, h->branch_at, h->version, h->parent, h->mark_pos});
         }
         std::vector<std::string> continued;   // the files that are a part of another's chain
         for (const Info& child : infos) {
@@ -1097,120 +1120,277 @@ private:
             s.prompt = h->prompt;
             s.disk = name;
             s.disk_marks = h->mark_pos;
+            // A legacy stand-alone file may have a checkpoint beyond its
+            // last stored row. Do not let it hide a usable earlier checkpoint.
+            if (h->parent.empty()) {
+                s.disk_marks.erase(std::remove_if(s.disk_marks.begin(), s.disk_marks.end(),
+                        [&](int64_t p) { return p > h->rows_last; }), s.disk_marks.end());
+            }
+            // A strict continuation hides its parent as a separate slot, not the
+            // semantic checkpoints of that parent. Include the inherited prefix.
+            auto parent = h->parent;
+            uint64_t ceiling = h->version == SessionFile::kVersionBranch ? h->branch_at : s.seq.size();
+            for (size_t n = 0; !parent.empty() && n < infos.size(); ++n) {
+                const auto it = std::find_if(infos.begin(), infos.end(), [&](const Info& info) {
+                    return info.path.filename().string() == parent;
+                });
+                if (it == infos.end()) break;
+                for (const int64_t p : it->marks)
+                    if (p > 0 && (uint64_t) p <= ceiling) s.disk_marks.push_back(p);
+                if (it->version == SessionFile::kVersionBranch) ceiling = std::min(ceiling, it->branch_at);
+                parent = it->parent;
+            }
+            std::sort(s.disk_marks.begin(), s.disk_marks.end());
+            s.disk_marks.erase(std::unique(s.disk_marks.begin(), s.disk_marks.end()), s.disk_marks.end());
             s.stamp = (uint64_t) when.time_since_epoch().count();
         }
     }
 
-    // A conversation whose rows are in its session file reads them back.  The checkpoints' states come into the
-    // host now (the host needs them to know where the conversation can be come back to); the rows stay in the
-    // files until the conversation takes the engine, which reads them one record at a time: the host never holds
-    // the whole conversation.  A file may hold only what came after its parent's rows, so the chain of them is
-    // the conversation.  False: a file of the chain is gone or not this engine's any more (the model or its row
-    // size changed), or the host could not take the states. Only the slot is forgotten; do not delete files here.
-    bool materialize(size_t i) {
+    // Stage a GEN fallback without modifying a slot on failure. A live conversation
+    // may still name an older file; its newer checkpoints always take precedence.
+    bool materialize(size_t i, int64_t need, int64_t prompt_end, DiskRead& staged) {
+        Slot& s = slots_[i];
+        const bool live = i == cur_;
+        const auto needs_state = [&](int64_t p) {
+            return p == need ? !(live && s.held && need == len(s))
+                             : semantic_ && p < need && std::binary_search(anchors_.begin(), anchors_.end(), p);
+        };
+        if (live && std::none_of(s.disk_marks.begin(), s.disk_marks.end(), [&](int64_t p) {
+                return needs_state(p) && !checkpoint(s.marks, p);
+            })) return true;
+
         audit::Scope audit_phase("restore");
         audit::HostSpan audit_span(__FILE__, __LINE__, "session-restore-total");
-        Slot& s = slots_[i];
         std::vector<std::filesystem::path> chain;
         if (!SessionFile::chain_of(o_.session_dir / s.disk, chain)) return false;
-        std::reverse(chain.begin(), chain.end());   // the root first: the chain is read in that order
-        // Each file's header says where its rows begin: the parent's part ends there.  A file that continues
-        // its parent (the ordinary delta) begins where the parent's rows ended; a file that diverges from it
-        // (a branch) begins at the point of the divergence, and the parent's rows past it are not its own.
-        std::vector<typename Slot::File> files;
-        uint64_t prev_end = 0;
-        bool prev_end_known = false;
-        for (size_t k = 0; k < chain.size(); ++k) {
-            SessionFile::Head0 h;
-            FILE* f = nullptr;
-#if defined(_WIN32)
-            _wfopen_s(&f, chain[k].c_str(), L"rb");
-#else
-            f = std::fopen(chain[k].c_str(), "rb");
-#endif
-            if (!f) return false;
-            uint64_t room = 0;
-            const bool ok = SessionFile::head_ok(chain[k], f, h, room);
-            std::fclose(f);
-            if (!ok) return false;
-            typename Slot::File entry;
-            entry.name = chain[k].filename().string();
-            entry.version = h.version;
-            if (k == 0) {
-                entry.rows_from = 0;
-            } else if (h.version == SessionFile::kVersionBranch) {
-                entry.rows_from = h.branch_at;   // this file says where its rows begin
-            } else {   // a version 4 file: it continues where the previous one's rows ended
-                if (!prev_end_known) {
-                    const std::optional<SessionFile::Head> full = SessionFile::read_head(chain[k - 1]);
-                    prev_end = full ? (uint64_t) full->rows_last : 0;
-                    prev_end_known = true;
-                }
-                entry.rows_from = prev_end;
+        if ((uint64_t) need > o_.restore_max_tokens) return false;
+        const auto room = o_.restore_available ? o_.restore_available() : std::optional<uint64_t>(UINT64_MAX);
+        if (!room) return false;
+        uint64_t temporary = chain.size() * sizeof(typename DiskRead::Piece);
+        if (temporary > *room) return false;
+        staged.chain.reserve(chain.size());
+        uint64_t through = 0;
+        size_t scratch = 0, row_buffer = 0;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            auto& part = staged.chain.emplace_back();
+            part.path = *it;
+            auto& in = part.in;
+            // Ancestors may have been written with a larger context. The device
+            // sees only the selected prefix; indexing never allocates a token list.
+            if (!in.open(*it, INT64_MAX, true) ||
+                !RestoreBudget::add(temporary, in.index_bytes()) || temporary > *room ||
+                in.head.sb != e_.state_bytes() || in.head.rb != e_.row_bytes()) return false;
+            part.from = in.head.version == SessionFile::kVersionBranch ? in.head.branch_at : through;
+            if (part.from > through || !in.index(part.from, true)) return false;
+            through = in.through;
+            // Do not exhaust the Windows CRT file table on a long delta chain.
+            if (chain.size() > 64) in.file.reset();
+        }
+
+        // A later branch may cut even an earlier ancestor: intersect *all* child
+        // bounds before reading any state, not just the immediate child's bound.
+        uint64_t bound = std::min<uint64_t>(through, s.seq.size());
+        if (live) bound = std::min(bound, s.disk_rows_end);
+        if (!live && bound < (uint64_t) need) return false;
+        const uint64_t backed = bound;
+        for (auto it = staged.chain.rbegin(); it != staged.chain.rend(); ++it) {
+            it->to = bound;
+            bound = std::min(bound, it->from);
+        }
+        if (bound) return false;
+        // Select before allocating a state: a long chain can hold hundreds of
+        // historical marks. Keep the requested anchors and the resume point first,
+        // then at most the configured number of recent states. All other marks
+        // stay indexed on disk for an earlier branch or a different semantic set.
+        std::vector<int64_t> wanted;
+        const size_t limit = std::min(s.disk_marks.size(), std::max<size_t>(o_.checkpoints, semantic_ ? 4 : 1));
+        wanted.reserve(limit);
+        for (const int64_t p : s.disk_marks)
+            if (needs_state(p) && !checkpoint(s.marks, p)) wanted.push_back(p);
+        const size_t required = wanted.size();
+        if (!live) {
+            for (auto k = s.disk_marks.rbegin(); k != s.disk_marks.rend() && wanted.size() < (size_t) o_.checkpoints; ++k)
+                if (*k <= need && !needs_state(*k)) wanted.push_back(*k);
+        }
+        for (const auto& part : staged.chain) {
+            const auto& in = part.in;
+            if (part.to < part.from) continue;
+            const auto window = [&](const auto& r) {
+                if (in.head.version != SessionFile::kVersion)
+                    scratch = std::max(scratch, (size_t) std::min<uint64_t>(1u << 20, r.packed));
+            };
+            for (size_t j = 0; j < in.marks; ++j) {
+                const auto& m = in.records[j];
+                if ((uint64_t) m.pos <= part.to && std::find(wanted.begin(), wanted.end(), m.pos) != wanted.end())
+                    window(m);
             }
-            files.push_back(entry);
+            for (size_t j = 0; !live && j < in.rows; ++j) {
+                const auto& r = in.row(j);
+                if (r.pos >= need || (uint64_t) r.pos >= part.to) break;
+                window(r);
+                row_buffer = std::max(row_buffer, (size_t) r.bytes);
+            }
         }
-        std::vector<Checkpoint> marks;
-        bool no_ram = false;
-        bool ok = true;
-        s.chain.clear();
-        SessionFile::Head head;
-        for (size_t k = 0; k < files.size() && ok; ++k) {
-            const uint64_t bound = k + 1 < files.size() ? files[k + 1].rows_from : (uint64_t) -1;
-            ok = SessionFile::read_packed(
-                o_.session_dir / files[k].name, head,
-                [&](const SessionFile::Record& r, std::vector<uint8_t>&& packed, uint32_t version) {
-                    if (r.kind != SessionFile::Record::kMark) return true;   // the rows come with the engine
-                    if (r.pos > bound) return true;   // a checkpoint past the divergence is the parent's own
-                    const BlobPtr b = blob(r.raw);
-                    if (!b) {
-                        no_ram = true;
-                        return false;
-                    }
-                    if (!SessionFile::unpack(version, packed.data(), packed.size(), b->data(), r.raw))
-                        return false;
-                    marks.push_back({r.pos, b});
-                    return true;
-                },
-                true);
-            if (!ok || no_ram) break;
-            files[k].rows_at = head.rows_at;
-            files[k].n_rows = head.n_rows;
-        }
-        if (!ok || no_ram || head.seq.empty() || head.sb != e_.state_bytes() || head.rb != e_.row_bytes())
+        std::vector<int64_t> prefix;
+        if (live) prefix.reserve(s.marks.size() + required);
+        if (!RestoreBudget::add(temporary, scratch) || !RestoreBudget::add(temporary, row_buffer) ||
+            !RestoreBudget::add(temporary, wanted.capacity() * sizeof(int64_t)) ||
+            !RestoreBudget::add(temporary, prefix.capacity() * sizeof(int64_t))) return false;
+        const uint64_t state = e_.state_bytes() + sizeof(Blob);
+        const uint64_t unit = state + sizeof(Checkpoint);
+        const uint64_t floor = o_.restore_floor_bytes;
+        const uint64_t above = *room > floor ? *room - floor : 0;
+        const auto survives = [&](const Checkpoint& m) {
+            return std::binary_search(prefix.begin(), prefix.end(), m.pos);
+        };
+        // A position in the old index alone is not proof: a later branch
+        // may have replaced that suffix. Check the newly opened chain inside
+        // its cut bounds. matches() below checks token identity before commit.
+        const auto backed_mark = [&](int64_t p) {
+            if (!std::binary_search(s.disk_marks.begin(), s.disk_marks.end(), p)) return false;
+            for (const auto& part : staged.chain) {
+                if (part.to < part.from || (uint64_t) p > part.to) continue;
+                for (size_t j = 0; j < part.in.marks; ++j)
+                    if (part.in.records[j].pos == p) return true;
+            }
             return false;
-        s.chain = std::move(files);
-        s.marks = std::move(marks);
-        s.materialized = true;   // the rows are still in the files: enter() reads them
-        // where the rows in the files reach: the deepest checkpoint of the chain, which is where the file
-        // that was written last ended.  A park after this adds to the chain.
-        s.disk_rows_end = s.marks.empty() ? 0 : (uint64_t) s.marks.back().pos;
+        };
+        // Plan the actual retained set before allocating. A loan changes both
+        // the trim and the peak, so try it with a fresh plan, not with credit
+        // for checkpoints that only the non-loan plan would have displaced.
+        const bool fetch_target = std::find(wanted.begin(), wanted.end(), need) != wanted.end();
+        size_t kept = 0;
+        uint64_t retiring = 0, fixed = 0, cap = 0;
+        const auto plan = [&](bool borrow) {
+            const size_t incoming = required - (size_t) (borrow && fetch_target);
+            kept = s.marks.size();
+            retiring = 0;
+            fixed = temporary;
+            prefix.clear();
+            if (live) {
+                for (const auto& m : s.marks)
+                    if (m.pos < need || (!borrow && m.pos == need)) prefix.push_back(m.pos);
+                for (const auto p : wanted)
+                    if (!borrow || p != need) prefix.push_back(p);
+                std::sort(prefix.begin(), prefix.end());
+                while (o_.checkpoints > 0 && prefix.size() > (size_t) o_.checkpoints) {
+                    const auto drop = prefix.begin() + (std::ptrdiff_t) drop_of(prefix);
+                    if (needs_state(*drop)) break;
+                    prefix.erase(drop);
+                }
+            }
+
+            // Only private heap bytes offset lasting growth. Even retiring
+            // states stay live at the physical peak, through park/cut.
+            const auto retire = [&](const Checkpoint& m) {
+                if (live) --kept;
+                retiring += sizeof(Checkpoint);
+                if (m.state && m.state.use_count() == 1) retiring += sizeof(Blob) + m.state->heap_bytes();
+            };
+            for (const auto& m : cur().marks)
+                if (!live || !survives(m)) retire(m);
+
+            const auto fits = [&] {
+                fixed = temporary;
+                if (!RestoreBudget::add(fixed, kept * sizeof(Checkpoint)) ||
+                    (borrow && fetch_target && !RestoreBudget::add(fixed, state)) || fixed > *room) return false;
+                const uint64_t lasting = retiring > UINT64_MAX - above ? UINT64_MAX : retiring + above;
+                cap = std::min({(*room - fixed) / unit, lasting / unit,
+                                o_.checkpoints > 0 ? (uint64_t) o_.checkpoints : UINT64_MAX});
+                return incoming <= cap && (o_.checkpoints <= 0 || kept + incoming <= (size_t) o_.checkpoints);
+            };
+            if (fits()) return true;
+            // The floor can be tighter than --prompt-cache. Give priority to
+            // required states over redundant warm copies, never over a unique
+            // checkpoint. The disk index is unchanged.
+            if (!live) return false;
+            for (const auto& m : s.marks) {
+                if (m.pos >= need || needs_state(m.pos) || !survives(m) || !backed_mark(m.pos)) continue;
+                prefix.erase(std::lower_bound(prefix.begin(), prefix.end(), m.pos));
+                retire(m);
+                if (fits()) return true;
+            }
+            return false;
+        };
+        const bool loan = !plan(false);
+        // Do not hold a temporary shared_ptr across plan(true): the target
+        // may itself be a private warm state used once and then retired.
+        const bool target_available = fetch_target || (checkpoint(s.marks, need) && backed_mark(need));
+        if (loan && (need == prompt_end || (live && !s.marks.empty() && s.marks.back().pos < need) ||
+                     std::binary_search(anchors_.begin(), anchors_.end(), need) ||
+                     !target_available || !plan(true))) {
+            if (o_.log)
+                std::fprintf(o_.log, "strata-poly: skipped parked prefix=%lld (context=%llu): "
+                             "required=%zu states, bytes each=%llu temporary=%llu available=%llu "
+                             "retiring=%llu growth_floor=%llu prompt_cache=%d\n",
+                             (long long) need, (unsigned long long) o_.restore_max_tokens, required,
+                             (unsigned long long) unit, (unsigned long long) fixed,
+                             (unsigned long long) *room, (unsigned long long) retiring,
+                             (unsigned long long) floor, o_.checkpoints);
+            return false;
+        }
+        wanted.resize(loan ? required : std::min<uint64_t>(wanted.size(), cap));
+        std::sort(wanted.begin(), wanted.end());
+        std::vector<Checkpoint> marks;
+        const size_t entries = kept + wanted.size() - (size_t) (loan && fetch_target);
+        marks.reserve(entries);
+        if (loan && !fetch_target) staged.loan = checkpoint(s.marks, need);
+        for (const auto& m : s.marks)
+            if (!live || survives(m)) marks.push_back(m);
+        staged.decoder.resize(scratch);
+        for (auto& part : staged.chain) {
+            auto& in = part.in;
+            if (part.to < part.from) continue;
+            if (!in.file && !in.reopen(part.path)) return false;
+            if (!in.matches(s.seq, std::min((size_t) need, (size_t) part.to))) return false;
+            for (size_t j = 0; j < in.marks; ++j) {
+                const auto& m = in.records[j];
+                if ((uint64_t) m.pos > part.to || !std::binary_search(wanted.begin(), wanted.end(), m.pos))
+                    continue;
+                if ((loan && m.pos == need && staged.loan) ||
+                    std::any_of(marks.begin(), marks.end(), [&](const Checkpoint& k) { return k.pos == m.pos; }))
+                    continue;
+                const BlobPtr b = blob((size_t) m.bytes);
+                if (!b || !in.decode(m, b->data(), staged.decoder)) return false;
+                if (loan && m.pos == need) staged.loan = b;
+                else marks.push_back({m.pos, b});
+            }
+            if (!live) {
+                for (size_t j = 0; j < in.rows; ++j) {
+                    const auto& r = in.row(j);
+                    if (r.pos >= need || (uint64_t) r.pos >= part.to) break;
+                    if (in.head.version != SessionFile::kVersion && !in.decode(r, nullptr, staged.decoder))
+                        return false;
+                }
+            }
+            if (chain.size() > 64) in.file.reset();
+        }
+        const auto by_pos = [](const Checkpoint& a, const Checkpoint& b) { return a.pos < b.pos; };
+        std::sort(marks.begin(), marks.end(), by_pos);
+        if (marks.size() != entries || (loan && !staged.loan)) return false;
+        staged.rows.resize(row_buffer);
+        staged.replace_live = live && kept < s.marks.size();
+        if (live && !staged.replace_live) s.marks = std::move(marks);
+        else staged.marks = std::move(marks);
+        staged.backed = backed;
         return true;
     }
 
-    // The rows of a parked conversation, from its files, one record at a time: the host holds one record, not
-    // the whole conversation.  The files are not walked again for the checkpoints: where their rows begin is known.
-    bool load_rows_from_file(size_t i, int64_t need) {
+    bool load_rows_from_file(DiskRead& staged, int64_t need) {
         audit::Scope audit_phase("restore");
         audit::HostSpan audit_span(__FILE__, __LINE__, "session-restore-total");
-        Slot& s = slots_[i];
-        for (size_t k = 0; k < s.chain.size(); ++k) {
-            const typename Slot::File& f = s.chain[k];
-            // the parent's part ends where this file's rows begin: the rows past that are the parent's own,
-            // and a branch does not have them
-            const uint64_t bound = k + 1 < s.chain.size() ? s.chain[k + 1].rows_from : (uint64_t) -1;
-            const bool ok = SessionFile::read_packed_rows(
-                o_.session_dir / f.name, f.rows_at, f.n_rows, f.version,
-                [&](const SessionFile::Record& r, std::vector<uint8_t>&& packed, uint32_t version) {
-                    const int64_t a = std::max<int64_t>(r.first, (int64_t) f.rows_from);
-                    const int64_t b = std::min<int64_t>(r.first + r.keep, (int64_t) std::min<uint64_t>(bound, (uint64_t) need));
-                    if (a >= b) return true;   // the rows past the place the engine comes back to are not wanted
-                    std::vector<uint8_t> tmp((size_t) r.raw);
-                    if (!SessionFile::unpack(version, packed.data(), packed.size(), tmp.data(), r.raw)) return false;
-                    e_.load_rows(tmp.data(), r.first, r.count, a, b - a);
-                    return true;
-                });
-            if (!ok) return false;
+        for (auto& part : staged.chain) {
+            auto& in = part.in;
+            const int64_t end = std::min<int64_t>(need, (int64_t) part.to);
+            if ((int64_t) part.from >= end) continue;
+            if (!in.file && !in.reopen(part.path)) return false;
+            for (size_t j = 0; j < in.rows; ++j) {
+                const auto& r = in.row(j);
+                if (r.pos >= end) break;
+                if (!in.decode(r, staged.rows.data(), staged.decoder)) return false;
+                e_.load_rows(staged.rows.data(), r.pos, r.count, r.pos, std::min(r.keep, end - r.pos));
+            }
+            in.file.reset();
         }
         return true;
     }
