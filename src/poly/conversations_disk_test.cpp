@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 
 using strata::poly::CacheOptions;
 using strata::poly::Conversations;
@@ -45,6 +46,7 @@ struct Fake {
     int64_t at = 0;
     size_t state = 8;
     bool sparse_state = false;
+    bool fail_device_write = false;
     std::vector<uint64_t> a = std::vector<uint64_t>(ctx), b = std::vector<uint64_t>(ctx);
 
     void reset() { h = 1, at = 0; }
@@ -70,6 +72,7 @@ struct Fake {
         std::memcpy(dst + n * 8, &b[(size_t) first], (size_t) n * 8);
     }
     void load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+        if (fail_device_write) throw std::runtime_error("device write refused");
         std::memcpy(&a[(size_t) first], src + (first - from) * 8, (size_t) n * 8);
         std::memcpy(&b[(size_t) first], src + count * 8 + (first - from) * 8, (size_t) n * 8);
     }
@@ -166,6 +169,624 @@ uint64_t make_session(const std::filesystem::path& dir, const std::string& name,
     return st.bytes;
 }
 
+// Manual SAVE files and server auto-saves both enter here. Use the actual file readers,
+// storage modes, and next GEN's resume policy. Only telemetry and the device are simulated.
+void restore_tests(const std::filesystem::path& dir, bool disk) {
+    using File = strata::poly::SessionFile;
+    using Load = Conversations<Fake>::SLoad;
+    using Blob = strata::poly::Spill;
+    const auto cache = dir / "sessions";
+    std::filesystem::create_directories(cache);
+    const auto path = dir / "external.bin";
+    const auto ids = text(127, 64);
+    constexpr size_t state = 4096, row_bytes = 16 * 64;
+    const auto file_size = make_session(dir, "external.bin", ids, state);
+    std::optional<uint64_t> room;
+    auto o = options(disk ? cache : std::filesystem::path{});
+    o.park_mib = 8;
+    o.restore_available = [&] { return room; };
+    std::string err;
+    int64_t tokens = 0;
+    size_t bytes = 0;
+    bool touched = false;
+    const auto value = [&](const char* key) {
+        const auto i = err.find(key);
+        check(i != std::string::npos, key);
+        return (uint64_t) std::stoull(err.substr(i + std::strlen(key)));
+    };
+    {
+        Fake e;
+        e.state = state;
+        Conversations<Fake> c(e, o);
+        const auto load = [&](int64_t floor) { return c.sideload(path, floor, err, tokens, bytes, touched); };
+        check(load(0) == Load::no_ram && !touched && err.find("available=unknown") != std::string::npos,
+              "unknown telemetry refuses before allocating a record index");
+        room = 512;
+        check(load(1) == Load::no_ram && !touched && err.find("not enough RAM") != std::string::npos,
+              "a real physical shortfall keeps the server auto-save");
+        const auto resident = value("resident="), peak = value("peak="), temp = value("temporary=");
+        const uint64_t index = 2 * sizeof(File::Restore::Entry);
+        // The incompressible 4 KiB mark is larger than a rows record. It is not a second row
+        // buffer. Both packed records are single literals with an eight-byte length header.
+        const uint64_t decoder = state + 8;
+        check(file_size == 56 + 4 * ids.size() + 24 + decoder + 40 + row_bytes + 8 &&
+              value("file=") == file_size && value("marks=") == state && value("decoder=") == decoder &&
+              value("rows=") == (disk ? 0 : row_bytes) && value("row_buffer=") == (disk ? row_bytes : 0) &&
+              value("index=") == index && value("available=") == 512 && value("growth_floor=") == (1u << 20),
+              "packed and unpacked budgets name actual allocations, not file size");
+        struct Mark { int64_t pos; std::shared_ptr<const Blob> b; };
+        struct Rows { std::shared_ptr<const Blob> b; int64_t first, count, keep; };
+        check(resident == state + sizeof(Mark) + sizeof(Blob) + 4 * ids.size() +
+                              (disk ? 0 : row_bytes + sizeof(Rows) + sizeof(Blob)) &&
+              temp == index + decoder + (disk ? row_bytes : 0) && peak == temp + resident &&
+              value("growth=") == resident && value("retiring=") == 0,
+              "exact declared buffers for a cold restore, with and without a session directory");
+        room = (1u << 20) + resident - 1;
+        check(load(1) == Load::no_ram && !touched && err.find("retained growth") != std::string::npos,
+              "one byte short of the lasting floor: refuse without mutation");
+        ++*room;
+        check(load(1) == Load::ok && touched && err.empty() && e.holds(ids) && tokens == (int64_t) ids.size(),
+              "transient scratch may cross the floor at exact lasting capacity");
+        room = peak - 1;
+        check(load(2560) == Load::no_ram && !touched && e.holds(ids) && value("growth=") == 0 &&
+              value("retiring=") == resident && err.find("physical peak") != std::string::npos,
+              "cannot credit outgoing buffers to peak while they are still live");
+        ++*room;
+        check(load(2560) == Load::ok && e.holds(ids),
+              "a no-growth replacement below the floor can use every available buffer byte");
+    }
+    {
+        Fake e;
+        e.state = state;
+        Conversations<Fake> c(e, o);
+        const auto a = text(208, 310), b = text(209, 330), live = text(210, 350);
+        for (const auto* v : {&a, &b, &live}) go_on_batch(e, c, *v, c.resume(*v));
+        const auto held = c.parked_bytes(), count = c.parked(), evictions = c.evictions();
+        check(count == 2 && (disk ? files_in(cache) == 2 : held > 0),
+              "a current chat and two independent parked conversations");
+        room = 512;
+        check(c.sideload(path, 2560, err, tokens, bytes, touched) == Load::no_ram &&
+              !touched && !tokens && c.seq() == live && e.holds(live) && c.parked() == count &&
+              c.parked_bytes() == held && c.evictions() == evictions && (!disk || files_in(cache) == 2),
+              "a refused external restore preserves live and all parked RAM/disk state");
+        auto next = live;
+        next.push_back(81);
+        check(c.resume(next) == (int64_t) live.size(), "live KV is still directly reusable");
+        room = 1u << 18;   // the smaller parked candidate physically fits below the external RESTORE floor
+        const auto at = c.resume(a);
+        check(at == (int64_t) a.size() - 1, "next GEN finds the parked prefix without a directory rescan");
+        go_on_batch(e, c, a, at);
+        check(e.holds(a), "resumed parked prefix remains bit-exact");
+        room = uint64_t(1) << 28;
+        const std::vector<int64_t> anchors{201};
+        c.resume(a, &anchors);
+        check(c.sideload(path, 0, err, tokens, bytes, touched) == Load::ok && e.holds(ids),
+              "a later admitted restore replaces the live conversation");
+        bool published = false;
+        check(c.snapshot(dir, "after.bin", {}, bytes, published) == Conversations<Fake>::SOut::saved,
+              "SAVE after RESTORE does not inherit the outgoing semantic requirement");
+        const auto other = c.resume(b);
+        check(other == (int64_t) b.size() - 1, "the other parked conversation survived even a successful RESTORE");
+        go_on_batch(e, c, b, other);
+        check(e.holds(b), "the second parked chat restores exactly");
+    }
+}
+
+// V2 raw rows: the first block has a wider original stride than the retained prefix. A later
+// block and a checkpoint beyond row coverage must not be copied or counted as working space.
+void raw_restore_test(const std::filesystem::path& dir) {
+    using File = strata::poly::SessionFile;
+    using Load = Conversations<Fake>::SLoad;
+    const auto path = dir / "old-raw.bin";
+    auto ids = text(912, 256);
+    Fake e;
+    e.eval(ids.data(), 80);
+    const uint64_t first = e.h;
+    e.eval(ids.data() + 80, 176);
+    std::vector<uint8_t> head(112 * 16), tail(156 * 16);
+    e.save_rows(0, 112, head.data());
+    e.save_rows(100, 156, tail.data());
+    {
+        std::ofstream f(path, std::ios::binary);
+        const auto put = [&](uint64_t u) { f.write((const char*) &u, sizeof u); };
+        f.write((const char*) &File::kMagic, 4);
+        f.write((const char*) &File::kVersion, 4);
+        put(ids.size()); put(ids.size()); put(8); put(16); put(2); put(2);
+        f.write((const char*) ids.data(), 4 * ids.size());
+        put(80); put(8); put(first);
+        put(256); put(8); put(e.h);
+        put(0); put(112); put(100); put(head.size());
+        f.write((const char*) head.data(), head.size());
+        put(100); put(156); put(100); put(tail.size());
+        f.write((const char*) tail.data(), tail.size());
+        check((bool) f, "old raw session fixture");
+    }
+    auto continued = ids;
+    continued.push_back(13);
+    ids.resize(80);
+    {
+        Fake cold;
+        Conversations<Fake> c(cold, options(dir));
+        check(c.resume(continued) == 80 && cold.holds(ids),
+              "a legacy parked tail beyond its row coverage cannot mask an earlier valid state");
+    }
+    for (bool disk : {false, true}) {
+        auto o = options(disk ? dir / "old-cache" : std::filesystem::path{});
+        uint64_t room = 512;
+        o.restore_available = [&] { return room; };
+        Conversations<Fake> c(e, o);
+        std::string err;
+        int64_t n = 0;
+        size_t bytes = 0;
+        bool touched = false;
+        check(c.sideload(path, 0, err, n, bytes, touched) == Load::no_ram && !touched &&
+              err.find("marks=8 ") != std::string::npos && err.find("decoder=0 ") != std::string::npos &&
+              err.find(disk ? "row_buffer=1792 " : "rows=1792 ") != std::string::npos,
+              "raw stride uses count, not keep, skips later rows and no packed buffer");
+        room = 8192;
+        check(c.sideload(path, 0, err, n, bytes, touched) == Load::ok && n == 80 && c.seq() == ids && e.holds(ids),
+              "restored prefix, KV, and mark all stop at the deepest row-covered state");
+    }
+}
+// An invalid run at the end of a packed multi-record file is still a normal refusal,
+// not a partially applied KV. A genuine failure of a device write is different.
+void late_restore_test(const std::filesystem::path& dir) {
+    using File = strata::poly::SessionFile;
+    using Load = Conversations<Fake>::SLoad;
+    std::filesystem::create_directories(dir);
+    const auto ids = text(622, 200);
+    Fake source;
+    source.eval(ids.data(), 200);
+    uint8_t mark[8], a[1600], b[1600];
+    source.save_state(mark);
+    source.save_rows(0, 100, a);
+    source.save_rows(100, 100, b);
+    check(File::write_stream(dir, "ok.bin", 200, 8, 16, ids, {{200, File::part_of(mark, 8)}},
+                             {{0, 100, 100, File::part_of(a, sizeof a)},
+                              {100, 100, 100, File::part_of(b, sizeof b)}}), "two rows blocks fixture");
+    const auto good = dir / "ok.bin", bad = dir / "bad.bin";
+    std::filesystem::copy_file(good, bad);
+    {
+        File::Restore fixture;
+        check(fixture.open(good, 200) && fixture.index() && fixture.rows == 2, "locate last packed block");
+        std::fstream f(bad, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp((std::streamoff) fixture.row(1).at);
+        const uint64_t bad_run = UINT64_MAX;
+        f.write((const char*) &bad_run, sizeof bad_run);
+        check((bool) f, "damaged last packed run fixture");
+    }
+    for (bool disk : {false, true}) {
+        auto o = options(disk ? dir / "cache" : std::filesystem::path{});
+        Fake e;
+        Conversations<Fake> c(e, o);
+        auto live = text(97, 130);
+        go_on_batch(e, c, live, c.resume(live));
+        std::string err;
+        int64_t n;
+        size_t bytes;
+        bool touched = false;
+        check(c.sideload(bad, 0, err, n, bytes, touched) == Load::unreadable && !touched &&
+              c.seq() == live && e.holds(live), "last malformed block is refused before the first GPU write");
+        bool threw = false;
+        e.fail_device_write = true;
+        try { c.sideload(good, 0, err, n, bytes, touched); }
+        catch (const std::runtime_error&) { threw = true; }
+        check(threw && touched, "a device error is fatal, not an ordinary, reversible refusal");
+    }
+}
+
+// A RAM branch shares both its parents' checkpoints and their row payloads. None
+// of those payloads is released just because a RESTORE replaces the active branch.
+void shared_restore_test(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir);
+    Fake e;
+    e.state = 4096;
+    auto o = options({});
+    o.park_mib = 8;
+    o.checkpoints = 6;
+    o.restore_available = [] { return uint64_t(100000); };
+    Conversations<Fake> c(e, o);
+    const auto original = text(115, 300);
+    go_on_batch(e, c, original, c.resume(original));
+    size_t bytes = 0;
+    bool published = false;
+    check(c.snapshot(dir, "full.bin", {}, bytes, published) == Conversations<Fake>::SOut::saved,
+          "RAM branch has an original row blob");
+    auto fork = original;
+    fork[200] ^= 1;
+    check(c.resume(fork) == 200 && c.parked() == 1, "interior RAM branch still shares its base");
+    make_session(dir, "incoming.bin", text(117, 128), e.state);
+    std::string err;
+    int64_t tokens;
+    bool touched;
+    const auto verdict = c.sideload(dir / "incoming.bin", 1, err, tokens, bytes, touched);
+    struct Mark { int64_t pos; std::shared_ptr<const strata::poly::Spill> state; };
+    struct Rows { std::shared_ptr<const strata::poly::Spill> data; int64_t first, count, keep; };
+    const size_t credit = 200 * sizeof(int32_t) + 2 * sizeof(Mark) + sizeof(Rows);
+    check(verdict == Conversations<Fake>::SLoad::no_ram && !touched &&
+          err.find("retained growth") != std::string::npos &&
+          err.find("retiring=" + std::to_string(credit) + " ") != std::string::npos,
+          "retiring excludes shared row and state payloads, even when they outweigh the new session");
+    check(c.resume(original) == 299 && e.holds({original.begin(), original.end() - 1}),
+          "a refused RESTORE leaves shared branch and original row data intact");
+}
+
+// A parked conversation can have many more historical marks than a live prompt
+// cache has slots. Early reuse must neither pull every state into RAM nor shrink
+// the registered original when protecting a branch.
+void bounded_fallback_test(const std::filesystem::path& dir) {
+    const auto cache = dir / "sessions";
+    std::filesystem::create_directories(cache);
+    std::string parent;
+    for (int i = 1; i <= 8; ++i) {
+        const auto name = "hop" + std::to_string(i) + ".bin";
+        make_session(cache, name, text(222, 64 * i), 4096, parent, 64 * (i - 1));
+        parent = name;
+    }
+    Fake e;
+    e.state = 4096;
+    auto o = options(cache);
+    o.checkpoints = 3;
+    o.fail_blob_at = 4;
+    Conversations<Fake> c(e, o);
+    const auto early = text(222, 194), full = text(222, 513);
+    const std::vector<int64_t> anchors{64, 128};
+    check(c.resume(early, &anchors) == 192 && e.holds(text(222, 192)),
+          "a short branch does not allocate historical states past the selected checkpoint");
+    check(c.parked() == 1, "original chain remains available when a short branch takes the engine");
+    check(c.resume(full) == 192 && e.holds(text(222, 192)),
+          "a failed fourth state allocation can fall back to the live branch");
+    check(c.resume(full) == 512 && e.holds(text(222, 512)),
+          "the next GEN still knows the original deep mark and can retry it");
+}
+
+void pressure_fallback_test(const std::filesystem::path& dir) {
+    const auto cache = dir / "sessions";
+    std::filesystem::create_directories(cache);
+    make_session(cache, "deep.bin", text(231, 1024), 4096);
+    make_session(cache, "short.bin", text(231, 64), 4096);
+    Fake e;
+    e.state = 4096;
+    auto o = options(cache);
+    uint64_t room = 12500;   // one small row buffer + state + decoder; not a 16 KiB row record
+    o.restore_available = [&] { return room; };
+    Conversations<Fake> c(e, o);
+    const auto ids = text(231, 1100);
+    check(c.resume(ids) == 64 && e.holds(text(231, 64)) && c.parked() == 1,
+          "GEN retries a second candidate when the first row buffer would not fit");
+    room = 1u << 20;
+    check(c.resume(ids) == 1024 && e.holds(text(231, 1024)),
+          "GEN retries the deeper registered candidate when physical memory recovers");
+}
+
+// Switching between warm disk slots of equal size must not charge the floor
+// for the incoming checkpoint's entry without retiring the outgoing entry too.
+void equal_swap_test(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir);
+    auto o = options(dir);
+    o.park_slots = 2;
+    o.restore_floor_bytes = 1u << 20;
+    uint64_t room = 2u << 20;
+    o.restore_available = [&] { return room; };
+    Fake e;
+    e.state = 4096;
+    Conversations<Fake> c(e, o);
+    for (int i = 0; i < 5; ++i) {
+        const auto ids = text(500 + i % 2, 65);
+        if (i == 4) room = 65536;  // physically fits the swap, but no lasting growth
+        const auto at = c.resume(ids);
+        check(at == (i < 2 ? 0 : 64), "a no-growth disk swap keeps its prompt-end reuse below the floor");
+        go_on_batch(e, c, ids, at);
+        check(e.holds(ids), "the swapped disk slot has exact KV and recurrent state");
+    }
+    check(files_in(dir) == 2 && !c.evictions(), "alternating warm slots does not duplicate or evict files");
+}
+
+// Only the latest markers were made resident. Rewinding the active slot
+// must budget the prefix it will keep, not the old suffix as well.
+void active_rewind_test(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir);
+    make_session(dir, "root.bin", text(65, 64), 4096);
+    make_session(dir, "part.bin", text(65, 128), 4096, "root.bin", 64);
+    make_session(dir, "leaf.bin", text(65, 192), 4096, "part.bin", 128);
+    auto o = options(dir);
+    o.restore_floor_bytes = 1u << 20;
+    uint64_t room = 0;
+    o.restore_available = [&] { return room; };
+    const auto full = text(65, 193);
+    const std::vector<int64_t> anchor{64};
+    for (bool branch : {false, true}) {
+        for (int target : {64, 128, 192}) {
+            Fake e;
+            e.state = 4096;
+            o.keep_branches = branch;
+            Conversations<Fake> c(e, o);
+            room = 2u << 20;
+            const auto first = c.resume(full);
+            check(first == 192, "active rewind starts with the latest two disk marks");
+            go_on_batch(e, c, full, first);
+            room = 65536;
+            const auto ids = text(65, target + 1);
+            // 64: two states replaced by one. 128: one surviving state,
+            // one retired suffix. 192: the old 128 gives way to the anchor.
+            check(c.resume(ids, &anchor) == target && e.holds(text(65, target)),
+                  "active rewind reuses the requested prefix below the floor");
+            c.before(target, true);
+            e.eval(ids.data() + target, 1);
+            c.read(ids.data() + target, 1);
+            c.prompt_was(target + 1);
+            check(e.holds(ids) && c.resume(ids, &anchor) == target && e.holds(text(65, target)),
+                  "the new anchor and prompt end remain immediately reusable");
+            if (branch && target < 192)
+                check(c.resume(full) == 192 && e.holds(text(65, 192)),
+                      "the original active suffix stays recoverable from disk");
+            check(files_in(dir) == 3 && !c.evictions(), "rewind adds no duplicate or unwanted eviction");
+        }
+    }
+    Fake e;
+    e.state = 4096;
+    Conversations<Fake> c(e, o);
+    room = o.restore_floor_bytes + 5000;  // room to retain only one state
+    check(c.resume(full) == 192, "one active disk mark before a growth refusal");
+    room = 65536;
+    check(c.resume(text(65, 129), &anchor) == 0 && c.parked() == 1,
+          "one retiring state cannot pay for two required states below the floor");
+    room = 2u << 20;
+    check(c.resume(full) == 192 && e.holds(text(65, 192)), "the growth refusal preserved the original");
+}
+
+// The previous anchor can be neither in the suffix nor requested any more.
+// Replace the whole warm set at constant size, both at the slot limit and
+// when physical memory permits staging but the floor permits no growth.
+void rotating_anchors_test(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir);
+    std::string parent;
+    for (int i = 1; i <= 8; ++i) {
+        const auto name = std::to_string(i) + ".bin";
+        make_session(dir, name, text(66, 64 * i), 4096, parent, 64 * (i - 1));
+        parent = name;
+    }
+    auto o = options(dir);
+    o.restore_floor_bytes = 1u << 20;
+    uint64_t room = 0;
+    o.restore_available = [&] { return room; };
+    const auto full = text(66, 513);
+    const std::vector<int64_t> old{64}, moved{128, 192}, three{64, 128, 192};
+    Fake e;
+    e.state = 4096;
+    for (int count : {3, 6}) for (bool branch : {false, true}) for (int target : {256, 448}) {
+        for (bool loan : {false, true}) {
+            o.checkpoints = count;
+            o.keep_branches = branch;
+            Conversations<Fake> c(e, o);
+            room = o.restore_floor_bytes + 13000;  // warm exactly 64, 448 and 512
+            check(c.resume(full, &old) == 512 && e.holds(text(66, 512)), "warm three disk states");
+            c.before(512, true);
+            e.eval(full.data() + 512, 1);
+            c.read(full.data() + 512, 1);
+            c.prompt_was(513);
+            const auto ids = text(66, target + (loan ? 2 : 1));
+            const auto& anchors = loan ? three : moved;
+            room = 65536;
+            check(c.resume(ids, &anchors) == target && e.holds(text(66, target)),
+                  "moving both anchors and the target needs no lasting growth");
+            if (loan) {
+                // Three anchors leave no lasting room for an additional target.
+                check(!c.rewind() && c.parked() == 1, "cancel returns the loan and keeps one registration");
+            } else {
+                c.before(target, true);
+                e.eval(ids.data() + target, 1);
+                c.read(ids.data() + target, 1);
+                c.prompt_was(target + 1);
+                room = 0;
+                check(c.resume(ids, &anchors) == target && e.holds(text(66, target)),
+                      "both new anchors and prompt end are warm without reading disk");
+            }
+            room = 2u << 20;
+            const auto& retry = branch ? full : ids;
+            const int expected = branch ? 512 : target;
+            check(c.resume(retry) == expected && e.holds(text(66, expected)) &&
+                  files_in(dir) == 8 && !c.evictions(), "the original or the active branch retries exactly");
+        }
+    }
+
+    // The old file has a state at 320, but after a fork at 256 that
+    // position on the new branch is private. It cannot pay for anchor 128.
+    o.checkpoints = 6;
+    o.keep_branches = false;
+    Conversations<Fake> c(e, o);
+    room = o.restore_floor_bytes + 9000;
+    auto fork = text(66, 385);
+    fork[256] ^= 1;
+    check(c.resume(fork, &old) == 256 && e.holds(text(66, 256)), "fork with only 64 and 256 warm");
+    for (int first : {256, 320, 384}) {
+        const int n = first == 384 ? 1 : 64;
+        c.before(first, true);
+        e.eval(fork.data() + first, n);
+        c.read(fork.data() + first, n);
+    }
+    c.prompt_was(385);
+    room = 65536;
+    const std::vector<int64_t> required{64, 128, 256};
+    check(c.resume(fork, &required) == 64 && e.holds(text(66, 64)),
+          "a same-position checkpoint beyond the fork does not fund new retained growth");
+}
+
+void loan_and_anchor_test(const std::filesystem::path& dir) {
+    const auto cache = dir / "sessions";
+    std::filesystem::create_directories(cache);
+    make_session(cache, "root.bin", text(251, 64), 4096);
+    auto o = options(cache);
+    o.restore_floor_bytes = 1u << 20;
+    o.restore_available = [] { return uint64_t(12500); };
+    {
+        Fake e;
+        e.state = 4096;
+        Conversations<Fake> c(e, o);
+        const auto ids = text(251, 120);
+        const std::vector<int64_t> anchors{64};
+        check(c.resume(ids, &anchors) == 0 && c.parked() == 1,
+              "below the floor an anchor cannot silently become a retained RAM allocation");
+        check(c.resume(ids) == 64 && e.holds(text(251, 64)) && !c.complete(),
+              "below the floor a transient non-anchor only needs physical room and is not retained");
+        e.eval(ids.data() + 64, 12);   // a partially executed read, not committed to the sequence
+        check(!c.rewind() && !e.at && c.seq().empty() && c.parked() == 1 && !c.parked_bytes(),
+              "cancelled transient restore returns only its disk registration");
+        check(c.resume(ids) == 64 && e.holds(text(251, 64)), "cancelled transient disk restore must retry");
+        e.eval(ids.data() + 64, 12);
+        c.read(ids.data() + 64, 12);   // a completed piece before the first new checkpoint
+        c.leave();
+        e.reset();
+        check(c.resume(ids) == 64 && e.holds(text(251, 64)) && !c.complete(),
+              "yielding a borrowed prefix preserves just the backed rows");
+        check(!c.resume(text(252, 10)) && c.parked() == 1 && !c.evictions() && files_in(cache) == 1,
+              "switching away from a loan needs neither a new file nor an extra slot");
+        check(c.resume(ids) == 64 && e.holds(text(251, 64)), "switched transient disk restore must retry");
+        go_on_batch(e, c, ids, 64);
+        check(e.holds(ids), "a transient state suffices for exact continuation");
+    }
+    for (int i = 2; i <= 4; ++i) {
+        const auto name = "part" + std::to_string(i) + ".bin";
+        const auto parent = i == 2 ? "root.bin" : "part" + std::to_string(i - 1) + ".bin";
+        make_session(cache, name, text(251, 64 * i), 4096, parent, 64 * (i - 1));
+    }
+    o.restore_available = [] { return uint64_t(2u << 20); };
+    const auto ids = text(251, 300);
+    const std::vector<int64_t> anchors{64, 128, 192};
+    {
+        Fake e;
+        e.state = 4096;
+        auto one = o;
+        one.park_slots = 1;
+        one.restore_available = [] { return uint64_t(1u << 16); };
+        Conversations<Fake> c(e, one);
+        check(c.resume(text(251, 170)) == 128 && e.holds(text(251, 128)) && !c.complete(),
+              "a short disk branch borrows its target from the only registered conversation");
+        c.rewind();
+        check(c.parked() == 1 && !c.evictions() && !c.parked_bytes() &&
+              c.resume(ids) == 256 && e.holds(text(251, 256)) && !c.complete(),
+              "cancelling a short loan does not replace the only registered longer branch");
+    }
+    {
+        Fake e;
+        e.state = 4096;
+        auto one = o;
+        one.park_slots = 1;
+        Conversations<Fake> c(e, one);
+        // Here the target is retained: it is exactly the prompt-end checkpoint.
+        // Reading the final token adds no new mark, so a switch should not put
+        // a duplicate of the same file in the slot holding the longer original.
+        const auto short_ids = text(251, 129);
+        check(c.resume(short_ids) == 128 && c.complete() && e.holds(text(251, 128)),
+              "a retained disk branch fits the one-slot cache");
+        c.before(128, true);
+        e.eval(short_ids.data() + 128, 1);
+        c.read(short_ids.data() + 128, 1);
+        c.prompt_was(129);
+        check(!c.resume(text(252, 10)) && c.parked() == 1 && !c.evictions() && files_in(cache) == 4,
+              "an unchanged retained prefix must not evict its registered original");
+        check(c.resume(ids) == 256 && e.holds(text(251, 256)),
+              "switching from an unchanged retained prefix preserves deeper reuse");
+    }
+    for (int count : {4, 3}) {
+        o.checkpoints = count;
+        Fake e;
+        e.state = 4096;
+        Conversations<Fake> c(e, o);
+        check(c.resume(ids, &anchors) == 256 && e.holds(text(251, 256)),
+              "three mandatory states plus a possibly transient target permit exact reuse");
+        if (count == 3) {
+            c.rewind();
+            check(c.resume(ids, &anchors) == 256 && e.holds(text(251, 256)),
+                  "a cancelled target stays indexed even when earlier anchors were retained");
+        }
+        e.eval(ids.data() + 256, 43);
+        c.read(ids.data() + 256, 43);
+        c.before(299, true);
+        e.eval(ids.data() + 299, 1);
+        c.read(ids.data() + 299, 1);
+        c.prompt_was(300);
+        bool published = false;
+        size_t bytes = 0;
+        const char* flaw = nullptr;
+        std::vector<int64_t> written;
+        const auto out = c.snapshot(dir, "after.bin", {}, bytes, published, &flaw, &written);
+        if (count == 4) {
+            check(out == Conversations<Fake>::SOut::saved && published &&
+                  written == std::vector<int64_t>({64, 128, 192, 299, 300}),
+                  "with exactly enough cache the three anchors survive through SAVE");
+        } else {
+            check(out == Conversations<Fake>::SOut::checkpoint && !published && flaw &&
+                  std::strstr(flaw, "--prompt-cache") && files_in(cache) == 4,
+                  "undersized prompt cache reports the limit and preserves disk states");
+        }
+    }
+}
+
+void shorter_context_test(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir);
+    make_session(dir, "root.bin", text(241, 400), 8);
+    auto branch = text(241, 128);
+    branch[65] ^= 1;
+    make_session(dir, "branch.bin", branch, 8, "root.bin", 64);
+    auto o = options(dir);
+    o.restore_max_tokens = 200;
+    Fake e;
+    Conversations<Fake> c(e, o);
+    auto request = branch;
+    request.push_back(42);
+    check(c.resume(request) == 128 && e.holds(branch),
+          "a shorter model window still permits a valid branch of a longer ancestor");
+}
+
+void fallback_test(const std::filesystem::path& dir) {
+    const auto cache = dir / "sessions";
+    std::filesystem::create_directories(cache);
+    auto a = text(216, 64), b = text(216, 128), continued = text(216, 220);
+    make_session(cache, "root.bin", a, 8);
+    make_session(cache, "delta.bin", b, 8, "root.bin", 64);
+    auto o = options(cache);
+    o.checkpoints = 6;
+    Fake e;
+    Conversations<Fake> c(e, o);
+    const std::vector<int64_t> desired{64, 170};
+    check(c.parked() == 1, "the continuation is the sole indexed leaf");
+    const auto path = cache / "delta.bin";
+    std::filesystem::rename(path, dir / "offline.bin");
+    check(c.resume(continued, &desired) == 0 && c.parked() == 1,
+          "a temporarily unavailable delta stays registered");
+    std::filesystem::rename(dir / "offline.bin", path);
+    check(c.resume(continued, &desired) == 128 && e.holds(b),
+          "the inherited checkpoint permits deepest semantic reuse after restart");
+    const auto read = [&](int64_t start, int64_t end) {
+        c.before(start, start == 219);
+        e.eval(continued.data() + start, end - start);
+        c.read(continued.data() + start, end - start);
+    };
+    read(128, 170);
+    read(170, 219);
+    read(219, 220);
+    c.prompt_was(220);
+    std::filesystem::rename(path, dir / "offline.bin");
+    size_t bytes = 0;
+    bool published = false;
+    std::vector<int64_t> written;
+    check(c.snapshot(dir, "continued.bin", {}, bytes, published, nullptr, &written) ==
+              Conversations<Fake>::SOut::saved && published && written == std::vector<int64_t>({64, 170, 219, 220}),
+          "SAVE uses new live marks and inherited anchors, not the stale parking file");
+    check(c.resume(continued, &desired) == 219 && e.holds({continued.begin(), continued.end() - 1}),
+          "a repeated GEN uses live marks even while the old file is offline");
+    std::filesystem::rename(dir / "offline.bin", path);
+    Fake cold;
+    Conversations<Fake> external(cold, options({}));
+    std::string err;
+    int64_t tokens = 0;
+    bool touched = false;
+    check(external.sideload(dir / "continued.bin", 0, err, tokens, bytes, touched) ==
+          Conversations<Fake>::SLoad::ok && tokens == 220 && cold.holds(continued),
+          "the SAVE produced after a GEN fallback is a complete, bit-exact stand-alone RESTORE");
+}
+
 }  // namespace
 
 int main() {
@@ -175,6 +796,20 @@ int main() {
         std::filesystem::temp_directory_path() / ("poly-sessions-" + std::to_string(tick));
     std::filesystem::create_directories(dir);
 
+    restore_tests(dir / "restore-disk", true);
+    restore_tests(dir / "restore-ram", false);
+    std::filesystem::create_directories(dir / "restore-raw");
+    raw_restore_test(dir / "restore-raw");
+    late_restore_test(dir / "restore-late");
+    shared_restore_test(dir / "restore-shared");
+    fallback_test(dir / "restore-retry");
+    bounded_fallback_test(dir / "restore-bounded");
+    pressure_fallback_test(dir / "restore-pressure");
+    shorter_context_test(dir / "restore-short");
+    equal_swap_test(dir / "restore-equal-swap");
+    active_rewind_test(dir / "restore-active-rewind");
+    rotating_anchors_test(dir / "restore-rotating-anchors");
+    loan_and_anchor_test(dir / "restore-loan");
     const std::vector<int32_t> base = text(11, 300);
 
     // A conversation is parked to a file: the file is there, and no host memory stays with it.
@@ -738,8 +1373,7 @@ int main() {
             check(retried == Conversations<Fake>::SLoad::ok && tokens == (int64_t) ids.size() && freeze2,
                   "with whole memory the same file comes in whole");
         }
-        // A memory that breaks inside the materialize of a scanned file: the slot goes whole, the engine holds
-        // nothing of a half come-in, and the prompt is reread.
+        // An allocation fails after one good mark. Do not lose the registration on refusal.
         {
             // a file of its own, at the top of the session dir for the scan to take
             const auto scarce_dir = dir / "scarce-materialize";
@@ -761,10 +1395,15 @@ int main() {
             o3.fail_blob_at = 2;
             Conversations<Fake> scarce(e7, o3);   // the scan put the newest file into a slot
             check(scarce.parked() == 1, "the file rests in a slot as before");
-            const std::vector<int32_t> ids = text(7, 100);
+            auto ids = mine;
+            ids.push_back(223);
             const int64_t from = scarce.resume(ids);
             check(from == 0, "the memory breaking inside the materialize sends the engine to the reread");
             check(!e7.holds(ids) && !e7.holds(base), "the engine holds nothing of a half materialize");
+            check(scarce.parked() == 1 && scarce.parked_bytes() == 0 && !scarce.evictions(),
+                  "transient failure retains the file card but no partial states");
+            check(scarce.resume(ids) == (int64_t) mine.size() && e7.holds(mine),
+                  "the next identical GEN retries the same file without a restart");
             std::error_code wipe3;   // gone for the later tests' file counts
             std::filesystem::remove(scarce_dir / "materialize-me.bin", wipe3);
         }

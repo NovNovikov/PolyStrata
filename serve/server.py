@@ -4066,12 +4066,12 @@ class Service:
         try:
             r = self.engine.session_file("restore", str(store / session))
         except SessionRefused as e:
-            # A RAM refusal is not about the file: RAM comes and goes, the engine's own
-            # reclaim gives up the outgoing session first, so the pair stays for a later
-            # attempt.  Everything else (foreign model/config, corrupt format) cannot be
-            # fixed by waiting: drop the pair so no later request trips on it again.
-            if "not enough RAM" in str(e):
-                self.auto_log(f"auto slot restore skipped ({session}): {e} (kept: RAM moves)")
+            # A RAM refusal is not about the file. Trust the protocol category, not
+            # diagnostic wording; keep the text fallback for older engines.
+            kind = getattr(e, "kind", None)
+            if kind in ("memory", "io") or "not enough RAM" in str(e):
+                reason = "I/O" if kind == "io" else "RAM"
+                self.auto_log(f"auto slot restore skipped ({session}): {e} (kept for retry: {reason})")
                 return 0
             self.auto_log(f"auto slot restore rejected ({session}): {e}")
             auto_sessions.remove_pair(store, session)

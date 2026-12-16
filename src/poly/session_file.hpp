@@ -125,9 +125,9 @@ public:
         uint64_t sb = 0, rb = 0;
         std::vector<int64_t> mark_pos;
         int64_t rows_last = 0;   // the last row the conversation keeps, 0 when none
-        uint64_t payload = 0;    // the payloads' size unpacked: what a restore holds in memory
+        uint64_t payload = 0;    // all uncompressed payload lengths; not the RESTORE peak
         uint64_t marks_bytes = 0;   // the checkpoints' states alone: a restore keeps these
-        uint64_t max_record = 0;    // the largest record: a restore that streams needs room for this one
+        uint64_t max_record = 0;    // the largest record, marks included; not a rows-buffer bound
         uint64_t rows_at = 0;       // where the rows' records start in the file
         uint64_t n_rows = 0;        // how many rows' records there are
         uint32_t version = 0;       // the file's version
@@ -528,9 +528,8 @@ public:
         return std::string(name);
     }
 
-    // Identity-only peek for an already-live session.  It never reads checkpoint or row payloads;
-    // a real restore still calls read_head() and validates every record.
-    static std::optional<Head> read_identity(const std::filesystem::path& path) {
+    // Identity-only peek. It must not allocate an unbounded token list outside RESTORE admission.
+    static std::optional<Head> read_identity(const std::filesystem::path& path, size_t max_tokens = SIZE_MAX) {
         FILE* f = nullptr;
 #if defined(_WIN32)
         _wfopen_s(&f, path.c_str(), L"rb");
@@ -538,18 +537,14 @@ public:
         f = std::fopen(path.c_str(), "rb");
 #endif
         if (!f) return std::nullopt;
+        std::unique_ptr<FILE, FileClose> file(f);
         Head0 open;
         uint64_t room = 0;
-        if (!head_ok(path, f, open, room)) {
-            std::fclose(f);
-            return std::nullopt;
-        }
+        if (!head_ok(path, f, open, room) || open.n_seq > max_tokens) return std::nullopt;
         Head h;
         h.seq.resize((size_t) open.n_seq);
-        const bool ok = !open.n_seq || PA_FREAD(h.seq.data(), sizeof(int32_t), (size_t) open.n_seq, f) ==
-                                            (size_t) open.n_seq;
-        std::fclose(f);
-        if (!ok) return std::nullopt;
+        if (open.n_seq && PA_FREAD(h.seq.data(), sizeof(int32_t), h.seq.size(), f) != h.seq.size())
+            return std::nullopt;
         h.prompt = open.prompt;
         h.sb = open.sb;
         h.rb = open.rb;
@@ -558,6 +553,126 @@ public:
         h.version = open.version;
         return h;
     }
+
+    // One open file from inspection to commit. Index *headers* first; no token, checkpoint,
+    // packed payload or row allocation until the caller has budgeted it. A stand-alone RESTORE
+    // must not install a delta: disk parking resolves those separately through its parent chain.
+    struct Restore {
+        struct Entry {
+            uint64_t at, bytes, packed;
+            int64_t pos, count, keep;  // checkpoint position or first row; count/keep zero for marks
+        };
+        std::unique_ptr<FILE, FileClose> file;
+        Head0 head;
+        uint64_t room = 0, ids_at = 0;
+        std::vector<Entry> records;
+        size_t marks = 0, rows = 0;
+        uint64_t through = 0;   // last covered row plus one, including an optional parent prefix
+        int64_t end = 0;
+        size_t scratch = 0;
+
+        bool reopen(const std::filesystem::path& path) {
+            FILE* f = nullptr;
+#ifdef _WIN32
+            _wfopen_s(&f, path.c_str(), L"rb");
+#else
+            f = std::fopen(path.c_str(), "rb");
+#endif
+            file.reset(f);
+            return f != nullptr;
+        }
+
+        bool open(const std::filesystem::path& path, uint64_t max_tokens, bool piece = false) {
+            if (!reopen(path)) return false;
+            FILE* f = file.get();
+            if (!head_ok(path, f, head, room) || (!piece && (!head.parent.empty() || head.branch_at)) ||
+                !head.n_seq || head.n_seq > max_tokens || head.n_seq > SIZE_MAX / 4 ||
+                (!piece && (!head.n_marks || !head.n_rows)) ||
+                head.n_marks > head.n_seq || head.n_rows > head.n_seq ||
+                head.n_marks + head.n_rows > records.max_size() || head.prompt < 0 ||
+                (uint64_t) head.prompt > head.n_seq)
+                return false;
+            const int64_t pos = tell(f);
+            if (pos < 0) return false;
+            ids_at = (uint64_t) pos;
+            return seek(f, head.n_seq * 4, SEEK_CUR);
+        }
+
+        size_t index_bytes() const { return (size_t) (head.n_marks + head.n_rows) * sizeof(Entry); }
+        const Entry& row(size_t i) const { return records[(size_t) head.n_marks + i]; }
+
+        bool index(uint64_t start = 0, bool piece = false) {
+            if (start > head.n_seq) return false;
+            FILE* f = file.get();
+            records.reserve((size_t) (head.n_marks + head.n_rows));
+            uint64_t last_mark = 0;
+            through = start;
+            for (uint64_t i = 0; i < head.n_marks + head.n_rows; ++i) {
+                Raw r;
+                const bool rows_record = i >= head.n_marks;
+                if (!read_raw(f, head.version, rows_record, r) || r.header > room ||
+                    r.packed > room - r.header || r.bytes > std::vector<uint8_t>().max_size() ||
+                    (head.version != kVersion && ((r.bytes && r.packed < 8) || (!r.bytes && r.packed))))
+                    return false;
+                room -= r.span;
+                if (rows_record) {
+                    // A cut may use only the first 'keep' of the original 'count' layer-major rows.
+                    if (r.first != through || !r.keep || r.keep > r.count || r.keep > head.n_seq - through ||
+                        r.count > INT64_MAX - r.first || (head.rb && r.count > SIZE_MAX / head.rb) ||
+                        r.bytes != r.count * head.rb) return false;
+                    through += r.keep;
+                } else {
+                    if (r.pos <= last_mark || r.pos > head.n_seq || r.bytes != head.sb) return false;
+                    last_mark = r.pos;
+                }
+                const int64_t at = tell(f);
+                if (at < 0 || !seek(f, r.packed, SEEK_CUR)) return false;
+                records.push_back({(uint64_t) at, r.bytes, r.packed, (int64_t) (rows_record ? r.first : r.pos),
+                                   (int64_t) r.count, (int64_t) r.keep});
+            }
+            // A parked delta may add rows or marks independently. Its caller validates the
+            // combined coverage. A stand-alone file stops at the last row-covered mark.
+            if (piece) {
+                marks = (size_t) head.n_marks;
+                rows = (size_t) head.n_rows;
+            } else {
+                while (marks < head.n_marks && records[marks].pos <= (int64_t) through)
+                    end = records[marks++].pos;
+                while (rows < head.n_rows && row(rows).pos < end) ++rows;
+                if (!end || !rows) return false;
+            }
+            if (head.version != kVersion) {
+                uint64_t largest = 0;
+                for (size_t i = 0; i < marks; ++i) largest = std::max(largest, records[i].packed);
+                for (size_t i = 0; i < rows; ++i) largest = std::max(largest, row(i).packed);
+                scratch = (size_t) std::min<uint64_t>(1u << 20, largest);
+            }
+            return true;
+        }
+
+        bool matches(const std::vector<int32_t>& seq, size_t count) const {
+            if (count > seq.size() || count > head.n_seq || !seek(file.get(), ids_at, SEEK_SET)) return false;
+            int32_t part[1024];
+            for (size_t i = 0; i < count; ) {
+                const size_t n = std::min<size_t>(count - i, 1024);
+                if (PA_FREAD(part, sizeof(int32_t), n, file.get()) != n ||
+                    std::memcmp(seq.data() + i, part, n * sizeof(int32_t))) return false;
+                i += n;
+            }
+            return true;
+        }
+
+        bool ids(std::vector<int32_t>& seq) const {
+            seq.resize((size_t) end);
+            return seek(file.get(), ids_at, SEEK_SET) &&
+                   PA_FREAD(seq.data(), sizeof(int32_t), seq.size(), file.get()) == seq.size();
+        }
+
+        bool decode(const Entry& r, uint8_t* dst, std::vector<uint8_t>& buf) const {
+            return seek(file.get(), r.at, SEEK_SET) &&
+                   read_payload(file.get(), head.version, dst, r.bytes, r.packed, &buf);
+        }
+    };
 
     static std::optional<Head> read_head(const std::filesystem::path& path) {
         FILE* f = nullptr;
@@ -1037,7 +1152,8 @@ private:
     // The payload of a record, unpacked: a version 2 payload is the bytes as they are, a version 3 payload is
     // packed.  `dst` may be null: the payload is then skipped.  `packed` is the payload's size in the file, which
     // the reader checks against the bytes it reads.
-    static bool read_payload(FILE* f, uint32_t version, uint8_t* dst, uint64_t bytes, uint64_t packed) {
+    static bool read_payload(FILE* f, uint32_t version, uint8_t* dst, uint64_t bytes, uint64_t packed,
+                             std::vector<uint8_t>* reuse = nullptr) {
         if (version == kVersion) {
             if (!bytes) return true;
             if (!dst) return seek(f, bytes, SEEK_CUR);
@@ -1047,7 +1163,9 @@ private:
         // every run would be hundreds of thousands of small reads, and a cold file then costs more than the
         // unpacked file did.  `dst` may be null: the payload is then stepped over.
         constexpr size_t kBlock = (size_t) 1 << 20;
-        std::vector<uint8_t> buf(kBlock);
+        std::vector<uint8_t> local;
+        if (!reuse) local.resize(kBlock);
+        auto& buf = reuse ? *reuse : local;
         size_t pos = 0, end = 0;
         uint64_t left = bytes, read = 0;
         const auto more = [&](size_t need) -> bool {
@@ -1059,7 +1177,10 @@ private:
                 }
                 if (need > buf.size()) return false;   // a literal longer than the block
                 if ((uint64_t) (need - end) > packed - read) return false;
-                const size_t want = (size_t) std::min<uint64_t>(buf.size() - end, packed - read);
+                // RESTORE's validation pass often sees a single literal. Read only the
+                // run header first so its payload can be skipped, not read twice.
+                const size_t window = !dst && reuse && !read ? 8 : buf.size() - end;
+                const size_t want = (size_t) std::min<uint64_t>(window, packed - read);
                 if (!want) return false;
                 if (PA_FREAD(buf.data() + end, 1, want, f) != want) return false;
                 end += want;
@@ -1080,6 +1201,8 @@ private:
                 continue;
             }
             if (h > left) return false;
+            if (!dst && reuse && h == left && pos == end && h == packed - read)
+                return seek(f, h, SEEK_CUR);
             if (h <= buf.size() && more((size_t) h)) {
                 if (dst) PA_MEMCPY(dst + (bytes - left), buf.data() + pos, (size_t) h);
                 pos += (size_t) h;
@@ -1100,7 +1223,7 @@ private:
             }
             left -= h;
         }
-        return read == packed;
+        return read == packed && (!reuse || pos == end);
     }
 
     // The payload of a record, passed over: what read_head does to reach the next record.

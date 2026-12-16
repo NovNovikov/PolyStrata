@@ -29,6 +29,12 @@ public:
     uint8_t* data() const;
     size_t bytes() const { return n_; }
 
+    /// Retiring a cold mapping does not buy back the bytes of a private heap allocation.
+    size_t heap_bytes() const {
+        std::lock_guard<std::mutex> l(m_);
+        return heap_ ? n_ : 0;
+    }
+
     /// Between requests, on the thread that uses data().
     void release() const;
 

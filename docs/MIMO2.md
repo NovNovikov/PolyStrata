@@ -116,3 +116,50 @@ If a later deletion fails, it keeps the new file, reports the overage and
 remeasures the directory on the next park. A second engine cannot use the same
 parking directory concurrently. Inside the parking directory the `park-v1-`
 namespace, legacy token-hash parking names and the writer lock are reserved.
+
+### RESTORE memory (strata-poly)
+
+Manual and automatic RESTORE first prepare a replacement for the **live** slot.
+A memory refusal neither empties the engine's parked slots nor drops their
+session paths. The current conversation and other cached prefixes are still
+candidates for the next GEN. The server keeps an auto-save after a memory
+refusal or a reported I/O failure, even if the diagnostic wording changes.
+
+GEN skips an unreadable parked candidate for that request only. It can reuse
+another matching prefix immediately and retry the original on the next GEN,
+subject to the usual cache capacity and disk rotation. A live conversation
+that continued from a parked file keeps its new checkpoints; SAVE uses the live
+states instead of reloading the older ones from disk.
+
+GEN selects the needed prefix **before** loading parked states. It prioritizes
+the resume point and requested anchors, not every historical state in a long
+chain. Other positions stay indexed on disk. A shorter context can still
+reuse a fitting branch of a larger ancestor. Under memory pressure a resume
+point that is neither an anchor nor the prompt-end checkpoint can be used
+just for the device transfer and then released. Retained copies still have
+to respect the growth floor. For three distinct earlier semantic anchors plus
+the prompt-end checkpoint, use at least `--prompt-cache 4`; a smaller limit
+can prevent SAVE and is not silently increased.
+
+The RAM checks are independent:
+
+- The new buffers, including the temporary ones, have to fit in available
+  host memory while the old conversation is still live. The sample respects
+  host, cgroup and configured memory limits. Unknown availability refuses.
+- Only a **positive lasting increase** must leave
+  `--conversation-cache-min-free-mib` free. The outgoing slot's own heap
+  storage can offset this increase; shared or mapped payloads cannot. A
+  same-size replacement may use the reserve temporarily.
+
+RESTORE logs bytes, not rounded MiB. `resident` counts retained token IDs,
+checkpoint bytes, any retained row bytes and their entry/Spill objects.
+`temporary` counts the record index, one packed decoding window (up to 1 MiB,
+zero for raw files) and, with `--session-dir`, one reusable row buffer.
+Without that directory the host keeps rows directly instead. `peak` is the
+sum of these **new** buffers. `file` is the disk size, not a RAM requirement.
+These are requested buffers, not measured RSS or a guarantee against
+concurrent activity, allocation overhead, or device/driver failures.
+
+A malformed packed record is checked before modifying the device. A device
+failure or new I/O fault after writes have started is fatal, not an ordinary
+refusal: resuming from a partially overwritten KV would be incorrect.
