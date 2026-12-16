@@ -380,6 +380,7 @@ struct Session {
     static CacheOptions with_floor(const CacheFlags& f) {
         CacheOptions o = f.o;
         o.log = stderr;
+        o.session_min_free_bytes = (uint64_t) f.min_save_free_mib << 20;
         o.admit = [floor = (uint64_t) f.min_free_mib << 20](size_t bytes) {
             return strata::core::conversation_memory_admit(strata::core::available_host_bytes(), bytes, floor);
         };
@@ -1488,7 +1489,8 @@ void usage() {
                  "                         2560)\n"
                  "  --conversation-cache-no-branch     a conversation the client changed replaces the old version\n"
                  "                         instead of keeping it as a branch (the client's own branching does that)\n"
-                 "  --session-min-free-mib N     a session save asks this much disk room besides the file\n"
+                 "  --session-max-mib N          disk budget for parked sessions (0: unlimited)\n"
+                 "  --session-min-free-mib N     free disk kept around a saved or parked file\n"
                  "                         (default 4096, 0 = nothing)\n"
                  "  --batch N              N answers written together, each in a sequence of its own with its own\n"
                  "                         state and attention rows (default 0 = one at a time; at most 8);\n"
@@ -1721,7 +1723,8 @@ int main(int argc, char** argv) {
     const long long most = 1LL << 24;   // MiB: 16 TiB
     if (cache.o.checkpoints < 0 || cache.o.every < 0 || cache.o.park_mib < 0 || cache.o.park_mib > most ||
         cache.o.park_slots < 0 || cache.o.park_slots > 1024 || cache.o.park_min < 0 || cache.min_free_mib < 0 ||
-        cache.min_free_mib > most) {
+        cache.min_free_mib > most || cache.min_save_free_mib < 0 || cache.min_save_free_mib > most ||
+        cache.o.session_max_mib < 0 || cache.o.session_max_mib > most) {
         std::fprintf(stderr, "strata-poly: a cache option is negative or too large\n");
         return 2;
     }

@@ -44,6 +44,7 @@ struct Fake {
     uint64_t h = 1;
     int64_t at = 0;
     size_t state = 8;
+    bool sparse_state = false;
     std::vector<uint64_t> a = std::vector<uint64_t>(ctx), b = std::vector<uint64_t>(ctx);
 
     void reset() { h = 1, at = 0; }
@@ -59,6 +60,7 @@ struct Fake {
     // see the states at all.
     void save_state(uint8_t* dst) const {
         std::memcpy(dst, &h, 8);
+        if (sparse_state) { std::memset(dst + 8, 0, state - 8); return; }
         for (size_t i = 8; i < state; ++i) dst[i] = (uint8_t) (h >> ((i % 7) * 8) ^ (i * 31));
     }
     void load_state(const uint8_t* src, int64_t pos) { std::memcpy(&h, src, 8), at = pos; }
@@ -138,6 +140,30 @@ CacheOptions options(const std::filesystem::path& dir, int64_t park_min = 64) {
     o.session_dir = dir;
     o.session_max_mib = 64;
     return o;
+}
+
+uint64_t disk_bytes(const std::filesystem::path& dir) {
+    uint64_t bytes = 0;
+    for (const auto& f : std::filesystem::directory_iterator(dir))
+        if (f.is_regular_file()) bytes += f.file_size();
+    return bytes;
+}
+
+uint64_t make_session(const std::filesystem::path& dir, const std::string& name, const std::vector<int32_t>& ids,
+                      size_t state, const std::string& parent = {}, size_t from = 0) {
+    using File = strata::poly::SessionFile;
+    Fake e;
+    e.state = state;
+    e.eval(ids.data(), (int64_t) ids.size());
+    std::vector<uint8_t> mark(state), rows((ids.size() - from) * e.row_bytes());
+    e.save_state(mark.data());
+    e.save_rows(from, ids.size() - from, rows.data());
+    const int64_t n = (int64_t) ids.size(), begin = (int64_t) from;
+    File::WStat st;
+    check(File::write_stream(dir, name, n, state, e.row_bytes(), ids, {{n, File::part_of(mark.data(), mark.size())}},
+                             {{begin, n - begin, n - begin, File::part_of(rows.data(), rows.size())}},
+                             &st, {}, parent, from), "fixture session writes and publishes");
+    return st.bytes;
 }
 
 }  // namespace
@@ -329,45 +355,49 @@ int main() {
         o.checkpoints = 6;
         o.every = 16384;
         const std::vector<int32_t> original = text(71, 300013);
-        Fake e;
-        Conversations<Fake> kept(e, o);
-        go_on_batch(e, kept, original, kept.resume(original));
-        check(e.holds(original), "the large original is a clean full read");
         const std::vector<int32_t> ping = text(72, 101);
-        go_on_batch(e, kept, ping, kept.resume(ping));
-        const int64_t from = kept.resume(original);
-        check(from == (int64_t) original.size() - 1, "a large parked prompt resumes at its last checkpoint");
-        check(e.holds(std::vector<int32_t>(original.begin(), original.begin() + from)),
-              "all rows of a multi-chunk park restore in their original layer order");
-        go_on_batch(e, kept, original, from);
-        check(e.holds(original), "a hot engine reuses the large disk session exactly");
-
-        // Branch while the original is active, then return to it through a different parked conversation.
         std::vector<int32_t> fork(original.begin(), original.begin() + 180000);
         const auto tail = text(73, 500);
         fork.insert(fork.end(), tail.begin(), tail.end());
-        const int64_t split = kept.resume(fork);
-        check(split > 0 && split < 180000, "the large fork restores an interior checkpoint");
-        go_on_batch(e, kept, fork, split);
-        check(e.holds(fork), "the large branch has the rows and state of a full reread");
-        go_on_batch(e, kept, ping, kept.resume(ping));
-        go_on_batch(e, kept, original, kept.resume(original));
-        check(e.holds(original), "returning from the branch preserves the original's rows");
+        {
+            Fake e;
+            Conversations<Fake> kept(e, o);
+            go_on_batch(e, kept, original, kept.resume(original));
+            check(e.holds(original), "the large original is a clean full read");
+            go_on_batch(e, kept, ping, kept.resume(ping));
+            const int64_t from = kept.resume(original);
+            check(from == (int64_t) original.size() - 1, "a large parked prompt resumes at its last checkpoint");
+            check(e.holds(std::vector<int32_t>(original.begin(), original.begin() + from)),
+                  "all rows of a multi-chunk park restore in their original layer order");
+            go_on_batch(e, kept, original, from);
+            check(e.holds(original), "a hot engine reuses the large disk session exactly");
 
-        // A restart also loads each opaque rows record using its own count, including a partial last record.
-        go_on_batch(e, kept, ping, kept.resume(ping));
-        Fake cold;
-        Conversations<Fake> restarted(cold, o);
-        go_on_batch(cold, restarted, fork, restarted.resume(fork));
-        check(cold.holds(fork), "a restarted engine forks from the large file exactly");
-        go_on_batch(cold, restarted, original, restarted.resume(original));
-        check(cold.holds(original), "a restarted engine restores the original after the fork");
+            // Branch while the original is active, then return to it through a different parked conversation.
+            const int64_t split = kept.resume(fork);
+            check(split > 0 && split < 180000, "the large fork restores an interior checkpoint");
+            go_on_batch(e, kept, fork, split);
+            check(e.holds(fork), "the large branch has the rows and state of a full reread");
+            go_on_batch(e, kept, ping, kept.resume(ping));
+            go_on_batch(e, kept, original, kept.resume(original));
+            check(e.holds(original), "returning from the branch preserves the original's rows");
 
+            // A restart also loads each opaque rows record using its own count, including a partial last record.
+            go_on_batch(e, kept, ping, kept.resume(ping));
+        }
         const std::filesystem::path store = own / "save";
         size_t bytes = 0;
-        bool published = false;
-        check(restarted.snapshot(store, "large.bin", {}, bytes, published) == Conversations<Fake>::SOut::saved,
-              "SAVE writes the materialized multi-record session");
+        {
+            Fake cold;
+            Conversations<Fake> restarted(cold, o);
+            go_on_batch(cold, restarted, fork, restarted.resume(fork));
+            check(cold.holds(fork), "a restarted engine forks from the large file exactly");
+            go_on_batch(cold, restarted, original, restarted.resume(original));
+            check(cold.holds(original), "a restarted engine restores the original after the fork");
+
+            bool published = false;
+            check(restarted.snapshot(store, "large.bin", {}, bytes, published) == Conversations<Fake>::SOut::saved,
+                  "SAVE writes the materialized multi-record session");
+        }
         Fake loaded;
         Conversations<Fake> restored(loaded, o);
         std::string err;
@@ -403,7 +433,7 @@ int main() {
         const std::vector<int32_t> other = text(41, 100);
         const int64_t from = kept.resume(other);
         check(from == 0, "a file of another engine is not come back to");
-        check(files_in(dir) == 0, "the file of another engine is taken away");
+        check(files_in(dir) == 1, "an incompatible engine must not delete another model's valid session");
     }
 
     // Three requested semantic anchors plus at most two service states survive a moving anchor and SAVE.
@@ -712,21 +742,22 @@ int main() {
         // nothing of a half come-in, and the prompt is reread.
         {
             // a file of its own, at the top of the session dir for the scan to take
+            const auto scarce_dir = dir / "scarce-materialize";
             std::vector<int32_t> mine = base;
             {
                 Fake w;
-                Conversations<Fake> warden(w, options(dir));
+                Conversations<Fake> warden(w, options(scarce_dir));
                 const int64_t w_from = warden.resume(mine);
                 go_on(w, warden, mine, w_from);
                 warden.prompt_was((int64_t) mine.size());
                 size_t wbytes = 0;
                 bool wpublic = false;
-                check(warden.snapshot(dir, "materialize-me.bin", {}, wbytes, wpublic) ==
+                check(warden.snapshot(scarce_dir, "materialize-me.bin", {}, wbytes, wpublic) ==
                           Conversations<Fake>::SOut::saved,
                       "the materialize's own file is written");
             }
             Fake e7;
-            CacheOptions o3 = options(dir);
+            CacheOptions o3 = options(scarce_dir);
             o3.fail_blob_at = 2;
             Conversations<Fake> scarce(e7, o3);   // the scan put the newest file into a slot
             check(scarce.parked() == 1, "the file rests in a slot as before");
@@ -735,7 +766,7 @@ int main() {
             check(from == 0, "the memory breaking inside the materialize sends the engine to the reread");
             check(!e7.holds(ids) && !e7.holds(base), "the engine holds nothing of a half materialize");
             std::error_code wipe3;   // gone for the later tests' file counts
-            std::filesystem::remove(dir / "materialize-me.bin", wipe3);
+            std::filesystem::remove(scarce_dir / "materialize-me.bin", wipe3);
         }
         std::error_code wipe;
         std::filesystem::remove_all(store, wipe);
@@ -744,7 +775,8 @@ int main() {
     // The files take session_max_mib at most: the least recently used goes.  The conversations are long enough
     // that two of them together are past the cap.
     {
-        CacheOptions o = options(dir, 8);
+        const auto quota = dir / "quota";
+        CacheOptions o = options(quota, 8);
         o.session_max_mib = 1;
         Fake e;
         Conversations<Fake> kept(e, o);
@@ -756,7 +788,7 @@ int main() {
             const std::vector<int32_t> switch_to = text(60 + round, 50);
             kept.resume(switch_to);   // the prompt parks: its file goes to the dir
         }
-        check(files_in(dir) <= 2, "the cap leaves only the newest files");
+        check(files_in(quota) <= 2 && disk_bytes(quota) <= (1u << 20), "the cap leaves only the newest files");
     }
 
     // The disk limit includes the states, not only KV rows, both for newly parked and scanned sessions.
@@ -767,13 +799,15 @@ int main() {
         o.session_max_mib = 1;
         Fake e;
         e.state = 300 << 10;
-        Conversations<Fake> kept(e, o);
         const auto ping = text(85, 31);
-        for (int round = 0; round < 3; ++round) {
-            const auto ids = text(81 + round, 301);
-            go_on_batch(e, kept, ids, kept.resume(ids));
-            go_on_batch(e, kept, ping, kept.resume(ping));
-            check(files_in(own) == 1, "the disk cap counts checkpoint bytes when parking");
+        {
+            Conversations<Fake> kept(e, o);
+            for (int round = 0; round < 3; ++round) {
+                const auto ids = text(81 + round, 301);
+                go_on_batch(e, kept, ids, kept.resume(ids));
+                go_on_batch(e, kept, ping, kept.resume(ping));
+                check(files_in(own) == 1, "the disk cap counts checkpoint bytes when parking");
+            }
         }
         Fake cold;
         cold.state = e.state;
@@ -781,8 +815,248 @@ int main() {
         const auto ids = text(90, 301);
         go_on_batch(cold, restarted, ids, restarted.resume(ids));
         go_on_batch(cold, restarted, ping, restarted.resume(ping));
-        check(files_in(own) == 1, "the disk cap counts all bytes of scanned files too");
+        check(files_in(own) == 1 && disk_bytes(own) <= (1u << 20),
+              "the disk cap counts all bytes of scanned files too");
         std::filesystem::remove_all(own);
+    }
+
+    // Existing legacy files already exceed quota, including parents that cannot fit in the slot table.
+    // The next park must reclaim an entire unshared chain without touching a manual sibling or its base.
+    {
+        using File = strata::poly::SessionFile;
+        const auto own = dir / "legacy-migration";
+        constexpr size_t mib = 1u << 20, state = 250u << 10;
+        auto a = text(101, 101);
+        auto b = a, c = a, d = text(102, 101), f = text(103, 101);
+        b.push_back(1);
+        c = b;
+        c.push_back(2);
+        d = a;
+        d.push_back(3);
+        const auto A = File::name_for(a, 1), B = File::name_for(b, 2), C = File::name_for(c, 3);
+        const auto F = File::name_for(f);   // historical pre-serial naming
+        make_session(own, A, a, state);
+        make_session(own, B, b, state, A, a.size());
+        make_session(own, C, c, state, B, b.size());
+        make_session(own, "manual.bin", d, state, A, a.size());
+        make_session(own, F, f, state);
+        const auto before = disk_bytes(own);
+        check(before > mib, "legacy sessions already exceed the entire cap before startup");
+        const auto now = std::filesystem::file_time_type::clock::now();
+        for (const auto& n : {A, B, C}) std::filesystem::last_write_time(own / n, now - std::chrono::hours(2));
+        std::filesystem::last_write_time(own / F, now - std::chrono::hours(1));
+        std::filesystem::last_write_time(own / "manual.bin", now);
+        CacheOptions o = options(own, 8);
+        o.session_max_mib = 1;
+        o.park_slots = 1;
+        Fake e;
+        e.state = state;
+        {
+            Conversations<Fake> kept(e, o);
+            check(files_in(own) == 5 && disk_bytes(own) == before,
+                  "opening an over-budget legacy directory removes nothing");
+            auto new_ids = text(104, 151), ping = text(105, 5);
+            go_on_batch(e, kept, new_ids, kept.resume(new_ids));
+            go_on_batch(e, kept, ping, kept.resume(ping));
+            check(disk_bytes(own) <= mib && files_in(own) == 3,
+                  "parking evicts enough actual legacy chain bytes, including an untracked old root");
+            check(std::filesystem::exists(own / A) && std::filesystem::exists(own / "manual.bin") &&
+                  !std::filesystem::exists(own / B) && !std::filesystem::exists(own / C) &&
+                  !std::filesystem::exists(own / F), "shared base and manually named branch remain; old chain retires");
+        }
+        // The surviving dependency still restores after restart, bit for bit.
+        Fake fresh;
+        fresh.state = state;
+        o.park_slots = 4;
+        Conversations<Fake> reopened(fresh, o);
+        auto continuation = d;
+        continuation.push_back(4);
+        const int64_t at = reopened.resume(continuation);
+        check(at == (int64_t) d.size() && fresh.holds(d),
+              "shared parent and surviving branch restore identical rows and state");
+    }
+
+    // Incoming A is protected from eviction while B tries to park. A refusal must not break A's restore.
+    {
+        const auto own = dir / "two-live";
+        const auto a = text(111, 201), b = text(112, 201);
+        Fake e;
+        e.state = 300 << 10;
+        CacheOptions o = options(own);
+        o.session_max_mib = 1;
+        Conversations<Fake> kept(e, o);
+        go_on_batch(e, kept, a, kept.resume(a));
+        go_on_batch(e, kept, b, kept.resume(b));
+        const auto old_bytes = disk_bytes(own);
+        const auto again = kept.resume(a);
+        check(again > 0 && disk_bytes(own) == old_bytes && old_bytes <= (1u << 20) && files_in(own) == 1,
+              "candidate that does not fit beside incoming A is not published");
+        go_on_batch(e, kept, a, again);
+        check(e.holds(a), "successful resume after quota refusal holds all original rows and state");
+    }
+
+    // A failed eviction is not counted as free space and must not publish the staged replacement.
+    {
+        const auto own = dir / "quota-unlink-fails";
+        const auto a = text(121, 201), b = text(122, 201), ping = text(123, 8);
+        Fake e;
+        e.state = 300 << 10;
+        CacheOptions o = options(own);
+        o.session_max_mib = 1;
+        o.fail_session_remove = 1;
+        Conversations<Fake> kept(e, o);
+        go_on_batch(e, kept, a, kept.resume(a));
+        go_on_batch(e, kept, b, kept.resume(b));
+        const auto before = disk_bytes(own);
+        go_on_batch(e, kept, ping, kept.resume(ping));
+        check(files_in(own) == 1 && disk_bytes(own) == before, "failed unlink leaves previous park and no scratch");
+        const int64_t at = kept.resume(a);
+        check(at > 0, "the previous session is still readable after unlink refusal");
+        go_on_batch(e, kept, a, at);
+        check(e.holds(a), "previous state survives the failed unlink");
+    }
+
+    // Two old leaves are required to make room. A publication failure must not cost either. A failure at
+    // the second unlink may temporarily exceed quota but must not cost the newly published conversation.
+    for (bool refuse_publication : {true, false}) {
+        using File = strata::poly::SessionFile;
+        const auto own = dir / (refuse_publication ? "publish-fails" : "partial-retirement");
+        const auto a = text(160, 101), b = text(161, 101), c = text(162, 201), ping = text(163, 8);
+        const auto A = File::name_for(a, 1), B = File::name_for(b, 2);
+        constexpr size_t state = 380u << 10;
+        make_session(own, A, a, state);
+        make_session(own, B, b, state);
+        const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::hours(2);
+        std::filesystem::last_write_time(own / A, old);
+        std::filesystem::last_write_time(own / B, old + std::chrono::hours(1));
+        const auto before = disk_bytes(own);
+        CacheOptions o = options(own);
+        o.session_max_mib = 1;
+        o.fail_session_publish = refuse_publication;
+        o.fail_session_remove = refuse_publication ? 0 : 2;
+        {
+            Fake e;
+            e.state = state;
+            Conversations<Fake> kept(e, o);
+            go_on_batch(e, kept, c, kept.resume(c));
+            go_on_batch(e, kept, ping, kept.resume(ping));
+            check(e.holds(ping), "a failed replacement does not break the next prompt");
+            check(std::filesystem::exists(own / B) && files_in(own) == 2,
+                  "the old file not successfully deleted is still in place");
+            if (refuse_publication) {
+                check(std::filesystem::exists(own / A) && disk_bytes(own) == before,
+                      "failure after staging and admission preserves all old files and leaves no scratch");
+            } else {
+                check(!std::filesystem::exists(own / A) && disk_bytes(own) > (1u << 20),
+                      "a partial cleanup loses only the retired old leaf, not the newest park");
+            }
+        }
+        Fake fresh;
+        fresh.state = state;
+        o.fail_session_remove = 0;
+        o.fail_session_publish = false;
+        Conversations<Fake> reopened(fresh, o);
+        if (refuse_publication) {
+            auto follow = a;
+            follow.push_back(4);
+            check(reopened.resume(follow) == (int64_t) a.size() && fresh.holds(a),
+                  "publication refusal preserves the oldest candidate even on restart");
+        } else {
+            const int64_t at = reopened.resume(c);
+            check(at > 0, "partial cleanup leaves the latest file discoverable on restart");
+            go_on_batch(fresh, reopened, c, at);
+            check(fresh.holds(c), "recovered newest file has identical state and rows");
+            const auto follow = text(164, 201);
+            go_on_batch(fresh, reopened, follow, reopened.resume(follow));
+            go_on_batch(fresh, reopened, ping, reopened.resume(ping));
+            check(disk_bytes(own) <= (1u << 20), "the next successful rotation repairs the previous overage");
+        }
+    }
+
+    // Reading A more recently than B does not change write order. On the next park, C replaces A, not B.
+    {
+        using File = strata::poly::SessionFile;
+        const auto own = dir / "written-order";
+        const auto a = text(140, 101), b = text(141, 101), c = text(142, 151), ping = text(143, 8);
+        constexpr size_t state = 330u << 10;
+        const auto A = File::name_for(a, 1), B = File::name_for(b, 2);
+        make_session(own, A, a, state);
+        make_session(own, B, b, state);
+        const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::hours(2);
+        std::filesystem::last_write_time(own / A, old);
+        std::filesystem::last_write_time(own / B, old + std::chrono::hours(1));
+        CacheOptions o = options(own, 20);
+        o.session_max_mib = 1;
+        Fake e;
+        e.state = state;
+        {
+            Conversations<Fake> kept(e, o);
+            auto continuation = a;
+            continuation.push_back(4);
+            const int64_t at = kept.resume(continuation);
+            check(at == (int64_t) a.size() && e.holds(a), "oldest A was read most recently and restored exactly");
+            go_on_batch(e, kept, c, kept.resume(c));
+            go_on_batch(e, kept, ping, kept.resume(ping));
+            check(!std::filesystem::exists(own / A) && std::filesystem::exists(own / B) &&
+                  disk_bytes(own) <= (1u << 20), "C evicts the oldest-written A, not B");
+        }
+        Fake fresh;
+        fresh.state = state;
+        Conversations<Fake> restarted(fresh, o);
+        const auto at = restarted.resume(c);
+        check(at > 0, "the last-written C is available after restart");
+        go_on_batch(fresh, restarted, c, at);
+        check(fresh.holds(c), "C resumes into the identical rows and state");
+    }
+
+    // Disk space is reserved independently of the packed parking cap. Large sparse states can still fit.
+    {
+        const auto own = dir / "quota-packed", no_space = dir / "quota-reserve";
+        const auto ids = text(131, 301), ping = text(132, 8);
+        Fake e;
+        e.state = 2u << 20;
+        e.sparse_state = true;
+        CacheOptions o = options(own);
+        o.session_max_mib = 1;
+        Conversations<Fake> kept(e, o);
+        go_on_batch(e, kept, ids, kept.resume(ids));
+        go_on_batch(e, kept, ping, kept.resume(ping));
+        check(files_in(own) == 1 && disk_bytes(own) < (1u << 20),
+              "packed admission accepts a sparse session whose uncompressed states exceed quota");
+        Fake e2;
+        o.session_dir = no_space;
+        o.session_min_free_bytes = std::numeric_limits<uint64_t>::max();
+        Conversations<Fake> guarded(e2, o);
+        go_on_batch(e2, guarded, ids, guarded.resume(ids));
+        go_on_batch(e2, guarded, ping, guarded.resume(ping));
+        check(files_in(no_space) == 0 && disk_bytes(no_space) == 0, "disk reserve prevents staging or publishing");
+    }
+
+    // Explicit SAVE must not overwrite an existing legacy park or create a file that a later scan
+    // will mistake for one. The restriction belongs to the engine directory alone.
+    {
+        using File = strata::poly::SessionFile;
+        const auto own = dir / "legacy-manual", manual = dir / "separate-manual";
+        const auto a = text(172, 101), b = text(173, 101);
+        const auto A = File::name_for(a, 2), B = File::name_for(b);
+        make_session(own, A, a, 8);
+        const auto before = disk_bytes(own);
+        Fake e;
+        Conversations<Fake> kept(e, options(own));
+        go_on_batch(e, kept, b, kept.resume(b));
+        size_t bytes = 0;
+        bool published = false;
+        for (const auto& n : {A, B}) {
+            check(kept.snapshot(own, n, {}, bytes, published) == Conversations<Fake>::SOut::io &&
+                  !published && disk_bytes(own) == before, "manual SAVE cannot impersonate a legacy park");
+        }
+        check(kept.snapshot(manual, B, {}, bytes, published) == Conversations<Fake>::SOut::saved &&
+              published, "the same name is allowed in the separate manual directory");
+        Fake second;
+        Conversations<Fake> contender(second, options(own));
+        go_on_batch(second, contender, b, contender.resume(b));
+        contender.resume(a);
+        check(disk_bytes(own) == before, "a second writer cannot alter the locked parking directory");
     }
 
     // A part that refuses to fill its bytes (the engine is not there) fails the whole write and leaves no file.

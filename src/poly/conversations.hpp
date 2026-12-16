@@ -27,7 +27,7 @@
 #include <utility>
 #include <vector>
 
-#include "session_file.hpp"
+#include "session_store.hpp"
 #include "spill.hpp"
 
 namespace strata::poly {
@@ -47,8 +47,10 @@ struct CacheOptions {
     std::filesystem::path session_dir;   ///< parked conversations go to files here and free their host memory; the
                                          ///< files of earlier runs come back as parked conversations.  Empty: the
                                          ///< host memory of park_mib, as before
-    int64_t session_max_mib = 16384;     ///< the session files take this much disk at most; the least recently used
-                                         ///< goes first
+    int64_t session_max_mib = 16384;     ///< published parking budget; 0 means no byte limit
+    uint64_t session_min_free_bytes = 0; ///< preserve this much free disk when staging a park
+    size_t fail_session_remove = 0;      ///< CPU test: refuse the N-th removal in a parking transaction
+    bool fail_session_publish = false;   ///< CPU test: refuse publishing a fully staged park
     int fail_blob_at = 0;                ///< a test's lever: the N-th blob allocation comes out null; 0: none
 };
 
@@ -57,7 +59,20 @@ class Conversations {
 public:
     Conversations(E& engine, CacheOptions o)
         : e_(engine), o_(std::move(o)), slots_((size_t) std::max(o_.park_slots, 0) + 1) {
-        if (!o_.session_dir.empty()) scan_disk();
+        if (!o_.session_dir.empty() && store_.lock(o_.session_dir)) {
+            scan_disk();
+            SessionStore::Catalog catalog;
+            if (!catalog.scan(o_.session_dir, e_.state_bytes(), e_.row_bytes())) {
+                disk_note("session directory could not be fully measured; no files removed");
+            } else if (catalog.bytes > disk_budget() && o_.log) {
+                std::fprintf(o_.log, "strata-poly: session directory is already over budget: %llu of %llu bytes "
+                             "(%llu legacy or unmanaged bytes); existing files left in place\n",
+                             (unsigned long long) catalog.bytes, (unsigned long long) disk_budget(),
+                             (unsigned long long) catalog.legacy);
+            }
+        } else if (!o_.session_dir.empty()) {
+            disk_note("session parking unavailable; the session directory is locked or not writable");
+        }
     }
 
     /// The tokens the engine has read.
@@ -269,6 +284,30 @@ public:
         published = false;
         if (written_marks) written_marks->clear();
         if (flaw) *flaw = nullptr;
+        const std::string file_name = SessionStore::Catalog::key(name);
+        const auto is_park_temp = [&] {
+            return file_name.size() > 4 && file_name.compare(file_name.size() - 4, 4, ".tmp") == 0 &&
+                   SessionStore::owned(file_name.substr(0, file_name.size() - 4));
+        };
+        if (!o_.session_dir.empty()) {
+            std::error_code ec;
+            if (std::filesystem::equivalent(dir, o_.session_dir, ec)) {
+                // Even a manually requested SAVE would look engine-owned after a restart if its name
+                // matched the old token hash, or overwrite a base still used by a parked branch.
+                uint64_t serial = 0;
+                const bool legacy = SessionStore::legacy_serial(file_name, cur().seq.size(), serial) &&
+                                    SessionFile::name_for(cur().seq, serial) == file_name;
+                const auto target = dir / name;
+                const auto existing = file_name.size() >= 22 && file_name[16] == '-' &&
+                                      std::filesystem::is_regular_file(std::filesystem::symlink_status(target, ec))
+                                  ? SessionFile::read_fixed_head(target) : std::nullopt;
+                if (legacy || SessionStore::owned(file_name) || is_park_temp() || file_name == ".park.lock" ||
+                    (existing && SessionStore::old_name(file_name, *existing, dir / name))) {
+                    if (flaw) *flaw = "this file name is reserved for the parking cache";
+                    return SOut::io;
+                }
+            }
+        }
         if (!cur().disk.empty() && !materialize(cur_)) {   // the blobs are still in the conversation's file
             slots_[cur_] = Slot{};
             return SOut::empty;
@@ -662,7 +701,6 @@ private:
         };
         std::vector<File> chain;        // the files the rows come from, the root first
         uint64_t disk_rows_end = 0;     // where the rows in the files reach
-        size_t disk_bytes = 0;
     };
     struct Held {
         size_t count = 0, bytes = 0;
@@ -797,7 +835,6 @@ private:
                     (out == slots_.size() || slots_[i].stamp < slots_[out].stamp))
                     out = i;
             if (out == slots_.size()) return false;
-            unfile(slots_[out]);
             slots_[out] = Slot{};
             ++evictions_;
         }
@@ -816,7 +853,9 @@ private:
             return false;
         const Clock::time_point t0 = Clock::now();
         const int64_t end = s.marks.back().pos, from = saved(s);
-        cut(s, end);
+        // Preserve the live sequence until a disk park has succeeded. Use only its checkpointed prefix for
+        // the file so a budget or I/O refusal leaves GEN and the next reuse decision untouched.
+        if (!disk) cut(s, end);
         const size_t bytes = (size_t) (end - from) * e_.row_bytes();
         const BlobPtr b = !disk && from < end && fit(bytes, keep) ? blob(bytes) : nullptr;
         if (!disk && from < end && !b) {
@@ -832,11 +871,9 @@ private:
             // and the engine reads its own tail straight to the file, so nothing is copied whole into RAM.
             // When the slot has a file already, the new file holds only what came after that one's rows: it is
             // a delta, and it names the file it adds to.
-            const uint64_t held = s.disk_rows_end;   // where the rows in the slot's files reach
-            const std::string name = SessionFile::name_for(s.seq, ++park_serial_);
-            // A file that would be written over its own parent is written whole: the name is the conversation's,
-            // and a delta's parent has to be another file.
-            const bool whole = !held || name == s.disk;
+            const uint64_t held = std::min<uint64_t>(s.disk_rows_end, (uint64_t) end);
+            const bool whole = !held;
+            const std::string name = store_.next_name();
             const int64_t first_new = whole ? from : std::max<int64_t>(from, (int64_t) held);
             const std::string parent = whole ? std::string() : s.disk;
             std::vector<std::pair<int64_t, SessionFile::SessionPart>> parts;
@@ -851,7 +888,9 @@ private:
             rows.reserve(s.rows.size() + 1);
             if (whole) {   // the rows the host holds are the file's
                 for (const Rows& r : s.rows) {
-                    rows.push_back({r.first, r.count, r.keep, SessionFile::part_of(r.blob->data(), r.blob->bytes())});
+                    if (r.first < end)
+                        rows.push_back({r.first, r.count, std::min(r.keep, end - r.first),
+                                        SessionFile::part_of(r.blob->data(), r.blob->bytes())});
                 }
             }
             // save_rows() is opaque and normally layer-major: two independently saved spans cannot be
@@ -876,25 +915,26 @@ private:
             SessionFile::WStat st;
             if (!whole && rows.empty() && parts.empty()) {
                 // nothing new: the file stays as it is, and the conversation keeps it
+                cut(s, end);
                 s.marks.clear();
                 s.rows.clear();
                 s.held = false;
                 say("parked", end, t0, cur_);
                 return true;
             }
-            if (SessionFile::write_stream(o_.session_dir, name, s.prompt, e_.state_bytes(), e_.row_bytes(), s.seq,
-                                          parts, rows, &st, {}, parent, (uint64_t) first_new)) {
+            const std::vector<int32_t> prefix(s.seq.begin(), s.seq.begin() + (std::ptrdiff_t) end);
+            if (write_park(name, keep, std::min(s.prompt, end), prefix, parts, rows, st, parent,
+                           (uint64_t) first_new)) {
+                cut(s, end);
                 s.disk = name;
                 for (const Checkpoint& m : s.marks) {
                     if (std::find(s.disk_marks.begin(), s.disk_marks.end(), m.pos) == s.disk_marks.end())
                         s.disk_marks.push_back(m.pos);
                 }
-                s.disk_bytes = whole ? st.bytes : s.disk_bytes + st.bytes;   // the chain's size
                 s.disk_rows_end = (uint64_t) end;
                 s.chain.clear();
                 s.marks.clear();
                 s.rows.clear();
-                disk_fit(keep);
                 if (o_.log)
                     std::fprintf(o_.log, "strata-poly: session file %s: %zu bytes\n", name.c_str(), st.bytes);
                 say("parked", end, t0, cur_);
@@ -911,7 +951,7 @@ private:
         return true;
     }
 
-    // An empty slot other than `keep`.
+    // An empty slot other than `keep`. Dropping an in-memory slot is not disk eviction.
     size_t take(size_t keep) {
         size_t out = slots_.size();
         for (size_t i = 0; i < slots_.size(); ++i) {
@@ -919,7 +959,6 @@ private:
             if (slots_[i].seq.empty()) return i;
             if (out == slots_.size() || slots_[i].stamp < slots_[out].stamp) out = i;
         }
-        unfile(slots_[out]);
         slots_[out] = Slot{};   // park() left one empty, so this is not reached
         ++evictions_;
         return out;
@@ -999,20 +1038,6 @@ private:
         return true;
     }
 
-    // The names the files of the session dir name as their parents: those files are a part of a chain, and
-    // they are not conversations of their own.
-    std::vector<std::string> parent_names() const {
-        std::vector<std::string> names;
-        std::error_code ec;
-        std::filesystem::directory_iterator it(o_.session_dir, ec), end;
-        for (; it != end && !ec; it.increment(ec)) {
-            if (!it->is_regular_file(ec) || it->path().extension() != ".bin") continue;
-            const std::optional<SessionFile::Head> h = SessionFile::read_head(it->path());
-            if (h && !h->parent.empty()) names.push_back(h->parent);
-        }
-        return names;
-    }
-
     // The session files earlier runs left in the session dir become parked conversations: their headers are read
     // (the tokens and where the checkpoints sit), the payloads when one of them takes the engine.  A file that
     // another file adds to is a part of that one's chain, not a conversation of its own.  More files than
@@ -1023,7 +1048,7 @@ private:
         if (ec) return;
         std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
         for (; it != end && !ec; it.increment(ec))
-            if (it->is_regular_file(ec) && it->path().extension() == ".bin") files.emplace_back(it->last_write_time(ec), it->path());
+            if (std::filesystem::is_regular_file(it->symlink_status(ec)) && it->path().extension() == ".bin") files.emplace_back(it->last_write_time(ec), it->path());
         if (ec) return;
         // The headers: what each file holds and what it adds to.  A file that another file continues strictly
         // (the child's rows begin where the parent's end) is a part of that one's chain; a file another file
@@ -1066,17 +1091,12 @@ private:
             if (std::find(continued.begin(), continued.end(), name) != continued.end()) continue;   // a chain's part
             const std::optional<SessionFile::Head> h = SessionFile::read_head(path);
             if (!h || h->seq.empty()) continue;
-            if (h->sb != e_.state_bytes() || h->rb != e_.row_bytes()) {   // not this engine's any more
-                std::error_code back;
-                std::filesystem::remove(path, back);
-                continue;
-            }
+            if (h->sb != e_.state_bytes() || h->rb != e_.row_bytes()) continue;
             Slot& s = slots_[at];
             s.seq = h->seq;
             s.prompt = h->prompt;
             s.disk = name;
             s.disk_marks = h->mark_pos;
-            s.disk_bytes = h->bytes;
             s.stamp = (uint64_t) when.time_since_epoch().count();
         }
     }
@@ -1086,17 +1106,13 @@ private:
     // files until the conversation takes the engine, which reads them one record at a time: the host never holds
     // the whole conversation.  A file may hold only what came after its parent's rows, so the chain of them is
     // the conversation.  False: a file of the chain is gone or not this engine's any more (the model or its row
-    // size changed; the files go, and the caller forgets the conversation), or the host could not take the states.
+    // size changed), or the host could not take the states. Only the slot is forgotten; do not delete files here.
     bool materialize(size_t i) {
         audit::Scope audit_phase("restore");
         audit::HostSpan audit_span(__FILE__, __LINE__, "session-restore-total");
         Slot& s = slots_[i];
         std::vector<std::filesystem::path> chain;
-        if (!SessionFile::chain_of(o_.session_dir / s.disk, chain)) {
-            std::error_code ec;
-            std::filesystem::remove(o_.session_dir / s.disk, ec);
-            return false;
-        }
+        if (!SessionFile::chain_of(o_.session_dir / s.disk, chain)) return false;
         std::reverse(chain.begin(), chain.end());   // the root first: the chain is read in that order
         // Each file's header says where its rows begin: the parent's part ends there.  A file that continues
         // its parent (the ordinary delta) begins where the parent's rows ended; a file that diverges from it
@@ -1161,11 +1177,8 @@ private:
             files[k].rows_at = head.rows_at;
             files[k].n_rows = head.n_rows;
         }
-        if (!ok || no_ram || head.seq.empty() || head.sb != e_.state_bytes() || head.rb != e_.row_bytes()) {
-            std::error_code ec;
-            std::filesystem::remove(o_.session_dir / s.disk, ec);
+        if (!ok || no_ram || head.seq.empty() || head.sb != e_.state_bytes() || head.rb != e_.row_bytes())
             return false;
-        }
         s.chain = std::move(files);
         s.marks = std::move(marks);
         s.materialized = true;   // the rows are still in the files: enter() reads them
@@ -1202,44 +1215,126 @@ private:
         return true;
     }
 
-    // The session files take session_max_mib at most; the least recently used goes, the current one and `keep`
-    // (the slot about to take the engine) stay.
-    void disk_fit(size_t keep) {
-        if (o_.session_max_mib < 1) return;
-        for (;;) {
-            size_t out = slots_.size(), total = 0;
-            for (size_t i = 0; i < slots_.size(); ++i) {
-                if (slots_[i].disk.empty()) continue;
-                total += slots_[i].disk_bytes;
-                if (i != cur_ && i != keep && (out == slots_.size() || slots_[i].stamp < slots_[out].stamp)) out = i;
-            }
-            if (out == slots_.size() || total <= ((size_t) o_.session_max_mib << 20)) break;
-            unfile(slots_[out]);
-            slots_[out] = Slot{};
-        }
+    uint64_t disk_budget() const {
+        constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+        return o_.session_max_mib <= 0 || (uint64_t) o_.session_max_mib > (max >> 20)
+                   ? max : (uint64_t) o_.session_max_mib << 20;
     }
 
-    // Forgets a slot's session files: the file and the ones it adds to, unless another file names one of them
-    // as its parent.
-    void unfile(Slot& s) {
-        if (s.disk.empty()) return;
-        std::error_code ec;
-        std::vector<std::filesystem::path> chain;
-        if (SessionFile::chain_of(o_.session_dir / s.disk, chain)) {
-            const std::vector<std::string> parents = parent_names();
-            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-                const std::string name = it->filename().string();
-                if (std::find(parents.begin(), parents.end(), name) != parents.end()) continue;   // another's parent
-                std::filesystem::remove(*it, ec);
-            }
-        } else {
-            std::filesystem::remove(o_.session_dir / s.disk, ec);
+    void disk_note(const char* note) const {
+        if (o_.log) std::fprintf(o_.log, "strata-poly: %s\n", note);
+    }
+
+    bool write_park(const std::string& name, size_t keep, int64_t prompt, const std::vector<int32_t>& seq,
+                    const std::vector<std::pair<int64_t, SessionFile::SessionPart>>& parts,
+                    const std::vector<SessionFile::StreamRows>& rows, SessionFile::WStat& st,
+                    const std::string& parent, uint64_t first_new) {
+        auto skip = [&](const char* reason) { st.fail = reason; return false; };
+        if (!store_.lock(o_.session_dir)) return skip("the session directory is locked or not writable");
+        SessionStore::Catalog catalog;
+        if (!catalog.scan(o_.session_dir, e_.state_bytes(), e_.row_bytes()))
+            return skip("the session directory could not be fully measured");
+        catalog.protect(cur().disk);
+        if (keep < slots_.size()) catalog.protect(slots_[keep].disk);
+        const uint64_t budget = disk_budget();
+        auto plan = budget != std::numeric_limits<uint64_t>::max() ? catalog.plan() : std::vector<std::string>{};
+        uint64_t locked = catalog.bytes;
+        for (const auto& n : plan) locked -= catalog.files.at(n).bytes;
+        if (locked >= budget) {
+            if (o_.log)
+                std::fprintf(o_.log, "strata-poly: parking budget %llu bytes; %llu bytes cannot be evicted safely "
+                             "(%llu legacy or unmanaged bytes)\n", (unsigned long long) budget,
+                             (unsigned long long) locked, (unsigned long long) catalog.legacy);
+            return skip("protected or unmanaged session files leave no parking room");
         }
-        s.disk.clear();
-        s.disk_marks.clear();
-        s.disk_bytes = 0;
-        s.disk_rows_end = 0;
-        s.chain.clear();
+        std::error_code ec;
+        const auto free = std::filesystem::space(o_.session_dir, ec).available;
+        // Space queries are filesystem allocation units; leave an additional allocation margin while building
+        // the temporary, and check the actual remaining space after flush, before evicting any existing file.
+        const uint64_t reserve = o_.session_min_free_bytes;
+        constexpr uint64_t margin = 1u << 20;
+        if (ec || free <= reserve || free - reserve <= margin)
+            return skip("insufficient free disk to stage the park above the disk reserve");
+        if (!parent.empty() && catalog.files.find(SessionStore::Catalog::key(parent)) == catalog.files.end())
+            return skip("the parent session file disappeared");
+
+        std::vector<std::string> victims;
+        const char* refused = nullptr;
+        const auto admit = [&](uint64_t staged) {
+            const auto remaining = std::filesystem::space(o_.session_dir, ec).available;
+            if (ec || remaining < reserve) {
+                refused = "staging the park would cross the disk reserve";
+                return false;
+            }
+            // Select and validate exactly the files needed before the first unlink. If a candidate has a
+            // damaged body, pin it and re-plan, allowing a different cache branch to make room.
+            for (;;) {
+                uint64_t projected = catalog.bytes;
+                bool retry = false;
+                victims.clear();
+                for (const auto& n : plan) {
+                    if (projected <= budget - staged) break;
+                    auto& f = catalog.files.at(n);
+                    if (!f.verified) {
+                        if (!SessionFile::read_head(f.path)) {
+                            f.removable = false;
+                            retry = true;
+                            break;
+                        }
+                        f.verified = true;
+                    }
+                    projected -= f.bytes;
+                    victims.push_back(n);
+                }
+                if (!retry) {
+                    if (projected > budget - staged) {
+                        refused = "not enough verified cache files can be safely evicted";
+                        return false;
+                    }
+                    break;
+                }
+                plan = catalog.plan();
+            }
+            return true;
+        };
+        const SessionFile::ParkWrite policy{std::min(budget - locked, free - reserve - margin), admit,
+                                             o_.fail_session_publish};
+        const bool ok = SessionFile::write_stream(o_.session_dir, name, prompt, e_.state_bytes(), e_.row_bytes(),
+                                                  seq, parts, rows, &st, {}, parent, first_new, &policy);
+        if (refused) st.fail = refused;
+        // Only a completely staged and published park can replace the cache. If publication succeeded but
+        // the directory flush failed, preserve both old and new; the next park will remeasure and retry.
+        if (!ok) {
+            if (st.published)
+                disk_note("park published but its directory could not be flushed; cleanup deferred to next park");
+            return st.published;
+        }
+        size_t retired = 0;
+        for (const auto& n : victims) {
+            const auto& file = catalog.files.at(n);
+            if (retired + 1 == o_.fail_session_remove || !std::filesystem::remove(file.path, ec) || ec) {
+                // No old data was lost: it is still possible to undo this transaction. Once any old leaf
+                // has been removed the new park is the surviving copy; never roll it back at that point.
+                if (!retired && std::filesystem::remove(o_.session_dir / name, ec) && !ec) {
+                    st.published = false;
+                    st.bytes = 0;
+                    return skip("an old cache file could not be removed; the new park was rolled back");
+                }
+                if (o_.log)
+                    std::fprintf(o_.log, "strata-poly: parking cleanup stopped after %zu removals; "
+                                 "new park kept, %llu old + %zu new bytes (budget %llu); retry on next park\n",
+                                 retired, (unsigned long long) catalog.bytes, st.bytes, (unsigned long long) budget);
+                break;
+            }
+            ++retired;
+            catalog.bytes -= file.bytes;
+            for (size_t i = 0; i < slots_.size(); ++i)
+                if (SessionStore::Catalog::key(slots_[i].disk) == n) {
+                    slots_[i] = Slot{};
+                    ++evictions_;
+                }
+        }
+        return true;
     }
 
     // `with` is the current slot when its conversation is the one just parked.
@@ -1258,7 +1353,7 @@ private:
     size_t cur_ = 0;
     uint64_t clock_ = 0;
     size_t evictions_ = 0;
-    uint64_t park_serial_ = 0;   // the files' names carry it, so a delta's parent keeps its own name
+    SessionStore store_;
     std::vector<Checkpoint> due_;   // inside()'s checkpoints, until read() makes them the conversation's
     std::vector<int64_t> after_;    // where the conversation's checkpoints are once that read is done
     std::vector<int64_t> anchors_;  // semantic assistant boundaries in the prompt being read

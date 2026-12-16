@@ -23,12 +23,15 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -187,12 +190,23 @@ public:
     // is its block, in the file's order.  `parent` names the file this one adds to: the file then holds only
     // what came after the parent's rows, and the chain of them is the conversation.  Empty: the file holds the
     // whole conversation.  Same refusal contract as write():
+    struct FileClose {
+        void operator()(FILE* f) const { std::fclose(f); }
+    };
+
+    struct ParkWrite {
+        uint64_t max_bytes;   // bounds the packed temporary file, including its headers
+        std::function<bool(uint64_t)> admit;   // plan only: never evict until publication succeeds
+        bool fail_publish = false;            // CPU test: the final publication operation fails
+    };
+
     static bool write_stream(const std::filesystem::path& dir, const std::string& name, int64_t prompt,
                              uint64_t sb, uint64_t rb, const std::vector<int32_t>& seq,
                              const std::vector<std::pair<int64_t, SessionPart>>& marks,
                              const std::vector<StreamRows>& rows, WStat* st = nullptr,
                              const std::function<void(uint64_t, uint64_t)>& say = {},
-                             const std::string& parent = {}, uint64_t branch_at = 0) {
+                             const std::string& parent = {}, uint64_t branch_at = 0,
+                             const ParkWrite* park = nullptr) {
         if (st) *st = WStat{};
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -200,11 +214,19 @@ public:
         const std::filesystem::path tmp = dir / (name + ".tmp");
         FILE* f = nullptr;
 #if defined(_WIN32)
-        _wfopen_s(&f, tmp.c_str(), L"wb");
+        _wfopen_s(&f, tmp.c_str(), park ? L"wbx" : L"wb");
 #else
-        f = std::fopen(tmp.c_str(), "wb");
+        f = std::fopen(tmp.c_str(), park ? "wbx" : "wb");
 #endif
         if (!f) return false;
+        // An exception from an allocation or payload capture must not strand the temporary.
+        struct Temp {
+            const std::filesystem::path& path;
+            bool exists = true;
+            ~Temp() { if (exists) { std::error_code ec; std::filesystem::remove(path, ec); } }
+        } scratch{tmp};
+        std::unique_ptr<FILE, FileClose> file(f);
+        const uint64_t limit = park ? park->max_bytes : std::numeric_limits<uint64_t>::max();
         const auto flush_dir = [&]() -> int {   // 1 (no flush available), 0 (flushed), -1 (flush refused)
 #ifdef _WIN32
             return 1;
@@ -274,19 +296,37 @@ public:
                 }
                 audit::count("session-capture-logical-bytes", n);
                 packer.put(buf.data(), (size_t) n);
+                if (packer.failed()) break;
                 done += n;
                 mark();
                 off += n;
             }
             packer.finish();
             if (packer.failed()) {
-                fail = "the write fell short";
-                no_room = lacked(errno);
+                fail = packer.limited() ? "the packed park exceeds its available byte budget" : "the write fell short";
+                no_room = packer.limited() || lacked(errno);
                 return false;
             }
             return true;
         };
         const bool delta = !parent.empty();
+        const uint64_t header_bytes = delta ? 128 : 56;
+        if (header_bytes > limit || seq.size() > (limit - header_bytes) / sizeof(int32_t)) {
+            if (st) { st->fail = "the park header exceeds its available byte budget"; st->no_room = true; }
+            return false;
+        }
+        const auto room = [&](uint64_t header) {
+            if (!park) return true;
+            const int64_t pos = tell(f);
+            if (pos < 0) { fail = "the file position could not be read"; return false; }
+            if ((uint64_t) pos > limit || header > limit - (uint64_t) pos) {
+                fail = "a park record header exceeds its available byte budget";
+                no_room = true;
+                return false;
+            }
+            packer.limit(limit - (uint64_t) pos - header);
+            return true;
+        };
         bool ok = put(f, kMagic) && put(f, delta ? kVersionBranch : kVersionPacked) &&
                   put(f, (uint64_t) seq.size()) && put(f, (uint64_t) prompt) && put(f, sb) && put(f, rb) &&
                   put(f, (uint64_t) marks.size()) && put(f, (uint64_t) rows.size());
@@ -307,7 +347,7 @@ public:
         // the size is left out and filled in after, and the file is a temporary one until it is renamed.
         for (const auto& [pos, part] : marks) {
             if (!ok) break;
-            ok = put(f, (uint64_t) pos) && put(f, (uint64_t) part.bytes);
+            ok = room(24) && put(f, (uint64_t) pos) && put(f, (uint64_t) part.bytes);
             if (!ok) break;
             const int64_t at = tell(f);
             if (at < 0) { fail = "the file position could not be read"; ok = false; break; }
@@ -320,7 +360,7 @@ public:
         }
         for (const auto& r : rows) {
             if (!ok) break;
-            ok = put(f, (uint64_t) r.first) && put(f, (uint64_t) r.count) && put(f, (uint64_t) r.keep) &&
+            ok = room(40) && put(f, (uint64_t) r.first) && put(f, (uint64_t) r.count) && put(f, (uint64_t) r.keep) &&
                  put(f, (uint64_t) r.part.bytes);
             if (!ok) break;
             const int64_t at = tell(f);
@@ -340,30 +380,69 @@ public:
                 no_room = lacked(errno);
             }
         }
+        // The old leaves may be reclaimed immediately after publication. Do not trade them for a file
+        // still buffered in the OS, or one whose disk-full error has not surfaced yet.
+        if (ok && park) {
+#if defined(_WIN32)
+            ok = ::_commit(::_fileno(f)) == 0;
+#else
+            ok = ::fsync(::fileno(f)) == 0;
+#endif
+            if (!ok) {
+                fail = "the staged park could not be flushed to disk";
+                no_room = lacked(errno);
+            }
+        }
 #ifdef POLY_DEBUG_SESSION
         std::fprintf(stderr, "write_stream: seq=%zu marks=%zu rows=%zu ok=%d\n", seq.size(), marks.size(),
                      rows.size(), (int) ok);
 #endif
-        std::fclose(f);
+        if (std::fclose(file.release()) != 0 && ok) {
+            ok = false;
+            fail = "the file could not be closed";
+            no_room = lacked(errno);
+        }
         if (!ok) {
-            if (st) {
-                st->fail = fail;
-                st->no_room = no_room;
-            }
-            std::error_code nix;
-            std::filesystem::remove(tmp, nix);
+            if (st) { st->fail = fail; st->no_room = no_room; }
             return false;
         }
         const std::filesystem::path dst = dir / name;
-        std::filesystem::remove(dst, ec);   // Windows rename does not replace, so take the old one first
-        std::filesystem::rename(tmp, dst, ec);
-        if (ec) {
-            if (st) {
-                st->fail = "the rename refused";
-                st->no_room = lacked(ec.value());
+        if (park) {
+            const auto existing = std::filesystem::symlink_status(dst, ec);
+            if ((ec && ec != std::errc::no_such_file_or_directory) ||
+                (!ec && existing.type() != std::filesystem::file_type::not_found)) {
+                if (st) st->fail = "the parking name is already in use or could not be checked";
+                return false;
             }
-            std::error_code nix;
-            std::filesystem::remove(tmp, nix);   // a failed rename does not leave the tmp around
+            const auto size = std::filesystem::file_size(tmp, ec);
+            if (ec || size > limit || !park->admit(size)) {
+                if (st) { st->fail = "the staged park could not be admitted"; st->no_room = !ec; }
+                return false;
+            }
+            if (park->fail_publish) {
+                if (st) st->fail = "the session file could not be published";
+                return false;
+            }
+#if defined(_WIN32)
+            // The Windows CRT refuses a pre-existing destination.
+            if (_wrename(tmp.c_str(), dst.c_str()) != 0) ec = std::error_code(errno, std::generic_category());
+            else scratch.exists = false;
+#else
+            // POSIX rename replaces; a link publishes a fully written file without clobbering an older park.
+            std::filesystem::create_hard_link(tmp, dst, ec);
+            if (!ec) {
+                std::error_code drop;
+                if (std::filesystem::remove(tmp, drop)) scratch.exists = false;
+            }
+#endif
+        } else {
+            // Keep the explicit SAVE replacement protocol unchanged.
+            std::filesystem::remove(dst, ec);
+            std::filesystem::rename(tmp, dst, ec);
+            if (!ec) scratch.exists = false;
+        }
+        if (ec) {
+            if (st) { st->fail = "the session file could not be published"; st->no_room = lacked(ec.value()); }
             return false;
         }
         // the name holds the new bytes; a folder flush on POSIX is what carries them through a power loss, and
@@ -411,6 +490,42 @@ public:
         // file cannot hold whole are junk
         if (v.n_marks > room / 16 || v.n_rows > room / 32) return false;
         return true;
+    }
+
+    static std::optional<Head0> read_fixed_head(const std::filesystem::path& path) {
+        FILE* f = nullptr;
+#if defined(_WIN32)
+        _wfopen_s(&f, path.c_str(), L"rb");
+#else
+        f = std::fopen(path.c_str(), "rb");
+#endif
+        if (!f) return std::nullopt;
+        std::unique_ptr<FILE, FileClose> file(f);
+        Head0 head;
+        uint64_t room = 0;
+        if (!head_ok(path, f, head, room)) return std::nullopt;
+        return head;
+    }
+
+    // A damaged record body need not hide a readable parent link from quota eviction.
+    // nullopt means the file could not be opened/read reliably, not simply that it lacks a parent.
+    static std::optional<std::string> read_parent_hint(const std::filesystem::path& path) {
+        FILE* f = nullptr;
+#if defined(_WIN32)
+        _wfopen_s(&f, path.c_str(), L"rb");
+#else
+        f = std::fopen(path.c_str(), "rb");
+#endif
+        if (!f) return std::nullopt;
+        std::unique_ptr<FILE, FileClose> file(f);
+        uint32_t magic = 0, version = 0;
+        if (!get(f, magic) || !get(f, version) || magic != kMagic ||
+            (version != kVersionDelta && version != kVersionBranch))
+            return std::ferror(f) ? std::nullopt : std::optional<std::string>("");   // no valid parent field
+        char name[kParentBytes + 1] = {0};
+        if (!seek(f, 56, SEEK_SET) || PA_FREAD(name, 1, kParentBytes, f) != kParentBytes)
+            return std::ferror(f) ? std::nullopt : std::optional<std::string>("");
+        return std::string(name);
     }
 
     // Identity-only peek for an already-live session.  It never reads checkpoint or row payloads;
@@ -835,11 +950,13 @@ private:
         void reset() { lit_.clear(); written_ = 0; }
         uint64_t written() const { return written_; }
         bool failed() const { return failed_; }
+        bool limited() const { return limited_; }
+        void limit(uint64_t n) { limit_ = n; }
 
         void put(const uint8_t* p, size_t n) {
             audit::HostSpan audit_pack(__FILE__, __LINE__, "session-pack-scan", n);
             size_t i = 0;
-            while (i < n) {
+            while (i < n && !failed_) {
                 const uint8_t* z = (const uint8_t*) std::memchr(p + i, 0, n - i);
                 if (!z) { add_literal(p + i, n - i); break; }
                 const size_t lit = (size_t) (z - (p + i));
@@ -880,33 +997,41 @@ private:
 
         void add_literal(const uint8_t* p, size_t n) {
             lit_.insert(lit_.end(), p, p + n);
-            while (lit_.size() >= kMaxLit) flush_lit();
+            if (lit_.size() >= kMaxLit) flush_lit();
         }
         void add_zeros(size_t n) {
             if (n < kMinRun) {   // too short to pay for its count
                 lit_.insert(lit_.end(), n, (uint8_t) 0);
-                while (lit_.size() >= kMaxLit) flush_lit();
+                if (lit_.size() >= kMaxLit) flush_lit();
                 return;
             }
             flush_lit();
             put_u64((uint64_t) n | (1ull << 63));
         }
+        bool allow(uint64_t n) {
+            if (failed_) return false;
+            if (n <= limit_ - written_) return true;
+            failed_ = limited_ = true;
+            return false;
+        }
         void flush_lit() {
-            if (lit_.empty()) return;
+            if (lit_.empty() || !allow(sizeof(uint64_t) + lit_.size())) return;
             put_u64((uint64_t) lit_.size());
+            if (failed_) return;
             if (PA_FWRITE(lit_.data(), 1, lit_.size(), f_) != lit_.size()) failed_ = true;
             written_ += lit_.size();
             lit_.clear();
         }
         void put_u64(uint64_t v) {
+            if (!allow(sizeof v)) return;
             if (PA_FWRITE(&v, sizeof v, 1, f_) != 1) failed_ = true;
             written_ += sizeof v;
         }
 
         FILE* f_ = nullptr;
         std::vector<uint8_t> lit_;
-        uint64_t written_ = 0;
-        bool failed_ = false;
+        uint64_t written_ = 0, limit_ = std::numeric_limits<uint64_t>::max();
+        bool failed_ = false, limited_ = false;
     };
 
     // The payload of a record, unpacked: a version 2 payload is the bytes as they are, a version 3 payload is
