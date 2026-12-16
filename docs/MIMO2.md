@@ -86,3 +86,33 @@ The wall that remains is two pieces, both with a proven nature, and four levers 
   green and agents use the model daily, but nobody has diffed a long generation against llama.cpp token-for-token.
 - A deeper draft needs a drafter whose acceptance survives position 2; the shipped nextn head's does not
   (measured above), and the engine loads no other draft format.
+
+### Disk budget for parked conversations
+
+The engine's `--session-dir` is separate from the server's manual SAVE/RESTORE and
+`kv-cache/auto` files. `--session-max-mib` (default 16384, 0 for no cap) budgets
+the total bytes of the actual files there, including parent files of a delta.
+Under pressure, a new park replaces the oldest-written cache files that can
+safely be removed, not whichever conversation was used least recently. The
+current and incoming conversation, and the bases needed by files not being
+evicted, stay. Checkpoint contents and the SAVE format are unchanged.
+
+Opening an already-overfull directory does not delete anything. On the next
+park, the engine can rotate old files whose original automatic filenames match
+their session header. Manually named, incompatible, or damaged files are not
+deleted to make room. They still count toward the budget. The engine reports a
+skipped park if it cannot safely reclaim enough bytes or cannot stage the new
+packed file while keeping `--session-min-free-mib` free. A skipped park does not
+prevent the next request from running. Do not remove isolated files by hand:
+another file might depend on their rows. Use a separate directory for each
+running engine and for manually saved sessions.
+
+The budget applies after a successful rotation. It is not a peak space limit:
+the new file has to be staged, flushed and published before any old cache file
+can be retired. If the disk itself has only the configured reserve left, parking
+cannot safely stage a replacement, even if the cache contains evictable files.
+If the first deletion fails, the engine tries to roll back the new file.
+If a later deletion fails, it keeps the new file, reports the overage and
+remeasures the directory on the next park. A second engine cannot use the same
+parking directory concurrently. Inside the parking directory the `park-v1-`
+namespace, legacy token-hash parking names and the writer lock are reserved.
