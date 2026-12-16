@@ -1308,32 +1308,42 @@ persisted across restarts; the session files below are.
 `--slot-save-path`, also `"slot_save_auto"` in the config) the server saves each finished
 solo text request under `DIR/auto/<sha>-<tokens>.bin` and, before the next request's GEN,
 restores the longest stored prefix of its prompt. The file holds the whole finished
-session; it is indexed under every turn-start prefix inside it (the same turn markers
-the GEN line's turn_at uses, so this is template-agnostic), and the engine reuses the
-matching prefix from the restored file. A mismatch re-reads the prompt: always
-correct, at most slower. Matching is by token prefix plus model and sampling (turn_at
-is deliberately excluded: it moves with every follow-up, so keying on it would make
-follow-up restores impossible; the GEN line still carries the current one for the
-engine's own placement). The engine still applies its own model and config fingerprints
-and refuses a foreign file. `--slot-save-min-tokens` (default 1024) skips prefixes below the floor,
-`--slot-save-max-count` / `--slot-save-max-mb` cap the store (LRU by mtime, auto files
-only: manual saves are never touched; 0 = unlimited). Completions save; a session idle
-longer than `--slot-save-idle-seconds` (default 60, -1 = disabled) is flushed, and the
-last finished one is saved at shutdown. The store carries an in-memory index (one
-readdir per change, not per request). One-shot calls
-(`"strata_checkpoint": false`), cancelled requests and parallel requests
-are never auto-saved (replicas have no session files, as with manual saves). Requests
-that carried pictures are saved and restored like any other: the session file stores
-each picture's key, and the engine reuses a saved state only when the prompt's tokens
-and its pictures' keys match (#2228), so a different picture at the same place re-reads
-instead of reusing wrong K/V. When a restore is refused for RAM
-shortage, the pair is kept and the attempt repeats later (RAM moves), and the engine first gives up the outgoing
-session's reconstructible caches once (parked conversations, the retained K/V, unpinned checkpoints: the file
-replaces them whole), which measured this working at 72k-token sessions where the plain check refused. Stage 1 saved whole sessions under one prefix each; stage 2
-indexes every turn-start boundary (first answer, last answer end at its next turn,
-fifth-from-end, ...) with no engine changes. Incremental deltas would need them.
+session; engines reporting saved checkpoint positions are indexed at those positions.
+A match is a candidate, not an actual reuse count: GEN checks the tokens and
+available checkpoints again. Matching uses model, prefix hash, image positions and
+state-affecting settings; sampling-only knobs and turn_at are excluded. The
+`--slot-save-min-tokens` floor (default 1024) applies to request size; a saved
+checkpoint shorter than the floor can still match a longer prompt.
+`--slot-save-max-count` / `--slot-save-max-mb` cap this separate store after
+successful writes (oldest mtime first, auto files only, 0 = unlimited).
 
-**Session files (disk).** The conversation the engine holds can be saved to a file and restored later, also after a
+A one-shot call (`"strata_checkpoint": false`) or cancellation skips the
+immediate save. A solo turn that produced tokens can still be flushed at idle
+(`--slot-save-idle-seconds`, default 60; -1 disables idle only) or shutdown,
+if the engine has a savable state. A successful manual restore, a new generation
+or a model change invalidates the old pending turn; a refused manual restore
+does not. For a reasoning continuation the index uses the final native prompt
+and its generated tokens, not the pre-retry system message or a discarded
+stop token. An empty or failed continuation never re-arms the previous pass.
+Parallel requests do not auto-save. Image requests use image identity
+and positions in the prefix index as well as native engine matching (#2228).
+A RAM or I/O refusal keeps the auto pair for a future retry.
+A Poly binary that advertises `poly_auto_v1` on READY compares the file's
+actual checkpoint reach with the live resident state before an automatic
+text restore. A tie keeps the live state. GEN still checks parked sessions;
+unverified cold metadata is not a veto on mounting a usable file. Image
+requests and older binaries use the legacy RESTORE command.
+In `strata-poly`, RESTORE replaces the live slot, not the parked slots. See
+[MIMO2.md](MIMO2.md#restore-memory-strata-poly) for the distinction between
+server auto files and the engine's independent `--session-dir` store.
+
+**Session files (disk).** The HTTP API is shared. The file format, fingerprint,
+reclamation and publication details below describe `strata`, **not** the
+separate `strata-poly` implementation. Keep Poly stores private and separate
+per model/configuration: matching engine state and row sizes are not a model
+fingerprint. For Poly parking and RESTORE see [MIMO2.md](MIMO2.md#restore-memory-strata-poly).
+
+The conversation the engine holds can be saved to a file and restored later, also after a
 restart of the same engine version, so a long prompt is not read again. The server exposes the save and restore
 requests of llama-server's slot API, for its single slot 0, when started with `--slot-save-path DIR` (also
 `"slot_save_path"` in the config); NAME must be a plain file name inside DIR. There is no erase action and the file

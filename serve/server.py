@@ -847,6 +847,7 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    _session_drain = None                # solo autosave only, owned by Service.run under its FIFO
     turn_ids = frozenset()               # Service: the tokens that open a chat turn (turn_key()); survives restart()
     # Service: the tokens the engine itself ends a reply on (its default --eos-ids); survives restart().  A slot request
     # whose last token is one of them has its BDONE right behind it.  EOS_IDS is ChatML's: a Gemma reply ending at
@@ -889,6 +890,8 @@ class StrataEngine:
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
+        # Process-local protocol feature, never inherited via restart()'s merged INFO.
+        self.poly_auto_v1 = False
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
@@ -955,6 +958,7 @@ class StrataEngine:
             if line.startswith("READY"):
                 f = line.split()
                 self.max_context = int(f[1])
+                self.poly_auto_v1 = "poly_auto_v1" in f[2:]
                 self.can_stop = "stop" in f[2:]
                 break
         loading.set()
@@ -2071,6 +2075,21 @@ class StrataEngine:
             return
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
+        # The solo Service holds the FIFO. A STOP can drain more T lines than
+        # the caller receives. They belong to the native turn, not the reply.
+        drained = self._session_drain
+
+        def drain_token(line):
+            nonlocal drained
+            if drained is not None:
+                try:
+                    if len(drained) < max_new:
+                        drained.append(int(line[2:]))
+                    else:
+                        drained = None
+                except ValueError:
+                    drained = None  # still drain through DONE, never index a partial tail
+
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         keys = self.sampling_keys(sampling or {}) + self.turn_key(ids) + self.checkpoint_key(ids, sampling)
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
@@ -2124,6 +2143,7 @@ class StrataEngine:
                 if line.startswith("T "):
                     allow = silence
                     if cancel.is_set():
+                        drain_token(line)
                         return
                     yield int(line[2:])
                 elif line.startswith("PP "):
@@ -2157,6 +2177,7 @@ class StrataEngine:
                     raise ValueError(line[4:].strip())
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
+                self._session_drain = None                # no ownership without a matching DONE
                 if self.can_stop:
                     try:
                         self.proc.stdin.write("STOP\n")
@@ -2180,7 +2201,10 @@ class StrataEngine:
                         break
                     if line.startswith("DONE"):
                         self._parse_done(line)
+                        self._session_drain = drained
                         break
+                    if line.startswith("T "):
+                        drain_token(line)
                     if not self.can_stop:
                         heard = time.monotonic()
 
@@ -2236,7 +2260,7 @@ class StrataEngine:
             pass
         return EngineSilent(f"{what}; the server ended the engine")
 
-    def session_file(self, action: str, path: str) -> dict:
+    def session_file(self, action: str, path: str, *, auto_request=None) -> dict:
         """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
         is still in step (`SERR <kind> <0|1> <reason>`).  Any line this exchange does not allow - an unknown or
@@ -2250,8 +2274,18 @@ class StrataEngine:
         that never ends is still ended."""
         if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
+        command = "SAVE" if action == "save" else "RESTORE"
+        if auto_request is not None:
+            if action != "restore" or not self.poly_auto_v1:
+                raise ValueError("the engine did not advertise Poly auto comparison")
+            ids, sampling = auto_request
+            points = self.checkpoint_key(ids, sampling)
+            if points and not points.startswith(" checkpoints="):
+                raise ValueError("invalid Poly checkpoint key")
+            positions = points.partition("=")[2] or "-"
+            command = f"AUTORESTORE {len(ids)} {','.join(str(int(t)) for t in ids)} {positions}"
         try:
-            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+            self.proc.stdin.write(f"{command} {path}\n")
             self.proc.stdin.flush()
         except OSError:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
@@ -2315,12 +2349,27 @@ class StrataEngine:
                 heard, allow = time.monotonic(), float(seconds)
                 continue
             if head == "FATAL":
+                # Device state is no longer usable. Do not race process exit by
+                # dispatching GEN or an idle SAVE to the same native instance.
+                self.ended = True
                 raise EngineDied(line[6:].strip() or "the engine ended during a session restore")
             if head == "SERR":
                 parts = line.rstrip("\r\n").split(" ", 3)
                 if len(parts) != 4 or parts[1] not in SessionRefused.STATUS or parts[2] not in ("0", "1"):
                     raise out_of_step(line)
                 raise SessionRefused(parts[1], parts[3].strip(), parts[2] == "1")
+            if head == "AUTOSKIP" and auto_request is not None:
+                if f == ["AUTOSKIP", "unsupported"]:
+                    return {"auto_skip": "unsupported"}
+                try:
+                    if len(f) != 3:
+                        raise ValueError
+                    live, candidate = count(f[1]), count(f[2])
+                    if not candidate <= live < len(ids):
+                        raise ValueError
+                except ValueError:
+                    raise out_of_step(line) from None
+                return {"auto_skip": "keep", "live": live, "candidate": candidate}
             if head == want:
                 try:
                     if len(f) != 4:
@@ -3557,6 +3606,7 @@ class Service:
             try:
                 with self.fifo:
                     if not stop.is_set():               # read to the end: the one token comes after the prompt
+                        self._auto_last = None
                         read = sum(t is not None for t in self.engine.generate(ids, 1, {}, stop))
             except Exception as e:                      # the next request starts a dead engine again (run())
                 print(f"[strata] warm start failed: {e}", flush=True)
@@ -3639,6 +3689,7 @@ class Service:
             debug = self.memory_debug or settings["memory_debug"]
             before = self.free_vram_mib() if debug else None
             print(f"[strata] switching the model: {old_name} -> {target['id']}", flush=True)
+            self._auto_last = None  # even a failed switch starts the old engine from scratch
             for old in (old_engine, old_vision):          # first: the two models do not fit in memory together
                 if old is not None and hasattr(old, "unload"):
                     old.unload()
@@ -3835,6 +3886,13 @@ class Service:
                         r = session_file(self, action, path, SessionRefused)
                     else:
                         r = self.engine.session_file(action, path)
+                    if action == "restore":
+                        # Only after success and while holding the FIFO. A refused RESTORE
+                        # leaves a pending idle save valid; a new live slot does not.
+                        self._auto_last = None
+                except EngineDied:
+                    self._auto_last = None
+                    raise
                 except SessionRefused as e:
                     body = error(e.status, str(e))
                     body[1]["error"]["kind"] = e.kind
@@ -3923,30 +3981,12 @@ class Service:
         except OSError:
             pass
 
-    def auto_save_session(self, ids, gen_ids, sampling, acquire=False) -> None:
-        """SAVE this finished conversation for later requests (never fails the request).
-
-        The file holds the whole session (prompt plus what was generated); it is indexed
-        under every turn-start prefix inside it, so a later prompt sharing any turn
-        boundary restores it and the engine reuses the matching prefix.  With acquire
-        (the shutdown trigger only) the FIFO is taken here with a timeout; the completion
-        hook calls with it already held, idle takes it non-blocking itself.  A retained
-        state newer than the engine's (an image or unrestored request ran after) only
-        wastes a file: the engine re-matches restores by tokens, so a stale hint costs a
-        re-read, never a wrong answer."""
-        full = list(ids) + list(gen_ids or [])
+    def auto_save_session(self, ids, gen_ids, sampling) -> None:
+        """SAVE and index the current solo conversation. Caller holds the FIFO, including
+        when claiming the pending turn: SAVE reads the engine, not a copy of these ids."""
         if not self.auto_cache_on() or len(ids) < self.slot_save_min_tokens:
             return
-        if acquire:
-            if not self.fifo.acquire(timeout=30):
-                self.auto_log("auto slot save skipped: engine busy at shutdown")
-                return
-            try:
-                self._auto_save_locked(full, ids, sampling)
-            finally:
-                self.fifo.release()
-        else:
-            self._auto_save_locked(full, ids, sampling)
+        self._auto_save_locked(list(ids) + list(gen_ids or []), ids, sampling)
 
     def _auto_save_locked(self, full, ids, sampling) -> None:
         store = self._auto_store()
@@ -4025,7 +4065,7 @@ class Service:
         self.auto_log(f"auto slot saved: {session} ({r.get('tokens')} tokens, "
                       f"{len(pairs)} prefixes)")
 
-    def auto_restore_session(self, ids, sampling) -> int:
+    def auto_restore_session(self, ids, sampling, *, cancel=None) -> int:
         """RESTORE the longest stored prefix of this prompt (0: none; never fails the request)."""
         if not self.auto_cache_on() or not ids or len(ids) < self.slot_save_min_tokens:
             return 0
@@ -4063,8 +4103,29 @@ class Service:
             self.auto_log(f"auto slot restore none: {why}")
             return 0
         session, meta = found
+        # A long prefix lookup can outlast the client. A canceled GEN should
+        # not displace live state just because its file was found.
+        if cancel is not None and cancel.is_set():
+            return 0
+        # Compare actual text prefixes before replacing a live Poly session.
+        # GENI transforms image placeholders into native identities later; keep
+        # its existing RESTORE path and never send the extension to old binaries.
+        compare = (getattr(self.engine, "poly_auto_v1", False) is True and
+                   not any((sampling or {}).get(k) for k in ("strata_img_keys", "strata_img_spans")) and
+                   "image_pad" not in (sampling or {}))
         try:
-            r = self.engine.session_file("restore", str(store / session))
+            if compare:
+                r = self.engine.session_file("restore", str(store / session), auto_request=(ids, sampling))
+                if r.get("auto_skip"):
+                    if r["auto_skip"] == "keep":
+                        self.auto_log(f"auto slot kept live state: {session} (live prefix {r['live']}, "
+                                      f"file prefix {r['candidate']}; no replacement)")
+                    else:
+                        self.auto_log(f"auto slot comparison skipped: {session} (unsupported; file kept)")
+                    return 0
+            else:
+                r = self.engine.session_file("restore", str(store / session))
+            self._auto_last = None
         except SessionRefused as e:
             # A RAM refusal is not about the file. Trust the protocol category, not
             # diagnostic wording; keep the text fallback for older engines.
@@ -4077,7 +4138,9 @@ class Service:
             auto_sessions.remove_pair(store, session)
             self._auto_index.invalidate()
             return 0
-        except (ValueError, EngineDied, EngineSilent, OSError) as e:
+        except (ValueError, EngineDied, OSError) as e:
+            if isinstance(e, EngineDied):
+                self._auto_last = None
             self.auto_log(f"auto slot restore skipped ({session}): {e}")
             return 0
         lengths = [length for length, _ in auto_sessions.entry_pairs(meta) if 0 < length <= len(ids)]
@@ -4085,14 +4148,9 @@ class Service:
         n = max((length for length, sha in auto_sessions.entry_pairs(meta)
                  if hashes.get(length) == sha and auto_sessions.images_match_prefix(
                      meta.get("image_spans"), (sampling or {}).get("strata_img_spans"), length)), default=0)
-        # Honest wording.  The engine's own ms covers its whole answer: the already-held
-        # short-circuit (session_file_held, engine 57d503b3) reads the file's head only
-        # (~860 KB for a 180K conversation) and answers in milliseconds, while a real
-        # mount moves the whole file (3.5 GB measured here: seconds).  One word
-        # "restored" for both made the RAM answer indistinguishable from a disk read in
-        # the console - and the short-circuit looked like it had never shipped.  500 ms
-        # separates the two cleanly.
-        if r["ms"] < 500:
+        # AUTORESTORE has an explicit no-replacement answer, so even a fast
+        # successful RESTORED is a real mount. Legacy engines have no such bit.
+        if not compare and r["ms"] < 500:
             self.auto_log(f"auto slot held by the engine: {session} ({r.get('tokens')} tokens, {n} candidate prefix, "
                           f"{r['ms']:.1f} ms, nothing read)")
         else:
@@ -4114,9 +4172,8 @@ class Service:
         if not self.fifo.acquire(blocking=False):
             return                                            # busy: stay armed, retry next period
         try:
-            ids, gen_ids, sampling = self._auto_last
-            self._auto_last = None                            # one flush per idle period
-            self.auto_save_session(ids, gen_ids, sampling)
+            if time.time() - getattr(self, "last_request_at", 0) >= self.slot_save_idle_seconds:
+                self._flush_auto_locked()
         finally:
             self.fifo.release()
 
@@ -4135,13 +4192,24 @@ class Service:
                     self.auto_log(f"auto slot idle flush: {e}")
         threading.Thread(target=loop, name="auto-slot-idle", daemon=True).start()
 
-    def auto_save_at_shutdown(self) -> None:
-        """Persist the last finished state on the way out (a crash between requests loses nothing saved)."""
+    def _flush_auto_locked(self) -> None:
         if not self.auto_cache_on() or self._auto_last is None or not self.loaded():
             return
         ids, gen_ids, sampling = self._auto_last
         self._auto_last = None
-        self.auto_save_session(ids, gen_ids, sampling, acquire=True)
+        self.auto_save_session(ids, gen_ids, sampling)
+
+    def auto_save_at_shutdown(self) -> None:
+        """An in-flight GEN or RESTORE can still replace the pending state while we wait."""
+        if not self.auto_cache_on():
+            return
+        if not self.fifo.acquire(timeout=30):
+            self.auto_log("auto slot save skipped: engine busy at shutdown")
+            return
+        try:
+            self._flush_auto_locked()
+        finally:
+            self.fifo.release()
 
     def apply_settings(self, settings: dict) -> None:
         """#37: a model's own settings (model_settings()), at the start and at every switch to it."""
@@ -4358,6 +4426,7 @@ class Service:
             print(f"[strata] the engine had stopped (exit code {code}); starting it again "
                   "(a minute or two) ...", flush=True)
         try:
+            self._auto_last = None
             self.engine.restart()
         except Exception:
             if vision_started:
@@ -4472,6 +4541,7 @@ class Service:
                     return "busy"
             if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
                 return "busy"
+            self._auto_last = None
             self.engine.unload()
             if self.vision is not None and hasattr(self.vision, "unload"):
                 self.vision.unload()
@@ -5382,6 +5452,7 @@ class Service:
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+        native_begin = native_end = 0                   # raw_ids range actually emitted by the final GEN
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         if emb:                                         # strata-poly finds the images' rows by their token
             sampling = {**(sampling or {}), "image_pad": self.embeddings.pad}
@@ -5436,9 +5507,6 @@ class Service:
                                    "reasoning_tokens": 0, "reasoning_recoveries": 0}
                     return
             with turn:
-                if not par:      # picture sessions restore too: the engine only reuses a prefix whose
-                                 # image keys match the request's (#2228), so a wrong picture re-reads, never lies
-                    self.auto_restore_session(ids, sampling)
                 try:
                     with self.status_lock:
                         if trace is not None:
@@ -5454,6 +5522,16 @@ class Service:
                     try:
                         if not par:
                             self.ensure_loaded()
+                            # A lazy/restarted binary may advertise a different
+                            # context or capability than during HTTP preparation.
+                            # Don't replace live KV for an impossible Poly GEN.
+                            if getattr(self.engine, "poly_auto_v1", False) is True:
+                                if not cancel.is_set() and 0 < max_new <= self.engine.max_context - len(ids):
+                                    self.auto_restore_session(ids, sampling, cancel=cancel)
+                            else:
+                                self.auto_restore_session(ids, sampling)
+                            if not self.loaded():  # don't repeat a fatal mount on the new process
+                                self.ensure_loaded()
                         elif not (self.loaded() and not self._vision_down()):
                             with self.fifo:
                                 self.ensure_loaded()
@@ -5479,8 +5557,19 @@ class Service:
                     for ev in opening:
                         yield "event", ev
                     while True:
+                        if not par and not n and cancel.is_set() and getattr(self.engine, "poly_auto_v1", False) is True:
+                            break   # no GEN or deferred-save invalidation for an already canceled Poly turn
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
+                        # Even a GEN that emits no token can replace or rewind native KV.
+                        # The completion hook arms a new idle save only for this turn.
+                        if not par:
+                            self._auto_last = None
+                        native_begin = native_end = len(raw_ids)
+                        native_tail = []
+                        capture_drain = not par and isinstance(self.engine, StrataEngine) and self.auto_cache_on()
+                        if capture_drain:
+                            self.engine._session_drain = []
                         gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, sampling, cancel)
                         recover_prompt = None
@@ -5506,6 +5595,7 @@ class Service:
                                 if t in self.stop_ids:
                                     if force and parser.state == "reasoning" and parser.buf == parser.think_end:
                                         opens = True    # #537: the held </think> was the end: the call opens there
+                                        native_tail.append(t)  # only relevant if there is no next GEN
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
@@ -5587,9 +5677,26 @@ class Service:
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
+                            # Capture BEFORE the server inserts forced tokens for a
+                            # possible next pass. Those only count once sent to GEN.
                             segment_done = getattr(self.engine, "last", None)
+                            valid = not nonfinite and finish != "error"
+                            if capture_drain:
+                                drained, self.engine._session_drain = self.engine._session_drain, None
+                                if drained is None:
+                                    valid = False
+                                else:
+                                    native_tail.extend(drained)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                                # STOP drains DONE without raising EngineNonFinite.
+                                valid = valid and segment_done.get("finish") not in ("error", "nonfinite")
+                                if capture_drain and segment_done.get("generated") is not None:
+                                    emitted_n = len(raw_ids) - native_begin + len(native_tail)
+                                    valid = (valid and segment_done["generated"] == emitted_n
+                                             and segment_done.get("prompt_tokens", len(prompt)) == len(prompt))
+                            if valid:
+                                native_end = len(raw_ids)
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -5750,11 +5857,18 @@ class Service:
                                 timings = request_timings(seen, n, last)
                                 self.last_timings = dict(timings, at=int(time.time())) if timings else None
                             self.last_request_at = time.time()
-                            if (not par and n > 0 and self.slot_save_auto
-                                    and self.slot_save_path):
-                                self._auto_last = (list(ids), list(raw_ids), dict(sampling or {}))
-                            if (self.slot_save_auto and self.slot_save_path and not par
-                                    and n > 0 and len(ids) >= self.slot_save_min_tokens):
+                            # A reasoning retry can replace system tokens, discard an EOS,
+                            # or produce no output after a previous pass succeeded. The
+                            # engine holds the last native prompt, not ids + all raw_ids.
+                            # Split at the original request length to retain the save floor.
+                            save_turn = (not par and native_end > native_begin and self.slot_save_auto
+                                         and self.slot_save_path and finish != "error")
+                            if save_turn:
+                                emitted = raw_ids[native_begin:native_end] + native_tail
+                                if prompt is not ids:
+                                    emitted = prompt[len(ids):] + emitted
+                                self._auto_last = (prompt[:len(ids)], emitted, dict(sampling or {}))
+                            if save_turn and len(ids) >= self.slot_save_min_tokens:
                                 # the request WAS save-sized: say out loud when a step skips the checkpoint -
                                 # every one of these reasons used to be silent, which made "no saves" a hunt
                                 why = (f"finish is {finish}" if finish in ("cancel", "disconnect", "error")
@@ -5763,15 +5877,14 @@ class Service:
                                 if why is not None:
                                     self.auto_log(f"auto slot save skipped: {why} "
                                                   f"({len(ids)} + {n} tokens; armed for the idle flush)")
-                            if (not par and n > 0
-                                    and finish not in ("cancel", "disconnect", "error")
+                            if (save_turn and finish not in ("cancel", "disconnect", "error")
                                     # every step of an agent's turn checkpoints, as before 7e38f74c: the tool's
                                     # answer arrives within seconds, before the idle flush of slot_save_idle_seconds
                                     # could ever come, and the next request then re-prefills everything past the
                                     # stale checkpoint - hundreds of thousands of tokens every step.  The write per
                                     # step is what buys "prompt cache: reused <almost all>" on the call after it.
                                     and (sampling or {}).get("strata_checkpoint") is not False):
-                                self.auto_save_session(ids, raw_ids, sampling)
+                                self.auto_save_session(*self._auto_last)
                             now = time.time()
                             el = now - st.get("started", now)
                             ft = st.get("first_token")
