@@ -16,6 +16,8 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 from __future__ import annotations
 
 import ast
+import hashlib
+import itertools
 import json
 import logging
 import os
@@ -24,6 +26,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
 import jinja2
@@ -36,6 +39,15 @@ LOGGER = logging.getLogger(__name__)
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
+
+
+# A strict template can reject an unsupported role via raise_exception or by indexing a role-to-header map.
+_ROLE_REFUSALS = (TemplateRequestError, jinja2.UndefinedError)
+
+
+def _refusal_key(exc):
+    # Compare like with like without retaining the request text in a cached decision.
+    return type(exc), hashlib.sha256(str(exc).encode()).digest()
 
 
 class ChatTemplate:
@@ -57,18 +69,234 @@ class ChatTemplate:
         # block that always renders
         source = re.sub(r"({%-?\s*)endgeneration(\s*-?%})", r"\1endif\2", self.source)
         self.template = env.from_string(re.sub(r"({%-?\s*)generation(\s*-?%})", r"\1if true\2", source))
+        # Exact source, not model name: overrides and updated GGUFs always take the generic path.
+        self._role_policy = {
+            "11ea52e156de38a458e6b7720ad45915d65b97d4ec979a09f55e3c9bd1b4d059": "native",  # MiMo MOPD
+            "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce": "leading",  # bundled Qwen
+        }.get(hashlib.sha256(self.source.encode()).hexdigest())
+        self._role_cache = lru_cache(maxsize=32)(self._probe_role_plan)
         self.caps = self._detect_caps()
+
+    @staticmethod
+    def _keep_turn(i, m, n):
+        # #843: remove completed empty assistant turns, but never the final message.
+        return (i == n - 1 or m.get("role") != "assistant" or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1"
+                or _text_of(m.get("content")).strip() or _has_image(m.get("content")) or m.get("tool_calls"))
+
+    def _may_adapt(self, messages):
+        return self._role_policy != "native" and any(i and m.get("role") == "system" for i, m in enumerate(messages))
+
+    def adapt_roles(self, messages, tools, add_generation_prompt=True, **kwargs):
+        if not self._may_adapt(messages):
+            return messages
+        active = [i for i, m in enumerate(messages) if self._keep_turn(i, m, len(messages))]
+        if self._role_policy == "leading":
+            # This template merges only text in the leading system run. Responses/Anthropic can also supply
+            # a normalized image: a non-initial system with one must start the user fallback, not the merge.
+            lead = next((j for j, i in enumerate(active)
+                         if messages[i].get("role") not in ("system", "developer")
+                         or (i and messages[i].get("role") == "system" and _has_image(messages[i].get("content")))),
+                        len(active))
+            fallback = [i for i in active[lead:] if messages[i].get("role") == "system"]
+        else:
+            # Cache structural bits only: never a prompt, tool name, or schema. Do not retain oversized histories.
+            # Unknown roles are left to Jinja's validation rather than masked by a compatibility rewrite.
+            roles = ("user", "assistant", "system", "tool", "developer")
+            shape = bytearray()
+            for i in active:
+                m = messages[i]
+                if m.get("role") not in roles:
+                    return messages
+                shape.append(roles.index(m["role"]) | (8 if m.get("tool_calls") else 0)
+                             | (16 if isinstance(m.get("content"), list) else 0)
+                             | (32 if m.get("reasoning_content") else 0))
+            options = tuple(sorted(kwargs.items()))
+            cacheable = (not tools and len(shape) <= 1024 and all(
+                k in ("bos_token", "eos_token", "enable_thinking", "preserve_thinking", "reasoning_effort") and
+                isinstance(v, (str, bool, int, type(None))) and (not isinstance(v, str) or len(v) <= 64)
+                for k, v in options))
+            probe = self._role_cache if cacheable else self._probe_role_plan
+            plan, refusal = probe(bytes(shape), add_generation_prompt, options, tools or None)
+            if plan:
+                # A custom template can branch on actual content, not just its role layout. Don't hide unrelated
+                # template errors or demote a request which was accepted when the synthetic history was refused.
+                try:
+                    actual = self.render_resolved(messages, tools, add_generation_prompt, **kwargs)
+                except _ROLE_REFUSALS as exc:
+                    if refusal != _refusal_key(exc):
+                        raise
+                else:
+                    if refusal is not None:
+                        return messages
+                    # A template may accept real content only (such as a "[context]" prefix). If the real
+                    # bodies are already visible in order, verify this is not a coincidence with boilerplate:
+                    # replacing the candidate bodies must change the emitted text. Never cache or log either.
+                    cursor = 0
+                    for i in active:
+                        body = _text_of(messages[i].get("content")).strip()
+                        pos = actual.find(body, cursor) if body else cursor
+                        if pos < 0:
+                            if len(plan) > 1:
+                                # Mixed outcome: one real system can already work even if another was dropped.
+                                mixed = self._mixed_fallback(messages, active, tools, add_generation_prompt,
+                                                             kwargs, actual, plan)
+                                if mixed is not None:
+                                    return mixed
+                            break
+                        cursor = pos + len(body)
+                    else:
+                        shadow = list(messages)
+                        for j in plan:
+                            i = active[j]
+                            shadow[i] = dict(shadow[i], content="strata" + uuid.uuid4().hex)
+                        try:
+                            if self.render_resolved(shadow, tools, add_generation_prompt, **kwargs) != actual:
+                                return messages
+                        except Exception:
+                            return messages      # native accepted the real history but refused the altered one
+            fallback = [active[j] for j in plan]
+        if not fallback:
+            return messages
+        out = list(messages)
+        for i in fallback:
+            out[i] = dict(out[i], role="user")
+        return out
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
-        # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
-        # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
-        messages = [m for i, m in enumerate(messages)
-                    if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
-                                                      and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        return self.render_resolved(self.adapt_roles(messages, tools, add_generation_prompt, **kwargs),
+                                    tools, add_generation_prompt, **kwargs)
+
+    def render_resolved(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        messages = [m for i, m in enumerate(messages) if self._keep_turn(i, m, len(messages))]
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
+
+    @staticmethod
+    def _marker_order(order, n):
+        """Message indices emitted, and indices that were duplicated or crossed another message."""
+        seen, bad = set(), set()
+        high = -1
+        for i in order:
+            if i <= high:
+                bad.add(i)
+            seen.add(i)
+            high = max(high, i)
+        low = n
+        for i in reversed(order):
+            if i >= low:
+                bad.add(i)
+            low = min(low, i)
+        return seen, bad
+
+    def _mixed_fallback(self, messages, active, tools, generation, kwargs, actual, plan):
+        """Narrow a multi-role fallback only if a transparent trace proves which real turns were native."""
+        stem = "strata" + uuid.uuid4().hex + "t"
+        matcher = re.compile(stem + r"([0-9]{1,10})z", re.ASCII | re.IGNORECASE)
+        shadow = list(messages)
+        for j, i in enumerate(active):
+            content = messages[i].get("content")
+            mark = f"{stem}{j}z"
+            if isinstance(content, str):
+                content = content + mark
+            elif isinstance(content, list):
+                # Leave image parts and all non-text fields intact.
+                k = next((k for k, p in enumerate(content) if isinstance(p, dict) and
+                          isinstance(p.get("text"), str)), None)
+                if k is None:
+                    continue
+                content = [*content[:k], dict(content[k], text=content[k]["text"] + mark), *content[k + 1:]]
+            else:
+                continue
+            shadow[i] = dict(messages[i], content=content)
+        try:
+            trace = self.render_resolved(shadow, tools, generation, **kwargs)
+        except Exception:
+            return None                    # An instrumented message, not the original request, was rejected.
+        if matcher.sub("", trace) != actual:
+            return None
+        order = [int(x) for x in matcher.findall(trace)]
+        seen, bad = self._marker_order(order, len(active))
+        if len(order) != len(seen):
+            # A second header copy is not a reason to rewrite an otherwise intact, ordered native turn.
+            remaining = iter(order)
+            if all(j in remaining for j in sorted(seen)):
+                bad.clear()
+        partial = [active[j] for j in plan if j not in seen or j in bad]
+        if len(partial) == len(plan):
+            return None
+        if not partial:
+            return messages
+        trial = list(messages)
+        for i in partial:
+            trial[i] = dict(trial[i], role="user")
+        try:
+            self.render_resolved(trial, tools, generation, **kwargs)
+        except Exception:
+            return None                 # This mixed layout is not a valid alternative.
+        return trial
+
+    def _probe_role_plan(self, shape, generation, options, tools):
+        """Check the actual role layout (including trailing, consecutive and tool turns) with synthetic bodies.
+        Do not rewrite a supported turn just because a *different* arrangement would be illegal. Unknown templates
+        own their role grammar. If neither native nor an in-place fallback works, let the real request report why.
+        """
+        roles = ("user", "assistant", "system", "tool", "developer")
+        messages = []
+        stem = "strata" + uuid.uuid4().hex + "t"   # a real tool definition cannot impersonate an ordering marker
+        matcher = re.compile(stem + r"([0-9]{1,10})z")
+        for i, flags in enumerate(shape):
+            marker = f"{stem}{i}z"
+            m = {"role": roles[flags & 7], "content": [{"type": "text", "text": marker}] if flags & 16 else marker}
+            if flags & 8:
+                m["tool_calls"] = [{"id": "probe", "function": {"name": "probe", "arguments": {}}}]
+            if flags & 32:
+                m["reasoning_content"] = "probe"
+            if m["role"] == "tool":
+                m["tool_call_id"] = "probe"
+            messages.append(m)
+        late = tuple(i for i, m in enumerate(messages) if i and m["role"] == "system")
+        if not late:
+            return (), None
+        refusal = None
+
+        def inspect(indices):
+            nonlocal refusal
+            trial = list(messages)
+            for i in indices:
+                trial[i] = dict(trial[i], role="user")
+            try:
+                raw = self.template.render(messages=trial, tools=tools, add_generation_prompt=generation,
+                                           **dict(options))
+            except _ROLE_REFUSALS as exc:
+                if not indices:
+                    refusal = _refusal_key(exc)
+                return None
+            # Detect omission, duplication and reordering in one pass. Non-system markers omitted by both roles
+            # (e.g. a template that doesn't emit the first instruction) are not themselves a reason to remap.
+            order = [int(x) for x in matcher.findall(raw.casefold()) if int(x) < len(trial)]
+            seen, bad = self._marker_order(order, len(trial))
+            return tuple(i for i in late if i not in seen or i in bad), seen
+
+        try:
+            native = inspect(())
+            bad, seen = (late, set()) if native is None else native
+            if not bad:
+                return (), None
+            # A displaced system can also make an otherwise native neighbour appear displaced. Try the smallest
+            # repair first; bound speculative work instead of searching exponentially on long histories.
+            if len(bad) <= 3:
+                plans = itertools.chain.from_iterable(itertools.combinations(bad, n) for n in range(1, len(bad) + 1))
+            else:
+                first = next((i for i, m in enumerate(messages) if m["role"] not in ("system", "developer")), len(shape))
+                plans = ((bad[-1],), (bad[0],), tuple(i for i in bad if i > first), bad)
+            for plan in dict.fromkeys(plans):
+                if plan and (result := inspect(plan)) is not None and not result[0] and seen <= result[1]:
+                    return plan, refusal
+        except Exception:
+            # A discovery failure is not a request error. Never log exception strings here (tools may be private).
+            pass
+        return (), None
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and PolyStrata's tool-call format.
@@ -441,14 +669,6 @@ def _env_to_user(messages: list[dict]) -> list[dict]:
     return messages
 
 
-def _late_system_to_user(messages: list[dict]) -> list[dict]:
-    """The chat template takes a system message only at the start ("System message must be at the beginning").
-    Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
-    turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
-    merging them into the first one would change the prompt's start and cost the conversation cache every turn."""
-    return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
-
-
 def _object_list(value, name: str) -> list[dict]:
     """#460: a request's "messages" (or a message's "tool_calls") as a list of objects.  Some clients send the array
     double-encoded, as a JSON string, which used to be iterated character by character and crashed on m.get: such a
@@ -609,7 +829,7 @@ def openai_to_messages(req: dict, call_format: str | None = None) -> tuple[list[
     # #25: earlier turns keep their thinking (Qwen3.6's template), as llama.cpp's --chat-template-kwargs passes it
     if isinstance(ctk.get("preserve_thinking"), bool):
         kwargs["preserve_thinking"] = ctk["preserve_thinking"]
-    return _answers_in_call_order(_env_to_user(_late_system_to_user(messages))), tools, kwargs
+    return _answers_in_call_order(messages), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
@@ -715,7 +935,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
         kwargs.update(effort_kwargs(effort, call_format))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"], call_format))
-    return _answers_in_call_order(_env_to_user(_late_system_to_user(messages))), tools, kwargs
+    return _answers_in_call_order(messages), tools, kwargs
 
 
 # ------------------------------------------------------------------------------------------------ output parser

@@ -63,6 +63,7 @@ using strata::poly::Engine;
 using strata::poly::Guesses;
 using strata::poly::KvFmt;
 using strata::poly::Options;
+using strata::poly::SessionFile;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -408,7 +409,8 @@ struct Session {
     Result generate(const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad,
                     const std::vector<int64_t>& checkpoints,
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
-                    OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr) {
+                    OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr, bool milestone = false,
+                    const std::vector<int64_t>* retain = nullptr) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -443,7 +445,7 @@ struct Session {
             const int64_t most = between ? (int64_t) piece_calls * engine.max_rows() : INT64_MAX;
             const int64_t room = std::min<int64_t>({n - 1 - i, text ? engine.max_read() : engine.max_rows(), most});
             const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
-            kept.before(i, last);
+            kept.before(i, last, milestone ? retain : nullptr);
             if (text && !last) {
                 kept.inside(i, m, due);
                 marks.clear();
@@ -481,7 +483,7 @@ struct Session {
             }
         }
         engine.end_read();
-        kept.prompt_was(n);
+        kept.prompt_was(n, milestone && std::strcmp(r.finish, "cancel") != 0, retain);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
 
@@ -623,13 +625,15 @@ struct Session {
 // the key image_pad, the token whose runs in the ids are the pictures' places. `checkpoints` holds semantic chat
 // boundary positions, as token-prefix lengths, supplied by the server after rendering the template.
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, std::vector<int64_t>& checkpoints,
-               std::string& pictures, std::vector<int32_t>& ids) {
+               std::string& pictures, std::vector<int32_t>& ids, bool& milestone, std::vector<int64_t>& retain) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     if (max_new < 1) return false;
     pad = -1;
     checkpoints.clear();
+    retain.clear();
+    milestone = false;
     for (;;) {   // key=value tokens, then the file and the ids
         while (*p == ' ') ++p;
         const char* start = p;
@@ -652,13 +656,15 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "penalty_present") s.penalty_present = std::strtof(v, nullptr);
         else if (key == "seed") s.seed = std::strtoull(v, nullptr, 10);
         else if (key == "image_pad") pad = (int32_t) std::atoi(v);
-        else if (key == "checkpoints") {
+        else if (key == "milestone") milestone = std::string_view(v) == "1";
+        else if (key == "checkpoints" || key == "retain") {
+            auto& points = key == "retain" ? retain : checkpoints;
             const char* q = v;
             while (*q != '\0') {
                 char* end = nullptr;
                 const long long at = std::strtoll(q, &end, 10);
                 if (end == q || at < 1) return false;
-                checkpoints.push_back(at);
+                points.push_back(at);
                 if (*end == '\0') break;
                 if (*end != ',') return false;
                 q = end + 1;
@@ -700,9 +706,9 @@ int serve(Session& ss, const Options& o) {
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 (long long) engine.vram_free_mib(), o.no_disk ? 0 : 1, (int) slots.size());
     if (!ss.flags.o.session_dir.empty())
-        std::printf("INFO session_dir=%s session_max_mib=%lld\n", ss.flags.o.session_dir.string().c_str(),
+        std::printf("INFO session_dir=%s session_max_mib=%lld\n", SessionFile::to_utf8(ss.flags.o.session_dir).c_str(),
                     (long long) ss.flags.o.session_max_mib);
-    std::printf("READY %d stop\n", engine.max_context());
+    std::printf("READY %d stop poly_auto_v1 poly_milestones=%d\n", engine.max_context(), ss.flags.o.checkpoints);
     std::fflush(stdout);
 
     static Lines lines;   // its thread may still be in a read when this function returns
@@ -827,20 +833,29 @@ int serve(Session& ss, const Options& o) {
         // write whole sessions to their store and come back with them.  The answers' shapes and refusal words
         // are the Qwen engine's (src/program/generate.cpp): the server reads the lines without caring which
         // engine speaks them, and the same store gives it both.
-        if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
-            const bool want = line.rfind("SAVE ", 0) == 0;
-            std::string path = line.substr(want ? 5 : 8);
-            const std::string::size_type at = path.find_first_not_of(' ');
-            if (at == std::string::npos) path.clear();
-            else {
-                const std::string::size_type sp = path.find(' ', at);
-                path = path.substr(at, (sp == std::string::npos ? path.size() : sp) - at);
+        const bool compare = line.rfind("AUTORESTORE ", 0) == 0;
+        const bool prompt_only = line.rfind("AUTOSAVE ", 0) == 0;
+        if (compare || prompt_only || line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+            const bool want = prompt_only || line.rfind("SAVE ", 0) == 0;
+            strata::poly::AutoRestore query;
+            size_t start = prompt_only ? 9 : want ? 5 : 8;
+            std::string path;
+            try {
+                if (!compare || query.parse(line, engine.max_context(), start, engine.n_vocab()))
+                    path = SessionFile::path_argument(line, start);
+            } catch (const std::bad_alloc&) {
+                std::printf("SERR memory 0 cannot allocate session command\n");
+                std::fflush(stdout);
+                continue;
             }
             const auto refuse = [](const char* kind, bool published, const std::string& reason) {
                 std::printf("SERR %s %c %s\n", kind, published ? '1' : '0', reason.c_str());
             };
             // what the Qwen engine refuses on its own flags, with its own words
-            if (o.batch > 0) {
+            if (compare && (o.batch > 0 || !o.layer_split.empty() || path.empty())) {
+                // A protocol/feature mismatch says nothing about the file.
+                std::printf("AUTOSKIP unsupported\n");
+            } else if (o.batch > 0) {
                 refuse("invalid", false, "session files do not support --batch (parallel requests)");
             } else if (!o.layer_split.empty()) {
                 refuse("invalid", false, "session files do not support --layer-split");
@@ -850,16 +865,16 @@ int serve(Session& ss, const Options& o) {
                 bool published = false;
                 size_t bytes = 0;
                 try {
-                    const std::filesystem::path p(path);
+                    const auto p = SessionFile::from_utf8(path);
                     const std::filesystem::path dir = p.parent_path();
-                    const std::string name = p.filename().string();
+                    const std::string name = SessionFile::to_utf8(p.filename());
                     const std::filesystem::path home = dir.empty() ? std::filesystem::path(".") : dir;
                     if (name.empty()) {   // a path without a file name is not a file: no save
                         refuse("invalid", false, "missing path");
                     } else {
                         std::error_code ec;
                         const auto fs = std::filesystem::space(home, ec);
-                        const size_t need = ss.kept.save_bytes();
+                        const size_t need = ss.kept.save_bytes(prompt_only);
                         if (!ec && fs.available < (uint64_t) need + ((uint64_t) ss.flags.min_save_free_mib << 20)) {
                             std::fprintf(stderr, "strata-poly: the file needs %zu MiB, %lld of the disk besides; %s "
                                                  "has %llu MiB free\n",
@@ -880,7 +895,7 @@ int serve(Session& ss, const Options& o) {
                                                                              (unsigned long long) total);
                                                                  std::fflush(stdout);
                                                              },
-                                                             bytes, published, &flaw, &written_marks);
+                                                             bytes, published, &flaw, &written_marks, prompt_only);
                             if (out == strata::poly::Conversations<Engine>::SOut::empty) {
                                 refuse("invalid", false, "no complete session to save");
                             } else if (out == strata::poly::Conversations<Engine>::SOut::checkpoint) {
@@ -902,7 +917,7 @@ int serve(Session& ss, const Options& o) {
                                 std::printf("INFO session_checkpoints=");
                                 for (size_t i = 0; i < written_marks.size(); ++i)
                                     std::printf("%s%lld", i ? "," : "", (long long) written_marks[i]);
-                                std::printf("\nSAVED %lld %zu %.1f\n", (long long) ss.kept.seq().size(), bytes,
+                                std::printf("\nSAVED %lld %zu %.1f\n", (long long) ss.kept.save_depth(prompt_only), bytes,
                                             ms_since(t0));
                             }
                         }
@@ -919,35 +934,38 @@ int serve(Session& ss, const Options& o) {
                 // next prefill seconds of rewarming, which is what reads as a slow prompt.  The peek touches
                 // the file's head only; any doubt falls through to the sideload, which reports refusals
                 // exactly as it always did.
-                {
-                    int64_t held_tokens = 0;
-                    size_t held_bytes = 0;
-                    const Clock::time_point t_hold = Clock::now();
-                    if (ss.kept.holds_file(path, held_tokens, held_bytes)) {
-                        std::fprintf(stderr, "strata-poly: session restore %s: the live session already holds it "
-                                             "(%lld tokens), nothing read\n",
-                                     path.c_str(), (long long) held_tokens);
-                        std::printf("RESTORED %lld %zu %.1f\n", (long long) held_tokens, held_bytes,
-                                    ms_since(t_hold));
-                        std::fflush(stdout);
-                        continue;
-                    }
-                }
                 bool touched = false;   // the engine's writes began: the answer to all failures after is fatal
                 int64_t tokens = 0;
                 size_t bytes = 0;
                 std::string err;
                 try {
                     std::error_code ec;
-                    const uint64_t file_bytes = std::filesystem::file_size(std::filesystem::path(path), ec);
+                    const auto source = SessionFile::from_utf8(path);
+                    {
+                        int64_t held_tokens = 0;
+                        size_t held_bytes = 0;
+                        const Clock::time_point t_hold = Clock::now();
+                        if (!compare && ss.kept.holds_file(source, held_tokens, held_bytes)) {
+                            std::fprintf(stderr, "strata-poly: session restore %s: the live session already holds it "
+                                                 "(%lld tokens), nothing read\n",
+                                         path.c_str(), (long long) held_tokens);
+                            std::printf("RESTORED %lld %zu %.1f\n", (long long) held_tokens, held_bytes,
+                                        ms_since(t_hold));
+                            std::fflush(stdout);
+                            continue;
+                        }
+                    }
+                    const uint64_t file_bytes = std::filesystem::file_size(source, ec);
                     const Clock::time_point t0 = Clock::now();
                     std::printf("SWAIT read %lld\n",
                                 (long long) session_phase_limit_s(ec ? 0 : file_bytes));
                     std::fflush(stdout);
                     strata::poly::Conversations<Engine>::SLoad in =
-                        ss.kept.sideload(std::filesystem::path(path), ss.flags.min_free_mib, err, tokens, bytes,
-                                         touched);
-                    if (in != strata::poly::Conversations<Engine>::SLoad::ok) {
+                        ss.kept.sideload(source, ss.flags.min_free_mib, err, tokens, bytes,
+                                         touched, compare ? &query : nullptr);
+                    if (in == Conversations<Engine>::SLoad::keep_live) {
+                        std::printf("AUTOSKIP %lld %lld\n", (long long) query.live, (long long) query.candidate);
+                    } else if (in != strata::poly::Conversations<Engine>::SLoad::ok) {
                         if (touched) {
                             std::printf("FATAL restoring the session file failed after the device state was "
                                         "changed: %s\n", err.c_str());
@@ -1069,7 +1087,9 @@ int serve(Session& ss, const Options& o) {
             std::fflush(stdout);
             continue;
         }
-        if (!parse_gen(line, max_new, s, pad, checkpoints, file, ids)) {
+        bool milestone = false;
+        std::vector<int64_t> retain;
+        if (!parse_gen(line, max_new, s, pad, checkpoints, file, ids, milestone, retain)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -1187,7 +1207,7 @@ int serve(Session& ss, const Options& o) {
                     }
                     std::fflush(stdout);
                 },
-                slots.empty() ? nullptr : &between);
+                slots.empty() ? nullptr : &between, milestone, &retain);
 #ifdef STRATA_POLY_CUDA_PROFILER
             capture.stop();
 #endif

@@ -3,7 +3,7 @@
 
 Run only on a prepared machine, after stopping other model workloads yourself::
 
-    python tools/ds4_prefill_diagnose.py --config strata-example.json --out NEW_DIR
+    python tools/ds4_prefill_ram_diagnose.py --config strata-example.json --out NEW_DIR
 
 The directory must not exist. Three repeated, interleaved pairs use the same token
 arrays. GEN 1 emits a token without feeding it back; DONE verifies actual reuse.
@@ -34,6 +34,34 @@ ROOT = Path(__file__).resolve().parents[1]
 
 RAM_COPY = re.compile(r"^ds4: (\d+) of the CPU lane's (\d+) experts copied into RAM\b")
 CPU_LANE = re.compile(r"^ds4: \d+ routed experts on the CPU lane ")
+
+
+def ram_engine_options(args, env):
+    """Replace inherited options; keep the engine's RAM/commit guard in force."""
+    overridden = {"--mmap-experts", "--dspark"}
+    clean_args = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in overridden:
+            if i + 1 == len(args) or args[i + 1].startswith("--"):
+                raise ValueError(f"{arg} is missing its value")
+            i += 2
+        elif any(arg.startswith(key + "=") for key in overridden):
+            i += 1
+        else:
+            clean_args.append(arg)
+            i += 1
+    # "off" disables speculative decoding but still loads the draft weights.
+    clean_args.extend(["--mmap-experts", "off", "--dspark", "none"])
+    if "--no-expert-cache" not in clean_args:
+        clean_args.append("--no-expert-cache")
+    clean_env = {k: v for k, v in env.items()
+                 if k.upper() not in ("DS4_COPY_GB", "DS4_BORROW")}
+    # Otherwise prefill may borrow GPU-only expert slots and reload their
+    # weights from disk, even after a complete copy of the CPU lane.
+    clean_env["DS4_BORROW"] = "0"
+    return clean_args, clean_env
 
 
 def require_full_ram_copy(lines):
@@ -169,6 +197,39 @@ def tail_pass(result, mode, prefix_len, tail_len):
             "scope": "engine flow-pass wall time; excludes work outside that pass", "tokens": tail_len}
 
 
+def require_ram_flow(diag, start, end, mark, *, require_feed, require_no_yoco_skip):
+    """Absence of the expected long-prompt evidence is not evidence of zero I/O."""
+    cuts = [start, end] if mark is None else [start, mark, end]
+    spans = [(a, b - a) for a, b in zip(cuts, cuts[1:])]
+    expected = [n for _, n in spans]
+    chunks = diag["forward_chunks"]
+    streams = diag["prompt_stream"]
+    if [c["tokens"] for c in chunks] != expected or [s["tokens"] for s in streams] != expected:
+        raise RuntimeError(f"Expected single-device flow for passes {expected}; missing or mismatched chunk/stream diagnostics")
+    if len({s["device"] for s in streams}) != 1 or any(s["ram_blocks"] <= 0 for s in streams):
+        raise RuntimeError("Expected expert-flow work from RAM on one GPU per pass; measurement refused")
+    if require_no_yoco_skip and any(c["skip_rows"] for c in chunks):
+        raise RuntimeError("YOCO skip was observed despite --yoco-off; measurement refused")
+    feeds = diag["feeds"]
+    if require_feed or feeds:
+        if ([(f["pos"], f["tokens"]) for f in feeds] != spans
+                or not all(f["ok"] and f["took"] == f["tokens"] and f["final"] == (i == len(spans)-1)
+                           for i, f in enumerate(feeds))):
+            raise RuntimeError("Missing or incomplete DS4_PREFILL_DIAG feeds, or wrong pass boundaries; measurement refused")
+    if require_feed:
+        for p, chunk, stream in zip(diag["passes"], chunks, streams):
+            copies = p["flow_h2d_by_chunk"]
+            totals = p["flow_h2d_totals"]
+            device = stream["device"]
+            if ([(c["device"], c["chunk"]) for c in copies] != [(device, i) for i in range(chunk["chunks"])]
+                    or len(totals) != 1 or totals[0]["device"] != device
+                    or totals[0]["blocks"] != stream["streamed_blocks"]
+                    or totals[0]["blocks"] != sum(c["blocks"] for c in copies)
+                    or totals[0]["blocks"] != totals[0]["unique_pairs"] + totals[0]["repeated_pairs"]
+                    or sum(c["h2d_bytes"] for c in copies) <= 0):
+                raise RuntimeError("Missing or inconsistent DS4_PREFILL_DIAG H2D counters; measurement refused")
+
+
 class Engine:
     def __init__(self, cmd, cwd, env, stderr, timeout):
         self.timeout = timeout
@@ -212,6 +273,11 @@ class Engine:
             lines.append(line)
             if CPU_LANE.match(line):
                 count, total = require_full_ram_copy(lines)
+                placement = next((re.search(r"\bcpu_experts=(\d+) ram_experts=(\d+)\b", x)
+                                  for x in self.ready_lines
+                                  if x.startswith("INFO ") and "cpu_experts=" in x), None)
+                if placement and tuple(map(int, placement.groups())) != (total, count):
+                    raise RuntimeError("Engine INFO and startup RAM placement disagree; measurement refused")
                 print(f"Verified: {count} of {total} CPU-lane experts copied into RAM.", flush=True)
                 return
 
@@ -231,7 +297,8 @@ class Engine:
             if line.startswith(prefix):
                 return result
 
-    def request(self, ids, expected_reuse, mark=None):
+    def request(self, ids, expected_reuse, mark=None, *, require_flow=False,
+                require_feed=False, require_no_yoco_skip=False):
         start = time.monotonic()
         mark_arg = f"marks={mark} " if mark is not None else ""
         self.proc.stdin.write("GEN 1 spec=0 " + mark_arg + ",".join(map(str, ids)) + "\n")
@@ -261,10 +328,15 @@ class Engine:
         if len(raw_streams) != len(done["diagnostics"]["prompt_stream"]):
             raise RuntimeError("An expert-stream diagnostic was not recognized; measurement refused")
         for stream in done["diagnostics"]["prompt_stream"]:
-            if stream["file_blocks"]:
+            if any(stream[k] for k in ("file_blocks", "file_gb", "direct_read_gb", "page_cache_read_gb")):
                 raise RuntimeError(f"Expert reads from files during prefill: {stream['file_blocks']} blocks; measurement invalid")
+        if any("the prompt path's room handed back:" in line for line in diag):
+            raise RuntimeError("The engine borrowed expert VRAM and reloaded its slots; measurement invalid")
         if done["prompt_tokens"] != len(ids) or done["reused"] != expected_reuse or done["generated"] != 1:
             raise RuntimeError(f"Invalid test state: {done}")
+        if require_flow:
+            require_ram_flow(done["diagnostics"], expected_reuse, len(ids), mark,
+                             require_feed=require_feed, require_no_yoco_skip=require_no_yoco_skip)
         return done
 
     def close(self):
@@ -306,7 +378,7 @@ def main(argv=None):
     ap.add_argument("--chunk-log", action="store_true", help="compatibility flag: chunk logging is enabled by default")
     ap.add_argument("--yoco-off", action="store_true", help="diagnostic arm: set DS4_YOCO=0")
     ap.add_argument("--spec-prefetch-off", action="store_true", help="diagnostic arm: set DS4_SPEC_Q=2")
-    ap.add_argument("--no-expert-cache", action="store_true", help="diagnostic arm: disable expert cache")
+    ap.add_argument("--no-expert-cache", action="store_true", help="compatibility flag: expert swaps are always disabled here")
     ap.add_argument("--profile", action="store_true", help="enable DS4_PROF; timing may be distorted")
     ap.add_argument("--trace", action="store_true", help="record DS4_TRACE; timing may be distorted")
     ap.add_argument("--engine-diag", action="store_true", help="enable optional DS4_PREFILL_DIAG in a compatible engine")
@@ -317,18 +389,14 @@ def main(argv=None):
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
     if a.exe:
         cfg["exe"] = str(Path(a.exe).resolve())
-    args = list(cfg["args"])
-    if "--mmap-experts" in args:
-        index = args.index("--mmap-experts")
-        if index + 1 >= len(args):
-            ap.error("--mmap-experts is missing its value")
-        args[index + 1] = "off"
-    else:
-        args.extend(["--mmap-experts", "off"])
+    env = os.environ.copy()
+    env.update({str(k): str(v) for k, v in cfg.get("env", {}).items()})
+    try:
+        args, env = ram_engine_options(cfg["args"], env)
+    except ValueError as exc:
+        ap.error(str(exc))
     if "--parallel" in args and int(args[args.index("--parallel") + 1]) != 1:
         ap.error("this diagnostic requires a single engine conversation")
-    if a.no_expert_cache and "--no-expert-cache" not in args:
-        args.append("--no-expert-cache")
     tok = Tokenizer.from_dir(cfg["tokenizer"])
     prefix, tails = build_inputs(tok, a.prefix_tokens, a.tail_tokens)
     # A reset prompt with a different first token forces the next prompt to start fresh.
@@ -355,11 +423,6 @@ def main(argv=None):
             args.extend(["--expert-profile", str(profile_copy)])
         else:
             args[profile_index] = str(profile_copy)
-    env = os.environ.copy()
-    env.update({str(k): str(v) for k, v in cfg.get("env", {}).items()})
-    # Bypass the engine's RAM-margin cap only for this process. The arena itself
-    # never exceeds the actual expert set; verify the result before benchmarking.
-    env["DS4_COPY_GB"] = "200"
     lib_dirs = cfg.get("lib_dirs", [])
     if lib_dirs:
         env["PATH"] = os.pathsep.join(map(str, lib_dirs)) + os.pathsep + env.get("PATH", "")
@@ -380,6 +443,7 @@ def main(argv=None):
     with open(cfg["exe"], "rb") as binary:
         exe_sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
     metadata = {"command": cmd, "cwd": cfg.get("cwd"), "prefix_tokens": len(prefix),
+                "mode": "ram-only; dspark not loaded; no expert swaps or VRAM borrowing",
                 "exe_sha256": exe_sha256,
                 "prefix_sha256": ids_hash(prefix), "tails": {k: {"tokens": len(v), "sha256": ids_hash(v)} for k, v in tails.items()},
                 "initial_profile_source": str(profile_source) if profile_source else None,
@@ -394,16 +458,17 @@ def main(argv=None):
             engine = Engine(cmd, cfg.get("cwd"), env, stderr, a.timeout)
             (out / "ready.txt").write_text("\n".join(engine.ready_lines) + "\n", encoding="utf-8")
             engine.require_ram()
-            warmup = engine.request(prefix[:min(len(prefix), 1024)], 0)
+            flow = dict(require_flow=True, require_feed=a.engine_diag, require_no_yoco_skip=a.yoco_off)
+            warmup = engine.request(prefix[:min(len(prefix), 1024)], 0, **flow)
             (out / "warmup.json").write_text(json.dumps(warmup, indent=2), encoding="utf-8")
             for rnd, kind, mode, a_ids, b_ids in cases(prefix, tails, a.rounds, a.skip_fresh_full):
                 engine.request([marker], 0)
                 if mode == "continued":
-                    engine.request(a_ids, 0)
+                    engine.request(a_ids, 0, **flow)
                     ids, expected = a_ids + b_ids, len(a_ids)
                 elif mode in ("fresh_full", "fresh_full_split"): ids, expected = a_ids + b_ids, 0
                 else: ids, expected = b_ids, 0
-                result = engine.request(ids, expected, mark=len(a_ids)) if mode == "fresh_full_split" else engine.request(ids, expected)
+                result = engine.request(ids, expected, mark=len(a_ids) if mode == "fresh_full_split" else None, **flow)
                 result.update(round=rnd, content=kind, mode=mode)
                 result["tail_pass"] = tail_pass(result, mode, len(a_ids), len(b_ids))
                 records.write(json.dumps(result) + "\n")
@@ -412,8 +477,6 @@ def main(argv=None):
         finally:
             if engine is not None: engine.close()
     rows = [json.loads(x) for x in (out / "requests.jsonl").read_text(encoding="utf-8").splitlines()]
-    if a.engine_diag and not any(r["diagnostics"]["feeds"] for r in rows):
-        print("WARNING: engine did not emit DS4_PREFILL_DIAG feed records; this executable may lack instrumentation.", flush=True)
     summary = {}
     for kind in tails:
         for mode in ("fresh_tail", "continued", "fresh_full", "fresh_full_split"):

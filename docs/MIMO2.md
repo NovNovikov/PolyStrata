@@ -36,6 +36,42 @@ the 108 GB of routed experts live in system RAM and the card's expert cache keep
 `tools/strata_tokenizer.py` from shard 1; its pre-tokenizer is `qwen2`). Tool calls are the template's XML form
 (`<tool_call><function=name><parameter=p>value`), which the server's `function` call format parses.
 
+Mid-conversation system instructions keep their native MiMo system turns, including consecutive ones. The server
+recognizes the exact MiMo template by its text, not the model name. For the bundled Qwen template it keeps
+consecutive leading text-only system messages and maps later ones to user in place. For other templates it checks the
+request's role sequence, tools and rendering mode: it tries an in-place user fallback if a system turn is
+refused, missing or out of order. Such probes are bounded, not a proof of arbitrary custom Jinja behavior.
+This does not move instructions to the start of the conversation. After upgrading, old cached
+tokens can still match up to the first changed role, but the suffix rendered with the old user role must be
+prefilled again. Assistant checkpoint locations are still verified against the actual prompt tokens.
+
+## Conversation checkpoints
+
+A matching server and `strata-poly` keep the end of the initial system/developer block, the
+end of the latest historical assistant turn, and the end of each fifth such turn as a stable
+milestone. The preceding milestone overlaps for three turns: turns 10–12 retain E5 and E10,
+turn 13 drops E5; E10 stays through turns 15–17. At turn 10, E10 is also the latest, so it
+occupies one slot, not two. Leading instructions are one block; a system inserted later is
+not a new root. A position is used only if its rendered tokens are an exact prefix of this
+request. Invisible empty assistant messages do not advance the count.
+
+The full overlap needs `--prompt-cache 5` or more (default 6): up to four semantic positions
+plus the mandatory pre-last-prompt-token state for logits. Explicitly smaller caps are never
+raised: the prompt-end slot is reserved first, then latest, root, current milestone and previous
+milestone, in that order. At cap 4 the old milestone gives way when all four would be distinct;
+at 0 the prompt cache remains off. A manual SAVE can additionally capture the live sequence end.
+Automatic saves and parks for a completed milestone prompt stop at that real prompt-end
+checkpoint; they do not manufacture a checkpoint for the generated suffix. A one-shot
+(`strata_checkpoint: false`) can retain matching history marks for the next regular request
+without creating missing ones or re-reading the prefix. Its deferred server autosave contains
+the prompt-end only. When two files match, the server prefers the prefix actually reachable
+with this request's required marks, not just the longest token hash. This does not truncate
+the live engine or a manual SAVE. The automatic index lists the positions actually written.
+Cap negotiation does not change RAM floors or either disk quota. Legacy binaries retain their
+old checkpoint policy. Existing files remain readable. On migration or an edited prefix, an
+absent required checkpoint must be rebuilt starting from a real earlier state, sometimes from
+zero; a matching prefix in a different conversation is not a guarantee of an available state.
+
 ## What was checked before the first run
 
 `poly_mimo2_attn_test` compares both new kernels against a separate scalar double reference: the split and the
@@ -136,26 +172,38 @@ the resume point and requested anchors, not every historical state in a long
 chain. Other positions stay indexed on disk. A shorter context can still
 reuse a fitting branch of a larger ancestor. Under memory pressure a resume
 point that is neither an anchor nor the prompt-end checkpoint can be used
-just for the device transfer and then released. Retained copies still have
-to respect the growth floor. For three distinct earlier semantic anchors plus
-the prompt-end checkpoint, use at least `--prompt-cache 4`; a smaller limit
-can prevent SAVE and is not silently increased.
+just for the device transfer and then released. Required anchors and the
+prompt-end state need physical room, not additional parking headroom.
+Optional warm history still observes the floor. For three distinct earlier
+semantic anchors plus the prompt-end checkpoint, use at least
+`--prompt-cache 4`; a smaller limit can prevent SAVE and is not silently
+increased.
 
 The RAM checks are independent:
 
 - The new buffers, including the temporary ones, have to fit in available
   host memory while the old conversation is still live. The sample respects
   host, cgroup and configured memory limits. Unknown availability refuses.
-- Only a **positive lasting increase** must leave
-  `--conversation-cache-min-free-mib` free. The outgoing slot's own heap
-  storage can offset this increase; shared or mapped payloads cannot. A
-  same-size replacement may use the reserve temporarily.
+- A stand-alone RESTORE replaces the **one active conversation**. Its IDs
+  and checkpoints can use available RAM even below
+  `--conversation-cache-min-free-mib`. This includes a first load and files
+  saved with a different prompt-cache setting. Repeating RESTORE does not
+  add a parked slot per load.
+- The floor protects **optional cache growth**. Without `--session-dir`,
+  RESTORE can normally keep a second copy of the active device rows for RAM
+  parking. If the copy would not fit or its net growth would cross the floor,
+  RESTORE streams the rows instead. SAVE can also stream them. A later RAM
+  park checks headroom even if all the rows already have host copies.
+  Planned LRU victims can offset lasting growth with their private heap
+  storage, never the incoming physical peak. A refused park evicts nothing.
+  Disk parking and its separate disk budget are unchanged.
 
 RESTORE logs bytes, not rounded MiB. `resident` counts retained token IDs,
 checkpoint bytes, any retained row bytes and their entry/Spill objects.
 `temporary` counts the record index, one packed decoding window (up to 1 MiB,
-zero for raw files) and, with `--session-dir`, one reusable row buffer.
-Without that directory the host keeps rows directly instead. `peak` is the
+zero for raw files) and, for `row_mode=streamed`, one reusable row buffer.
+`growth` reports the increase after releasing the outgoing slot's own
+storage, not a second allocation or an automatic refusal. `peak` is the
 sum of these **new** buffers. `file` is the disk size, not a RAM requirement.
 These are requested buffers, not measured RSS or a guarantee against
 concurrent activity, allocation overhead, or device/driver failures.

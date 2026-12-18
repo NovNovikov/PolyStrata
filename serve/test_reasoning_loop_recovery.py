@@ -63,6 +63,29 @@ class ReasoningLoopRecovery(unittest.TestCase):
         events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
         return engine, events
 
+    def test_milestones_follow_the_first_system_edit(self):
+        from serve.server import LOW_EFFORT
+        engine = RecordingEngine(self.tok, [self.loop, 'Done.\n</think>\nAnswer.'])
+        engine.poly_milestone_cap = 5
+        service = Service(engine, self.tok, None)
+        service.answer_room = False
+        service.reasoning_loop_recovery = True
+        def hist(effort):
+            base = '<|im_start|>system\n' + effort + '<|im_end|>\n'
+            history = base + '<|im_start|>user\nFirst<|im_end|>\n<|im_start|>assistant\nOK<|im_end|>\n'
+            encode = lambda s: self.tok.encode(s, parse_special=True)
+            return (encode(history + '<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think>\n'),
+                    [len(encode(base)), len(encode(history))])
+        ids, before = hist(HIGH_EFFORT)
+        after_ids, after = hist(LOW_EFFORT)
+        self.assertNotEqual(before, after)
+        service.checkpoints.milestones = before
+        list(service.run(ids, True, [], 4096, {}, threading.Event()))
+        self.assertEqual(len(engine.calls), 2)
+        self.assertEqual(engine.calls[1][0][:len(after_ids)], after_ids)
+        self.assertEqual(engine.sampling_calls[0]['strata_checkpoints'], before)
+        self.assertEqual(engine.sampling_calls[1]['strata_checkpoints'], after)
+
     def test_old_explicit_sampler_recovers_without_mutating_request(self):
         engine = RecordingEngine(self.tok, [self.loop,
             'Verified.\n</think>\nComplete solution.'])

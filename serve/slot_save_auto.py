@@ -217,11 +217,26 @@ def images_match_prefix(saved, current, length: int) -> bool:
     return not actual if old is None else old == actual
 
 
+def match_depth(meta, hashes, n, image_spans=None, required=None):
+    """Deepest usable index hint and deepest raw match. The engine verifies the actual file."""
+    matches = {length for length, sha in entry_pairs(meta) if hashes.get(length) == sha
+               and images_match_prefix(meta.get("image_spans"), image_spans, length)}
+    raw = max(matches, default=0)
+    if required is None:
+        return raw, raw  # unchanged legacy policy
+    # GEN must read its last token for logits. It must also stop at the first
+    # missing earlier mandatory point; a matching hash beyond that cannot boot it.
+    limit = min((p for p in required if p not in matches), default=n)
+    return max((p for p in matches if p < n and p <= limit), default=0), raw
+
+
 def find_best(dir: Path, ids, keys: str, model: str, floor: int,
-              entries=None, max_saved_tokens: int = 0, image_keys=None, image_spans=None) -> tuple[str, dict] | None:
+              entries=None, max_saved_tokens: int = 0, image_keys=None, image_spans=None,
+              required=None) -> tuple[str, dict] | None:
     """The longest stored prefix this prompt starts with (keys equal, prefix hash equal).
 
-    The matched prefix length decides first: that is as deep as a restore can mount.
+    With negotiated milestones, rank only as far as the first missing required
+    checkpoint allows GEN to resume. Otherwise the raw matched length decides.
     When two files match the same length, the one whose tokens end closest to the match
     wins: size == length means the whole state mounts (nothing is re-read), anything
     past the match is only checkpoints and a more expensive restore."""
@@ -249,20 +264,21 @@ def find_best(dir: Path, ids, keys: str, model: str, floor: int,
     if not want:
         return None
     hashes = prefix_hashes(ids, sorted(want))
-    best: tuple[tuple[int, int, int], str, dict] | None = None
+    best = None
     for session, meta in entries:
         try:
             size = int(meta.get("ntokens") or 0)
         except (TypeError, ValueError):
             size = 0
-        for length, sha in entry_pairs(meta):
-            if (length not in hashes or hashes[length] != sha or
-                    not images_match_prefix(meta.get("image_spans"), image_spans, length)):
-                continue
-            same_images = int(bool(image_keys) and meta.get("image_keys") == image_keys)
-            rank = (length, same_images, -max(0, size - length))
-            if best is None or rank > best[0]:
-                best = (rank, session, meta)
+        usable, raw = match_depth(meta, hashes, n_all, image_spans, required)
+        if not raw:
+            continue
+        same_images = int(bool(image_keys) and meta.get("image_keys") == image_keys)
+        # When every estimate is zero, still try the best raw legacy hint. Old
+        # sidecars did not necessarily enumerate all physical checkpoints.
+        rank = (usable, raw if not usable else 0, same_images, -max(0, size - (usable or raw)))
+        if best is None or rank > best[0]:
+            best = (rank, session, meta)
     if best is not None:
         return best[1], best[2]
     return None

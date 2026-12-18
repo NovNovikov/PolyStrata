@@ -230,7 +230,7 @@ class FakeProc:
     def write(self, s):
         self.sent.append(s)
         cmd, _, path = s.strip().partition(" ")
-        if cmd == "SAVE":
+        if cmd in ("SAVE", "AUTOSAVE"):
             if self.engine.fail:
                 self.engine.lines.put("SERR invalid 0 no complete session to save\n")
             else:
@@ -239,6 +239,8 @@ class FakeProc:
                 if marks is not None:
                     self.engine.lines.put("INFO session_checkpoints=" + ",".join(map(str, marks)) + "\n")
                 self.engine.lines.put(f"SAVED {self.engine.saved or 62993} 1234 401.5\n")
+        elif cmd == "AUTORESTORE":
+            self.engine.lines.put(self.engine.auto_reply + "\n")
         elif cmd == "RESTORE":
             if self.engine.fail_dead:
                 self.engine.lines.put(None)
@@ -310,6 +312,82 @@ class Hooks(unittest.TestCase):
         self.svc.auto_save_session(self.ids, [1, 2], self.sampling())
         self.assertEqual(self.engine.proc.sent, [])
 
+    def test_poly_text_arbitration_is_negotiated_and_explicit(self):
+        self.svc.slot_save_auto = True
+        self.svc.auto_save_session(self.ids, [], self.sampling())
+        logs = []
+        self.svc.auto_log = logs.append
+        sampling = {**self.sampling(), "strata_checkpoints": [1200, 20, 1200]}
+        prompt = self.ids + [5, 6]
+        self.engine.poly_auto_v1 = True
+        self.engine.auto_reply = "AUTOSKIP 2001 1200"
+        self.assertEqual(self.svc.auto_restore_session(prompt, sampling), 0)
+        self.assertTrue(self.engine.proc.sent[-1].startswith(
+            "AUTORESTORE 2002 " + ",".join(map(str, prompt)) + " 20,1200 "))
+        self.assertIn("live prefix 2001", logs[-1])
+        self.assertEqual(len(auto.list_entries(auto.auto_dir(self.dir.name))), 1)
+        self.engine.auto_reply = "AUTOSKIP unsupported"
+        self.assertEqual(self.svc.auto_restore_session(prompt, sampling), 0)
+        self.assertEqual(len(auto.list_entries(auto.auto_dir(self.dir.name))), 1)
+        self.engine.auto_reply = "SERR memory 0 physical peak"
+        self.assertEqual(self.svc.auto_restore_session(prompt, sampling), 0)
+        self.assertEqual(len(auto.list_entries(auto.auto_dir(self.dir.name))), 1)
+        self.engine.auto_reply = "RESTORED 2000 1000 0.1"
+        self.assertEqual(self.svc.auto_restore_session(prompt, sampling), 2000)
+        self.assertIn("auto slot restored", logs[-1])
+        for extra in ({"image_pad": 0}, {"strata_img_keys": ["aaaa"]}):
+            self.svc.auto_restore_session(prompt, {**sampling, **extra})
+            self.assertTrue(self.engine.proc.sent[-1].startswith("RESTORE "))
+        self.engine.poly_auto_v1 = False
+        self.svc.auto_restore_session(prompt, sampling)
+        self.assertTrue(self.engine.proc.sent[-1].startswith("RESTORE "))
+
+    def test_poly_bad_arbitration_reply_is_out_of_protocol(self):
+        from serve.server import EngineDied
+        self.engine.poly_auto_v1 = True
+        self.engine.auto_reply = "AUTOSKIP 20 100"
+        with self.assertRaises(EngineDied):
+            self.engine.session_file("restore", "path with spaces", auto_request=(self.ids, {}))
+        self.assertTrue(self.engine.proc.killed)
+
+    def test_auto_uses_ready_limits_and_skips_canceled_poly_turns(self):
+        from unittest.mock import patch
+        self.svc.slot_save_auto = True
+        self.engine.saved = len(self.ids)
+        self.svc.auto_save_session(self.ids, [], self.sampling())
+        self.engine.auto_reply = "AUTOSKIP 2000 2000"
+        prompt = self.ids + [5, 6]
+        for case, expected in (("ready", ["AUTORESTORE"]), ("shrunk", []),
+                               ("legacy", ["RESTORE"]), ("cancel", []), ("lookup", [])):
+            with self.subTest(case=case):
+                cancel = threading.Event()
+                self.engine.proc.sent.clear()
+                self.engine.poly_auto_v1 = case == "legacy"  # stale, before READY
+                self.engine.max_context = 65536
+                self.svc._auto_last = pending = (self.ids, [], {})
+                def ready():
+                    self.engine.poly_auto_v1 = case != "legacy"
+                    self.engine.max_context = len(prompt) + (1 if case in ("shrunk", "legacy") else 2)
+                    if case == "cancel":
+                        cancel.set()
+                self.svc.ensure_loaded = ready
+                find = auto.find_best
+                def lookup(*a, **k):
+                    result = find(*a, **k)
+                    if case == "lookup":
+                        cancel.set()
+                    return result
+                def generate(*a, **k):
+                    self.assertFalse(cancel.is_set())
+                    return (t for t in ())
+                self.engine.generate = generate
+                with patch.object(auto, "find_best", lookup):
+                    list(self.svc.run(prompt, False, [], 2, self.sampling(), cancel))
+                self.assertEqual([s.split()[0] for s in self.engine.proc.sent], expected)
+                if case in ("cancel", "lookup"):
+                    self.assertTrue(cancel.is_set())
+                    self.assertIs(self.svc._auto_last, pending)
+
     def test_save_then_restore_roundtrip(self):
         self.svc.slot_save_auto = True
         gen = make_ids(50, 9000)
@@ -319,6 +397,70 @@ class Hooks(unittest.TestCase):
         n = self.svc.auto_restore_session(again, self.sampling())
         self.assertEqual(n, 2050)
         self.assertTrue(any(s.startswith("RESTORE ") for s in self.engine.proc.sent))
+
+    def test_milestone_autosave_indexes_native_prompt_end_only(self):
+        self.svc.slot_save_auto = True
+        self.engine.poly_milestone_cap = 5
+        self.engine.saved = len(self.ids) + 2
+        self.engine.saved_marks = [100, 1100, self.engine.saved]
+        sampling = dict(self.sampling(), strata_milestone=True,
+                        strata_checkpoints=[100, 1100], _poly_native_prompt_end=self.engine.saved)
+        self.svc.auto_save_session(self.ids, [9301, 9302, 9303, 9304], sampling)
+        (session, meta), = auto.list_entries(auto.auto_dir(self.dir.name))
+        self.assertTrue(self.engine.proc.sent[-1].startswith("AUTOSAVE "))
+        self.assertEqual(meta["saved_tokens"], self.engine.saved)
+        self.assertEqual(auto.entry_pairs(meta)[0],
+                         (self.engine.saved, auto.prefix_sha(self.ids + [9301, 9302], self.engine.saved)))
+        self.assertTrue(session.endswith(f"-{self.engine.saved}.bin"))
+        before = len(self.engine.proc.sent)
+        self.svc.auto_save_session(self.ids, [9301, 9302, 9303, 9900], sampling)
+        self.assertEqual(len(self.engine.proc.sent), before)
+
+    def test_milestone_lookup_ranks_usable_states_not_largest_token_hash(self):
+        # Same history. A longer one-shot save has only prompt end; the shorter
+        # normal file actually holds the required root and previous milestone.
+        self.svc.slot_save_auto = True
+        self.engine.poly_milestone_cap = 5
+        self.engine.poly_auto_v1 = True
+        files = []
+        for n, marks in ((2000, []), (1950, [100, 550])):
+            self.engine.saved = n - 1
+            self.engine.saved_marks = marks + [n-1]
+            sampling = dict(strata_milestone=True, strata_checkpoints=marks, _poly_native_prompt_end=n-1)
+            self.svc.auto_save_session(self.ids[:n], [9001], sampling)
+            files.append(Path(self.engine.proc.sent[-1].strip().partition(" ")[2]).name)
+        request = dict(strata_milestone=True, strata_checkpoints=[100, 550])
+        self.engine.auto_reply = "RESTORED 1949 1234 1.0"
+        self.assertEqual(self.svc.auto_restore_session(self.ids, request), 1949)
+        self.assertTrue(self.engine.proc.sent[-1].rstrip().endswith(files[1]))
+        # Without the earlier obligations the longer prompt-end wins.
+        self.engine.auto_reply = "RESTORED 1999 1234 1.0"
+        self.assertEqual(self.svc.auto_restore_session(self.ids, dict(request, strata_checkpoints=[])), 1999)
+        self.assertTrue(self.engine.proc.sent[-1].rstrip().endswith(files[0]))
+        # An absent middle obligation still permits every indexed predecessor,
+        # not just the previously requested root. Missing marks beyond a file
+        # end never penalize that file.
+        for points, depth in (([100, 600], 550), ([100, 550, 1960], 1949)):
+            self.assertEqual(self.svc.auto_restore_session(self.ids, dict(request, strata_checkpoints=points)), depth)
+            self.assertTrue(self.engine.proc.sent[-1].rstrip().endswith(files[1]))
+
+    def test_milestone_files_are_distinct_across_models_and_state_keys(self):
+        self.svc.slot_save_auto = True
+        self.engine.poly_milestone_cap = 5
+        self.engine.saved = len(self.ids)-1
+        self.engine.saved_marks = [100, self.engine.saved]
+        scope = dict(strata_milestone=True, strata_checkpoints=[100], _poly_native_prompt_end=self.engine.saved)
+        store = auto.auto_dir(self.dir.name)
+        for model, tune in [('first', .3), ('second', .3), ('second', .4)]:
+            self.svc.model = model
+            sampling = dict(scope, strata_tune={'pcie_frac': tune})
+            self.svc.auto_save_session(self.ids, [9100], sampling)
+        entries = auto.list_entries(store)
+        self.assertEqual(len(entries), 3)
+        for model, tune in [('first', .3), ('second', .3), ('second', .4)]:
+            self.svc.model = model
+            keys = self.svc.auto_session_keys(self.ids, dict(scope, strata_tune={'pcie_frac': tune}))
+            self.assertIsNotNone(auto.find_best(store, self.ids, keys, model, 1, entries))
 
     def test_index_uses_saved_checkpoint_positions_even_below_floor(self):
         self.svc.slot_save_auto = True
@@ -570,6 +712,242 @@ class IdleShutdown(unittest.TestCase):
 
     def auto_files(self):
         return [p for p in auto.auto_dir(self.dir.name).iterdir() if p.suffix == ".bin"]
+
+    def deferred_turn(self):
+        # A real solo Service.run, with only the token-producing part stubbed.
+        # The HTTP request disables the immediate write, not the idle checkpoint.
+        self.engine.generate = lambda *a, **k: (t for t in (65,))
+        list(self.svc.run(self.ids, False, [], 1, {"strata_checkpoint": False}, threading.Event()))
+        self.assertIsNotNone(self.svc._auto_last)
+        self.assertEqual(self.auto_files(), [])
+        self.svc.slot_save_idle_seconds = 0
+
+    def test_negotiated_deferred_save_omits_generated_suffix(self):
+        self.engine.poly_milestone_cap = 5
+        self.svc.checkpoints.milestones = [20]
+        self.engine.saved = len(self.ids) - 1
+        self.engine.saved_marks = [self.engine.saved]
+        self.deferred_turn()
+        self.svc.auto_idle_save()
+        commands = [s for s in self.engine.proc.stdin.sent if 'SAVE ' in s]
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(commands[0].startswith('AUTOSAVE '), commands)
+        files = self.auto_files()
+        self.assertEqual(len(files), 1)
+        meta = auto.read_meta(files[0].parent, files[0].name)
+        self.assertEqual(meta['prefixes'], [[self.engine.saved, auto.prefix_sha(self.ids, self.engine.saved)]])
+
+    def test_cap_zero_never_falls_back_to_full_automatic_save(self):
+        # Even with physical marks available (e.g. explicit RESTORE of an old file).
+        self.engine.poly_milestone_cap = 0
+        self.engine.saved = len(self.ids)
+        self.engine.saved_marks = [self.engine.saved]
+        self.svc.checkpoints.milestones = []
+        self.deferred_turn()
+        self.svc.auto_idle_save()
+        self.assertEqual(self.auto_files(), [])
+
+    def test_idle_cannot_index_a_manual_restore_under_the_previous_turn(self):
+        self.deferred_turn()
+        path = Path(self.dir.name) / "other session.bin"
+        path.write_bytes(b"manual")
+        self.assertEqual(self.svc.slot_action("0", "restore", path.name)[0], 200)
+        self.svc.auto_idle_save()
+        self.assertEqual(self.auto_files(), [])
+        self.assertEqual(path.read_bytes(), b"manual")
+
+    def test_manual_refusal_preserves_the_deferred_turn(self):
+        self.deferred_turn()
+        path = Path(self.dir.name) / "other.bin"
+        path.write_bytes(b"manual")
+        self.engine.fail_ram = "typed"
+        self.assertNotEqual(self.svc.slot_action("0", "restore", path.name)[0], 200)
+        self.svc.auto_idle_save()
+        self.assertEqual(len(self.auto_files()), 1)
+
+    def test_no_tokens_after_ownership_change_cannot_flush_stale_ids(self):
+        self.deferred_turn()
+        self.engine.generate = lambda *a, **k: (t for t in ())
+        list(self.svc.run(make_ids(101, 600), False, [], 1, {}, threading.Event()))
+        self.svc.auto_save_at_shutdown()
+        self.assertEqual(self.auto_files(), [])
+
+    def test_shutdown_claims_the_turn_only_under_fifo(self):
+        self.deferred_turn()
+        svc = self.svc
+        class Handoff:
+            def acquire(self, **kw):
+                # An in-flight manual RESTORE finishes while shutdown waits.
+                svc._auto_last = None
+                return True
+            def release(self):
+                pass
+        svc.fifo = Handoff()
+        svc.auto_save_at_shutdown()
+        self.assertEqual(self.auto_files(), [])
+
+    def test_cancelled_turn_can_still_flush_if_it_owns_the_slot(self):
+        cancel = threading.Event()
+        def gen(*a, **kw):
+            yield 65
+            cancel.set()
+        self.engine.generate = gen
+        list(self.svc.run(self.ids, False, [], 2, {}, cancel))
+        self.assertEqual(self.auto_files(), [])
+        self.svc.auto_save_at_shutdown()
+        self.assertEqual(len(self.auto_files()), 1)
+
+    def test_final_stop_drain_invalidates_a_nonfinite_turn(self):
+        def gen(*a, **k):
+            try:
+                yield 65
+                yield next(iter(self.svc.stop_ids))
+            finally:
+                self.engine.last = {"finish": "nonfinite"}
+        self.engine.generate = gen
+        list(self.svc.run(self.ids, False, [], 2, {}, threading.Event()))
+        self.svc.auto_save_at_shutdown()
+        self.assertEqual(self.auto_files(), [])
+
+    def test_stop_drain_indexes_the_actual_native_tail(self):
+        # A burst is already in the pipe when the server stops at its repeat
+        # limit. Poly shows four tokens, commits only the first three. Do not
+        # invent a shorter two-token digest or reveal the drained suffix.
+        self.svc.repeat_stop_tokens = 2
+        self.engine.can_stop = True
+        emitted = [65, 65, 66, 67]
+        for t in emitted:
+            self.engine.lines.put(f"T {t}\n")
+        self.engine.lines.put(f"DONE 4 {len(self.ids)} 3.0 4.0 cancel\n")
+        full = self.ids + emitted
+        self.engine.saved = len(full) - 1
+        self.engine.saved_marks = [len(self.ids) - 1, len(full) - 1]
+        events = list(self.svc.run(self.ids, False, [], 10, {}, threading.Event()))
+        self.assertEqual(events[-1][1]["completion_tokens"], 2)
+        self.assertEqual("".join(e.text or "" for kind, e in events if kind == "event"), "A")
+        (name, meta), = auto.list_entries(auto.auto_dir(self.dir.name))
+        self.assertEqual(name, auto.entry_name(auto.prefix_sha(full, len(full)), len(full)))
+        self.assertEqual(auto.entry_pairs(meta)[0],
+                         (len(full) - 1, auto.prefix_sha(full, len(full) - 1)))
+        self.assertEqual(self.svc._auto_last[1], emitted)
+
+    def test_unconfirmed_stop_does_not_save_or_arm(self):
+        self.svc.repeat_stop_tokens = 2
+        for line in ("ERR stopped after an engine error\n", None, "DONE 9 100 1 1 cancel\n",
+                     "DONE 2 103 1 1 cancel\n", "T bad\n"):
+            with self.subTest(line=line):
+                self.engine.can_stop = True
+                self.engine.lines.put("T 65\n")
+                self.engine.lines.put("T 65\n")
+                self.engine.lines.put(line)
+                if line == "T bad\n":
+                    self.engine.lines.put("DONE 3 100 1 1 cancel\n")
+                list(self.svc.run(self.ids, False, [], 10, {}, threading.Event()))
+                self.assertIsNone(self.svc._auto_last)
+                self.svc.auto_save_at_shutdown()
+                self.assertEqual(self.auto_files(), [])
+
+    def test_cancel_drain_indexes_tokens_already_in_the_pipe(self):
+        self.engine.can_stop = True
+        cancel = threading.Event()
+        full = self.ids + [65, 66, 67]
+        for t in full[-3:]:
+            self.engine.lines.put(f"T {t}\n")
+        self.engine.lines.put(f"DONE 3 {len(self.ids)} 1 1 cancel\n")
+        self.engine.saved = len(full) - 1
+        self.engine.saved_marks = [len(full) - 1]
+        events = self.svc.run(self.ids, False, [], 10, {}, cancel)
+        self.assertEqual(next(events)[0], "event")
+        cancel.set()
+        self.assertEqual(list(events)[-1][1]["completion_tokens"], 1)
+        self.assertEqual(self.auto_files(), [])
+        self.svc.auto_save_at_shutdown()
+        (name, meta), = auto.list_entries(auto.auto_dir(self.dir.name))
+        self.assertEqual(name, auto.entry_name(auto.prefix_sha(full, len(full)), len(full)))
+        self.assertEqual(auto.entry_pairs(meta), [(len(full) - 1, auto.prefix_sha(full, len(full) - 1))])
+
+    def test_idle_uses_native_ids_after_reasoning_retry(self):
+        # The server discards the first pass's EOS when closing </think> and
+        # can rewrite an effort instruction. The engine saves the LAST GEN,
+        # not the original prompt concatenated with the HTTP-visible tokens.
+        from serve.server import HIGH_EFFORT
+        from serve.test_reasoning_loop_recovery import RecordingEngine, Tokenizer
+        for loop in (False, True):
+            with self.subTest(loop=loop), tempfile.TemporaryDirectory() as folder:
+                tok = Tokenizer()
+                ids = tok.encode("<|im_start|>system\n" + HIGH_EFFORT + "<|im_end|>\n"
+                                 "<|im_start|>user\nSolve this task<|im_end|>\n"
+                                 "<|im_start|>assistant\n<think>\n", parse_special=True)
+                first = "Need maybe Agent support agent seven b. " * 700 if loop else "Opening"
+                engine = RecordingEngine(tok, [first, "Done.\n</think>\nAnswer."])
+                service = Service(engine, tok, None)
+                service.answer_room = False
+                service.reasoning_loop_recovery = "recover"
+                service.reasoning_close_retry = True
+                service.slot_save_auto = True
+                service.slot_save_path = folder
+                service.slot_save_min_tokens = 5
+                def save(action, path):
+                    self.assertEqual(action, "save")
+                    Path(path).write_bytes(b"fixture")
+                    n = len(engine.last_prompt) + len(engine.script) - 1  # stop token not committed
+                    return {"tokens": n, "checkpoints": [n], "bytes": 7, "ms": 1.0}
+                engine.session_file = save
+                list(service.run(ids, True, [], 4096, {"strata_checkpoint": loop}, threading.Event()))
+                self.assertEqual(len(engine.calls), 2)
+                if not loop:
+                    self.assertEqual(auto.list_entries(auto.auto_dir(folder)), [])
+                service.auto_save_at_shutdown()
+                (name, meta), = auto.list_entries(auto.auto_dir(folder))
+                native = engine.last_prompt + engine.script
+                self.assertEqual(name, auto.entry_name(auto.prefix_sha(native, len(native)), len(native)))
+                self.assertEqual(auto.entry_pairs(meta),
+                                 [(len(native) - 1, auto.prefix_sha(native, len(native) - 1))])
+
+    def test_failed_or_empty_continuation_does_not_arm_first_pass(self):
+        from serve.server import EngineDied, EngineNonFinite
+        for problem in (None, ValueError("refused"), EngineDied("failed"), EngineNonFinite("bad")):
+            with self.subTest(problem=problem):
+                calls = []
+                def gen(prompt, *args, **kwargs):
+                    calls.append(prompt)
+                    if len(calls) == 1:
+                        yield 65
+                        yield next(iter(self.svc.stop_ids))
+                    elif problem:
+                        raise problem
+                self.svc.reasoning_close_retry = True
+                self.engine.generate = gen
+                try:
+                    list(self.svc.run(self.ids, True, [], 128, {}, threading.Event()))
+                except (ValueError, EngineDied) as e:
+                    self.assertIs(e, problem)
+                self.assertEqual(len(calls), 2)
+                self.assertIsNone(self.svc._auto_last)
+                self.svc.auto_save_at_shutdown()
+                self.assertEqual(self.auto_files(), [])
+
+    def test_reload_before_auto_restore_and_recover_if_restore_is_fatal(self):
+        self.engine.saved = len(self.ids)
+        self.svc.auto_save_session(self.ids, [], {})
+        self.engine.proc = None                          # unloaded since the HTTP layer called load()
+        self.engine.unloaded = True
+        restarts = []
+        def restart():
+            restarts.append(1)
+            self.engine.proc = FakeProc(self.engine)
+            if len(restarts) == 1:
+                self.engine.proc.write = lambda cmd: self.engine.lines.put("FATAL device write failed\n")
+            self.engine.unloaded = self.engine.ended = False
+        self.engine.restart = restart
+        def generate(*args, **kwargs):
+            self.assertEqual(len(restarts), 2)
+            yield 65
+        self.engine.generate = generate
+        list(self.svc.run(self.ids + [44], False, [], 1, {"strata_checkpoint": False}, threading.Event()))
+        self.assertEqual(self.svc.status["queued"], 0)
+        self.assertFalse(self.svc.status["busy"])
+        self.assertEqual(len(self.auto_files()), 1)
 
     def test_idle_flush_after_timeout(self):
         self.retain()

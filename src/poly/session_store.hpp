@@ -151,8 +151,8 @@ public:
                 if (ec || f.bytes > std::numeric_limits<uint64_t>::max() - bytes) return false;
                 f.mtime = it->last_write_time(ec);
                 if (ec) return false;
-                const auto name = f.path.filename().string(), k = key(name);
-                if (std::filesystem::path(k).extension() == ".bin") {
+                const auto name = SessionFile::to_utf8(f.path.filename()), k = key(name);
+                if (k.size() > 4 && k.compare(k.size() - 4, 4, ".bin") == 0) {
                     if (const auto h = SessionFile::read_fixed_head(f.path)) {
                         f.parent = key(h->parent);
                         f.removable = h->n_seq && h->sb == sb && h->rb == rb &&
@@ -164,9 +164,7 @@ public:
                         unknown_lineage = true;
                     }
                 }
-                const std::filesystem::path parent(f.parent);
-                if (!f.parent.empty() && (parent != parent.filename() || f.parent == "." || f.parent == ".."))
-                    unknown_lineage = true;
+                if (!f.parent.empty() && !SessionFile::parent_name(f.parent)) unknown_lineage = true;
                 bytes += f.bytes;
                 if (!f.removable) legacy += f.bytes;
                 if (!files.emplace(k, std::move(f)).second) return false;
