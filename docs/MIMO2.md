@@ -36,6 +36,15 @@ the 108 GB of routed experts live in system RAM and the card's expert cache keep
 `tools/strata_tokenizer.py` from shard 1; its pre-tokenizer is `qwen2`). Tool calls are the template's XML form
 (`<tool_call><function=name><parameter=p>value`), which the server's `function` call format parses.
 
+Mid-conversation system instructions keep their native MiMo system turns, including consecutive ones. The server
+recognizes the exact MiMo template by its text, not the model name. For the bundled Qwen template it keeps
+consecutive leading text-only system messages and maps later ones to user in place. For other templates it checks the
+request's role sequence, tools and rendering mode: it tries an in-place user fallback if a system turn is
+refused, missing or out of order. Such probes are bounded, not a proof of arbitrary custom Jinja behavior.
+This does not move instructions to the start of the conversation. After upgrading, old cached
+tokens can still match up to the first changed role, but the suffix rendered with the old user role must be
+prefilled again. Assistant checkpoint locations are still verified against the actual prompt tokens.
+
 ## What was checked before the first run
 
 `poly_mimo2_attn_test` compares both new kernels against a separate scalar double reference: the split and the

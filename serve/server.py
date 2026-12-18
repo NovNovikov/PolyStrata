@@ -56,6 +56,8 @@ from pathlib import Path
 from typing import Iterator, Protocol
 from urllib.parse import parse_qs, urlsplit
 
+from jinja2 import UndefinedError
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
@@ -63,6 +65,7 @@ from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthro
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals,
                             openai_to_messages, TemplateRequestError, tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
+from serve import frontend as _frontend  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import models as registry  # noqa: E402
 from serve.model_gate import Cancelled, ModelGate  # noqa: E402
@@ -4842,13 +4845,39 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def render_prompt(self, messages, tools, kwargs, add_generation_prompt=True) -> str:
+    def _template_args(self, tools, kwargs):
+        kwargs = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kwargs,
+                  "enable_thinking": kwargs.get("enable_thinking") is not False}
+        if self.call_format in ("gemma", "dsml") and tools:   # their templates read a tool as OpenAI sends it
+            tools = [{"type": "function", "function": t} for t in tools]
+        return tools, kwargs
+
+    def _request_history(self, messages, tools, kwargs, move_env=False, generation=True, *, restore=False):
+        # Decide using the complete history *before* role-sensitive literal escaping, env movement or truncation.
+        # #458 emits a default-mode history without a generation prompt, then appends the requested effort suffix.
+        if restore and self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
+            messages = self.restore_reasoning(messages)
+        if not self.template._may_adapt(messages):
+            return _frontend._env_to_user(messages) if move_env else messages
+        args, kw = self._template_args(tools, kwargs)
+        generation = bool(kw.pop("add_generation_prompt", generation))
+        if generation and self.effort_end and (kw["enable_thinking"] is False or
+                                               kw.get("reasoning_effort") not in (None, "", "xhigh", "high")):
+            generation = False
+            kw.pop("enable_thinking", None)
+            kw.pop("reasoning_effort", None)
+        messages = self.template.adapt_roles(messages, args, generation, **kw)
+        return _frontend._env_to_user(messages) if move_env else messages
+
+    def render_prompt(self, messages, tools, kwargs, add_generation_prompt=True, *, roles_resolved=False) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
         keeps it - and its effort follows in a short system turn right before the answer (thinking off: the template's
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         if not messages:                               # Qwen's template says so; Gemma 4's and GLM's render a prompt
             raise ValueError("No messages provided.")
+        if not roles_resolved:
+            messages = self._request_history(messages, tools, kwargs, generation=add_generation_prompt)
         kwargs = dict(kwargs)
         if "add_generation_prompt" in kwargs:          # a token count passes it in kwargs, as the template takes it
             add_generation_prompt = bool(kwargs.pop("add_generation_prompt"))
@@ -4856,21 +4885,18 @@ class Service:
         off = kwargs.get("enable_thinking") is False
         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
         # preserve_thinking is the default; a request's chat_template_kwargs can still turn it off.
-        kwargs = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kwargs,
-                  "enable_thinking": not off}
-        if self.call_format in ("gemma", "dsml") and tools:   # their templates read a tool as OpenAI sends it
-            tools = [{"type": "function", "function": t} for t in tools]
+        tools, kwargs = self._template_args(tools, kwargs)
         if not add_generation_prompt:
-            return self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
+            return self.template.render_resolved(messages, tools=tools, add_generation_prompt=False, **kwargs)
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
-            prompt = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
+            prompt = self.template.render_resolved(messages, tools=tools, add_generation_prompt=True, **kwargs)
             if self.call_format == "gemma":
                 return gemma_model_turn(prompt, not off)
             # GLM's template has no switch for thinking and always ends on an open <think>: closing it at once is
             # the empty thinking block the template itself writes into the history
             return prompt + "</think>" if off and prompt.endswith("<think>") else prompt
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-        history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
+        history = self.template.render_resolved(messages, tools=tools, add_generation_prompt=False, **base)
         full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
         mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
         if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
@@ -4887,23 +4913,27 @@ class Service:
         return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
             self.tok.encode(prompt, parse_special=True)
 
-    def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, store: bool = True, *, roles_resolved=False) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        if not roles_resolved:
+            messages = self._request_history(messages, tools, kwargs)
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        prompt = self.render_prompt(marked, marked_tools, kwargs, roles_resolved=True)
         return self._encode_rendered_prompt(prompt, changed, store)
 
-    def assistant_checkpoint_positions(self, messages, tools, kwargs, ids) -> list[int]:
+    def assistant_checkpoint_positions(self, messages, tools, kwargs, ids, *, roles_resolved=False) -> list[int]:
         """Three stable history positions: first assistant start, fifth-from-last assistant start, last assistant end.
 
         Each position is rendered and tokenized as a prefix, then accepted only when it is an exact token prefix of
         the real request. Templates may alter earlier turns based on later messages; such a position is skipped rather
         than risking a checkpoint whose state does not match the request.
         """
+        if not roles_resolved:
+            messages = self._request_history(messages, tools, kwargs)
         assistants = [i for i, message in enumerate(messages) if isinstance(message, dict)
                       and message.get("role") == "assistant"]
         if not assistants:
@@ -4915,9 +4945,9 @@ class Service:
         def prefix_position(message_count):
             try:
                 prompt = self.render_prompt(marked[:message_count], marked_tools, kwargs,
-                                            add_generation_prompt=False)
+                                            add_generation_prompt=False, roles_resolved=True)
                 prefix = self._encode_rendered_prompt(prompt, changed)
-            except (TemplateRequestError, ValueError):
+            except (UndefinedError, ValueError):
                 return None
             if not (0 < len(prefix) < len(ids)) or ids[:len(prefix)] != prefix:
                 return None
@@ -4994,9 +5024,12 @@ class Service:
                 (i for i in range(first + 1, len(messages)) if messages[i].get("role") == "user"), None)
             if nxt is None:
                 break
-            dropped += nxt - first
-            messages = messages[:first] + messages[nxt:]
-            ids = self.encode_prompt(messages, tools, kwargs)
+            retained = [m for m in messages[first:nxt] if m.get("role") in ("system", "developer")]
+            dropped += nxt - first - len(retained)
+            # Truncation can change whether a remaining native system turn is legal (for example
+            # when its required preceding assistant was removed). Resolve the new full request before marking.
+            messages = self._request_history(messages[:first] + retained + messages[nxt:], tools, kwargs)
+            ids = self.encode_prompt(messages, tools, kwargs, roles_resolved=True)
         if dropped:
             print(f"[strata] the conversation did not fit the context ({ctx} tokens): its {dropped} oldest messages "
                   f"were left out (drop_oldest)", flush=True)
@@ -5027,16 +5060,15 @@ class Service:
             self.prompts.forget(ids)
 
 
-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+    def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None, move_env=False):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         fetched = self._note_unreadable_tool_images(messages, cancel)
-        if self.preserve_thinking and kwargs.get("preserve_thinking") is not False:
-            messages = self.restore_reasoning(messages)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        messages = self._request_history(messages, tools, kwargs, move_env, restore=True)
+        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, roles_resolved=True)
         if self.drop_oldest:
             messages, ids = self.drop_oldest_turns(messages, tools, kwargs, ids, max_new)
             encoded_ids = ids
@@ -5046,7 +5078,7 @@ class Service:
         if self.truncate_middle and not images:
             ids = self.truncate_prompt_middle(ids, max_new)
         # positions are taken AFTER a middle-trim: they must describe the ids that are actually sent
-        checkpoint_positions = self.assistant_checkpoint_positions(messages, tools, kwargs, ids)
+        checkpoint_positions = self.assistant_checkpoint_positions(messages, tools, kwargs, ids, roles_resolved=True)
         self.embeddings.path = None
         self.embeddings.keys = None
         self.embeddings.spans = None
@@ -5217,7 +5249,12 @@ class Service:
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
                   if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
             kw["add_generation_prompt"] = False
-            text = self.template.render(marked, tools=marked_tools, **kw)
+            try:
+                text = self.template.render_resolved(marked, tools=marked_tools, **kw)
+            except (TemplateRequestError, UndefinedError):
+                # A cut can leave a role in an illegal position even when the real full request is valid.
+                # A cache hint is optional; no prefix is safer than adapting a different history or refusing.
+                return []
             cut = text.find(self.PREFIX_END)
             if cut >= 0:
                 text = text[:cut]
@@ -6108,7 +6145,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                          "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments}} for c in calls]})
         messages += [{"role": "tool", "content": r} for r in results]
         try:
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel, move_env=True)
         except ClientGone:                                      # #1999: the client left while a picture was prepared
             done = {**done, "finish": "cancel"}
             break
@@ -7312,7 +7349,8 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req,
+                                                 cancel=cancel, move_env=True)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
@@ -7525,7 +7563,9 @@ def make_handler(svc: Service):
             messages, tools, kw = anthropic_to_messages(req, counter.anthropic_think_unasked, counter.call_format)
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
-            self._json(200, {"input_tokens": len(counter.encode_prompt(messages, tools, kw, store=False))})
+            messages = counter._request_history(messages, tools, kw, move_env=True, restore=True)
+            ids = counter.encode_prompt(messages, tools, kw, store=False, roles_resolved=True)
+            self._json(200, {"input_tokens": len(ids)})
 
         def _anthropic(self, req):
             svc.load()
@@ -7540,7 +7580,8 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
             check_request_sampling(req)                       # ... and a sampling field of the wrong type
             cancel = self.cancel                             # watched since _post() (#430 #431 #1999)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req,
+                                                 cancel=cancel, move_env=True)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force, note=self._note)
             events = self._capture(events, "anthropic")
@@ -8564,7 +8605,6 @@ def main() -> int:
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")
-    import serve.frontend as _frontend
     _frontend.ENV_TO_USER = etu
     svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
     budget = svc.reasoning_budget({})                   # #123: a default thinking budget for every request

@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import serve.frontend as fe  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service  # noqa: E402
 
 SYS = ("You are opencode.\n"
        "Here is some useful information about the environment you are running in:\n"
@@ -19,13 +20,15 @@ SYS = ("You are opencode.\n"
 
 class EnvBlockToUser(unittest.TestCase):
     def setUp(self):
+        tok = ByteTokenizer()
+        self.svc = Service(MockEngine(tok, "ok"), tok, fe.ChatTemplate(Path(fe.__file__).with_name("chat_template.jinja")))
         self.addCleanup(setattr, fe, "ENV_TO_USER", fe.ENV_TO_USER)
 
     def convert(self, on, system=SYS, user="hi"):
         fe.ENV_TO_USER = on
         msgs, _, _ = fe.openai_to_messages({"messages": [{"role": "system", "content": system},
                                                          {"role": "user", "content": user}]})
-        return msgs
+        return self.svc._request_history(msgs, None, {}, move_env=True)
 
     def test_moved_to_the_first_user_message(self):
         msgs = self.convert(True)
@@ -54,6 +57,7 @@ class EnvBlockToUser(unittest.TestCase):
     def test_anthropic_requests_too(self):
         fe.ENV_TO_USER = True
         msgs, _, _ = fe.anthropic_to_messages({"system": SYS, "messages": [{"role": "user", "content": "hi"}]})
+        msgs = self.svc._request_history(msgs, None, {}, move_env=True)
         self.assertNotIn("<env>", msgs[0]["content"])
         self.assertIn("<env>", msgs[1]["content"])
 
