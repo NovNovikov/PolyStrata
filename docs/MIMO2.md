@@ -45,6 +45,33 @@ This does not move instructions to the start of the conversation. After upgradin
 tokens can still match up to the first changed role, but the suffix rendered with the old user role must be
 prefilled again. Assistant checkpoint locations are still verified against the actual prompt tokens.
 
+## Conversation checkpoints
+
+A matching server and `strata-poly` keep the end of the initial system/developer block, the
+end of the latest historical assistant turn, and the end of each fifth such turn as a stable
+milestone. The preceding milestone overlaps for three turns: turns 10–12 retain E5 and E10,
+turn 13 drops E5; E10 stays through turns 15–17. At turn 10, E10 is also the latest, so it
+occupies one slot, not two. Leading instructions are one block; a system inserted later is
+not a new root. A position is used only if its rendered tokens are an exact prefix of this
+request. Invisible empty assistant messages do not advance the count.
+
+The full overlap needs `--prompt-cache 5` or more (default 6): up to four semantic positions
+plus the mandatory pre-last-prompt-token state for logits. Explicitly smaller caps are never
+raised: the prompt-end slot is reserved first, then latest, root, current milestone and previous
+milestone, in that order. At cap 4 the old milestone gives way when all four would be distinct;
+at 0 the prompt cache remains off. A manual SAVE can additionally capture the live sequence end.
+Automatic saves and parks for a completed milestone prompt stop at that real prompt-end
+checkpoint; they do not manufacture a checkpoint for the generated suffix. A one-shot
+(`strata_checkpoint: false`) can retain matching history marks for the next regular request
+without creating missing ones or re-reading the prefix. Its deferred server autosave contains
+the prompt-end only. When two files match, the server prefers the prefix actually reachable
+with this request's required marks, not just the longest token hash. This does not truncate
+the live engine or a manual SAVE. The automatic index lists the positions actually written.
+Cap negotiation does not change RAM floors or either disk quota. Legacy binaries retain their
+old checkpoint policy. Existing files remain readable. On migration or an edited prefix, an
+absent required checkpoint must be rebuilt starting from a real earlier state, sometimes from
+zero; a matching prefix in a different conversation is not a guarantee of an available state.
+
 ## What was checked before the first run
 
 `poly_mimo2_attn_test` compares both new kernels against a separate scalar double reference: the split and the

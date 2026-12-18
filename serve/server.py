@@ -894,6 +894,7 @@ class StrataEngine:
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         # Process-local protocol feature, never inherited via restart()'s merged INFO.
+        self.poly_milestone_cap = None  # only set by this process's READY
         self.poly_auto_v1 = False
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.last = {}
@@ -962,6 +963,16 @@ class StrataEngine:
                 f = line.split()
                 self.max_context = int(f[1])
                 self.poly_auto_v1 = "poly_auto_v1" in f[2:]
+                for feature in f[2:]:
+                    k, sep, v = feature.partition("=")
+                    if k == "poly_milestones" and sep and v.isascii() and v.isdecimal():
+                        self.poly_milestone_cap = int(v)
+                if self.poly_milestone_cap is not None and 0 < self.poly_milestone_cap < 5:
+                    print(f"[strata] --prompt-cache {self.poly_milestone_cap}: reserve one prompt-end slot; "
+                          "semantic priority: latest, system root, current then preceding milestone; "
+                          "use 5 or more for full overlap", flush=True)
+                elif self.poly_auto_v1 and self.poly_milestone_cap is None:
+                    print("[strata] this Poly binary uses legacy assistant-start checkpoints", flush=True)
                 self.can_stop = "stop" in f[2:]
                 break
         loading.set()
@@ -1354,18 +1365,22 @@ class StrataEngine:
         return f" turn_at={at}" if at is not None else ""
 
     @staticmethod
-    def checkpoint_key(ids, sampling) -> str:
+    def checkpoint_key(ids, sampling, *, gen=False) -> str:
         """The assistant-history checkpoints that Service derived from the rendered prompt.
 
         They are an internal engine key: malformed client-supplied values are ignored, and engines which do not
         implement the key already skip it as an unknown protocol option.
         """
-        points = (sampling or {}).get("strata_checkpoints")
+        # A one-shot may preserve already captured historical anchors, but must
+        # never manufacture them or force AUTORESTORE to rewind to a missing one.
+        retain = (gen and (sampling or {}).get("strata_milestone") is True and
+                  (sampling or {}).get("strata_checkpoint") is False)
+        points = (sampling or {}).get("_poly_retain" if retain else "strata_checkpoints")
         if not isinstance(points, list):
             return ""
         valid = sorted({p for p in points if isinstance(p, int) and not isinstance(p, bool)
                         and 0 < p < len(ids) - 1})
-        key = "marks" if (sampling or {}).get("strata_ds4_marks") is True else "checkpoints"
+        key = "retain" if retain else "marks" if (sampling or {}).get("strata_ds4_marks") is True else "checkpoints"
         return f" {key}=" + ",".join(str(p) for p in valid) if valid else ""
 
     def _send(self, text: str):
@@ -1692,7 +1707,9 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
-        keys = self.sampling_keys(sampling or {}) + self.turn_key(ids) + self.checkpoint_key(ids, sampling)
+        keys = self.sampling_keys(sampling or {}) + self.turn_key(ids) + self.checkpoint_key(ids, sampling, gen=True)
+        if (sampling or {}).get("strata_milestone") is True:
+            keys += " milestone=1"
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
@@ -2094,7 +2111,9 @@ class StrataEngine:
                     drained = None  # still drain through DONE, never index a partial tail
 
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        keys = self.sampling_keys(sampling or {}) + self.turn_key(ids) + self.checkpoint_key(ids, sampling)
+        keys = self.sampling_keys(sampling or {}) + self.turn_key(ids) + self.checkpoint_key(ids, sampling, gen=True)
+        if (sampling or {}).get("strata_milestone") is True:
+            keys += " milestone=1"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
@@ -2263,7 +2282,7 @@ class StrataEngine:
             pass
         return EngineSilent(f"{what}; the server ended the engine")
 
-    def session_file(self, action: str, path: str, *, auto_request=None) -> dict:
+    def session_file(self, action: str, path: str, *, auto_request=None, prompt_only=False) -> dict:
         """Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (the caller holds the service FIFO).
         -> {"tokens", "bytes", "ms"}.  SessionRefused (kind, published) when the engine refused or failed the file and
         is still in step (`SERR <kind> <0|1> <reason>`).  Any line this exchange does not allow - an unknown or
@@ -2277,7 +2296,9 @@ class StrataEngine:
         that never ends is still ended."""
         if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
-        command = "SAVE" if action == "save" else "RESTORE"
+        if prompt_only and (action != "save" or getattr(self, "poly_milestone_cap", None) is None):
+            raise ValueError("the engine did not advertise Poly milestone saves")
+        command = ("AUTOSAVE" if prompt_only else "SAVE") if action == "save" else "RESTORE"
         if auto_request is not None:
             if action != "restore" or not self.poly_auto_v1:
                 raise ValueError("the engine did not advertise Poly auto comparison")
@@ -3958,7 +3979,7 @@ class Service:
     # them changes one byte of a saved state, so none of them may decide whether one mounts.
     SAMPLING_KNOBS = frozenset(("temperature", "top_p", "top_k", "min_p", "repetition_penalty",
                                 "frequency_penalty", "presence_penalty", "penalty_last_n", "seed",
-                                "strata_checkpoint", "strata_img_keys", "strata_img_spans", "strata_ds4_marks",
+                                "strata_checkpoint", "strata_img_keys", "strata_img_spans", "strata_ds4_marks", "strata_milestone",
                                 "image_pad"))                                  # 2026-11-22: the rest of #2228
 
     def _auto_store(self):
@@ -3987,8 +4008,9 @@ class Service:
     def auto_save_session(self, ids, gen_ids, sampling) -> None:
         """SAVE and index the current solo conversation. Caller holds the FIFO, including
         when claiming the pending turn: SAVE reads the engine, not a copy of these ids."""
-        if not self.auto_cache_on() or len(ids) < self.slot_save_min_tokens:
-            return
+        if (not self.auto_cache_on() or len(ids) < self.slot_save_min_tokens
+                or getattr(self.engine, "poly_milestone_cap", None) == 0):
+            return  # cap 0: a manual restore may have supplied marks, but never manufacture a full automatic SAVE
         self._auto_save_locked(list(ids) + list(gen_ids or []), ids, sampling)
 
     def _auto_save_locked(self, full, ids, sampling) -> None:
@@ -3997,10 +4019,24 @@ class Service:
             return
         entries = self._auto_index.entries(store)
         keys = self.auto_session_keys(ids, sampling)
-        pairs = auto_sessions.boundary_pairs(full, self.turn_ids, self.slot_save_min_tokens)
+        prompt_only = ((sampling or {}).get("strata_milestone") is True and
+                       type(getattr(self.engine, "poly_milestone_cap", None)) is int)
+        depth = (sampling or {}).get("_poly_native_prompt_end")
+        if prompt_only:
+            if type(depth) is not int or not 0 < depth <= len(full):
+                return
+            full = full[:depth]
+        pairs = auto_sessions.boundary_pairs(full, self.turn_ids, self.slot_save_min_tokens - int(prompt_only))
         if not pairs:
             return
         sha_full = pairs[0][1]
+        if prompt_only:
+            # Same tokens can carry different required anchors after a change of policy/cap.
+            # A shared auto directory must not overwrite a different model/state fingerprint
+            # just because the generated (and therefore model-dependent) suffix was removed.
+            marks_key = (sampling or {}).get("strata_checkpoints") or []
+            identity = json.dumps([sha_full, "milestone", keys, marks_key], separators=(",", ":"), ensure_ascii=True)
+            sha_full = hashlib.sha256(identity.encode("ascii")).hexdigest()
         # Placeholder IDs alone do not distinguish two images with the same row count. Keep their files
         # distinct, while retaining token-only prefix hashes so a state before an image can still match.
         image_keys = (sampling or {}).get("strata_img_keys")
@@ -4022,7 +4058,9 @@ class Service:
             return
         session = auto_sessions.entry_name(sha_full, len(full))
         try:
-            r = self.engine.session_file("save", str(store / session))
+            path = str(store / session)
+            r = (self.engine.session_file("save", path, prompt_only=True) if prompt_only
+                 else self.engine.session_file("save", path))
         except (SessionRefused, ValueError, EngineDied, EngineSilent) as e:
             self.auto_log(f"auto slot save skipped: {e}")
             return
@@ -4036,6 +4074,9 @@ class Service:
         # boundary falls there.
         saved = int(r.get("tokens") or 0)
         marks = r.get("checkpoints")
+        if prompt_only and (saved != depth or not marks or marks[-1] != depth):
+            self.auto_log("auto slot save index skipped: native prompt end did not match")
+            return
         if marks is not None:
             positions = [p for p in marks if 0 < p <= min(saved, len(full))]
             hashes = auto_sessions.prefix_hashes(full, positions)
@@ -4076,13 +4117,15 @@ class Service:
         if store is None:
             return 0
         keys = self.auto_session_keys(ids, sampling)
+        required = ((sampling or {}).get("strata_checkpoints", [])
+                    if (sampling or {}).get("strata_milestone") is True else None)
         try:
             entries = self._auto_index.entries(store)
             # A checkpoint after a short system prompt is still useful in a long request.
             found = auto_sessions.find_best(store, ids, keys, self.model, 1, entries,
                                             int(getattr(self.engine, "max_context", 0) or 0),
                                             (sampling or {}).get("strata_img_keys"),
-                                            (sampling or {}).get("strata_img_spans"))
+                                            (sampling or {}).get("strata_img_spans"), required)
         except OSError:
             return 0
         if found is None:
@@ -4148,9 +4191,7 @@ class Service:
             return 0
         lengths = [length for length, _ in auto_sessions.entry_pairs(meta) if 0 < length <= len(ids)]
         hashes = auto_sessions.prefix_hashes(ids, lengths)
-        n = max((length for length, sha in auto_sessions.entry_pairs(meta)
-                 if hashes.get(length) == sha and auto_sessions.images_match_prefix(
-                     meta.get("image_spans"), (sampling or {}).get("strata_img_spans"), length)), default=0)
+        n, _ = auto_sessions.match_depth(meta, hashes, len(ids), (sampling or {}).get("strata_img_spans"), required)
         # AUTORESTORE has an explicit no-replacement answer, so even a fast
         # successful RESTORED is a real mount. Legacy engines have no such bit.
         if not compare and r["ms"] < 500:
@@ -4925,42 +4966,51 @@ class Service:
         prompt = self.render_prompt(marked, marked_tools, kwargs, roles_resolved=True)
         return self._encode_rendered_prompt(prompt, changed, store)
 
-    def assistant_checkpoint_positions(self, messages, tools, kwargs, ids, *, roles_resolved=False) -> list[int]:
-        """Three stable history positions: first assistant start, fifth-from-last assistant start, last assistant end.
-
-        Each position is rendered and tokenized as a prefix, then accepted only when it is an exact token prefix of
-        the real request. Templates may alter earlier turns based on later messages; such a position is skipped rather
-        than risking a checkpoint whose state does not match the request.
-        """
+    def assistant_checkpoint_positions(self, messages, tools, kwargs, ids, *, roles_resolved=False, milestones=None):
+        """Legacy points and optional new Poly points in priority order. Share exact prefix renders between plans."""
         if not roles_resolved:
             messages = self._request_history(messages, tools, kwargs)
-        assistants = [i for i, message in enumerate(messages) if isinstance(message, dict)
-                      and message.get("role") == "assistant"]
-        if not assistants:
+        assistants = [i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "assistant"]
+        if not assistants and milestones is None:
             return []
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        wanted = [assistants[0], assistants[max(0, len(assistants) - 5)], assistants[-1]]
-        positions = []
+        cached = {}
 
-        def prefix_position(message_count):
-            try:
-                prompt = self.render_prompt(marked[:message_count], marked_tools, kwargs,
-                                            add_generation_prompt=False, roles_resolved=True)
-                prefix = self._encode_rendered_prompt(prompt, changed)
-            except (UndefinedError, ValueError):
-                return None
-            if not (0 < len(prefix) < len(ids)) or ids[:len(prefix)] != prefix:
-                return None
-            return len(prefix)
+        def prefix(count):
+            if count not in cached:
+                cached[count] = None
+                try:
+                    rendered = self.render_prompt(marked[:count], marked_tools, kwargs,
+                                                  add_generation_prompt=False, roles_resolved=True)
+                    tokens = self._encode_rendered_prompt(rendered, changed)
+                except (UndefinedError, ValueError):
+                    return None
+                if 0 < len(tokens) < len(ids) and ids[:len(tokens)] == tokens:
+                    cached[count] = len(tokens)
+            return cached[count]
 
-        for index in wanted[:-1]:
-            position = prefix_position(index)
-            if position is not None:
-                positions.append(position)
-        position = prefix_position(wanted[-1] + 1)
-        if position is not None:
-            positions.append(position)
-        return sorted(set(positions))
+        if milestones is not None:
+            kept = [i for i, m in enumerate(messages) if self.template._keep_turn(i, m, len(messages))]
+            visible = [i for i in kept if messages[i].get("role") == "assistant"]
+            root = None
+            for i in kept:
+                if messages[i].get("role") not in ("system", "developer"):
+                    break
+                root = i + 1
+            m = len(visible)
+            current = m - m % 5
+            counts = ([visible[-1] + 1] if m else []) + ([root] if root is not None else [])
+            if current:
+                counts.append(visible[current - 1] + 1)
+                if current > 5 and m % 5 < 3:  # E5 survives turns 10, 11, 12, but not 13
+                    counts.append(visible[current - 6] + 1)
+            for count in counts:
+                pos = prefix(count)
+                if pos is not None and pos not in milestones:
+                    milestones.append(pos)
+
+        legacy = [assistants[0], assistants[max(0, len(assistants)-5)], assistants[-1]+1] if assistants else []
+        return sorted({p for count in legacy if (p := prefix(count)) is not None})
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -5078,7 +5128,14 @@ class Service:
         if self.truncate_middle and not images:
             ids = self.truncate_prompt_middle(ids, max_new)
         # positions are taken AFTER a middle-trim: they must describe the ids that are actually sent
-        checkpoint_positions = self.assistant_checkpoint_positions(messages, tools, kwargs, ids, roles_resolved=True)
+        # Select after READY, under the same FIFO as automatic restore and GEN. Keep just
+        # positions while queued; a restarted binary need not have the previous one's cap.
+        capable = getattr(self.engine, "poly_milestone_cap", None)
+        plans = [] if type(capable) is int or getattr(self.engine, "ended", False) is True else None
+        legacy = self.assistant_checkpoint_positions(messages, tools, kwargs, ids, roles_resolved=True, milestones=plans)
+        raw_points = sorted(set(legacy + (plans or [])))
+        checkpoint_positions = raw_points
+        mapping = {p: p for p in raw_points}
         self.embeddings.path = None
         self.embeddings.keys = None
         self.embeddings.spans = None
@@ -5091,6 +5148,8 @@ class Service:
                 return Vision.load(src) if isinstance(src, str) else src
             data = [ds_fetch(src) for src in images]
             ids, ds_path, image_spans, checkpoint_positions = self.vision.build(ids, data, checkpoint_positions)
+            # Positive expansions preserve order; only terminal boundaries are filtered.
+            mapping = dict(zip(raw_points, checkpoint_positions))
             self.embeddings.path = ds_path
             self.embeddings.pad = self.vision.image_token
             self.embeddings.spans = image_spans
@@ -5137,10 +5196,10 @@ class Service:
             # A checkpoint is a prefix length, so map it before consuming the token at that boundary.
             # Mapping only requested boundaries avoids another prompt-sized allocation.
             wanted = set(checkpoint_positions)
-            mapped = []
+            mapping = {}
             for j, t in enumerate(ids):
                 if j in wanted:
-                    mapped.append(len(out))
+                    mapping[j] = len(out)
                 if t == pad and (k < len(encoded) if start is None else j > 0 and ids[j - 1] == start):
                     # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
                     if k == len(encoded):
@@ -5155,7 +5214,7 @@ class Service:
                     out.append(t)
             if k != len(encoded):
                 raise ValueError("the prompt and its images do not match")
-            checkpoint_positions = sorted({p for p in mapped if 0 < p < len(out) - 1})
+            mapping = {p: q for p, q in mapping.items() if 0 < q < len(out) - 1}
             ids = out
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -5206,7 +5265,9 @@ class Service:
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
         # Thread-local state follows the request through _run without exposing an internal field in the API.
-        self.checkpoints.positions = checkpoint_positions
+        self.checkpoints.positions = sorted({mapping[p] for p in legacy if p in mapping})
+        self.checkpoints.milestones = None if plans is None else list(dict.fromkeys(
+            mapping[p] for p in plans if p in mapping and 0 < mapping[p] < len(ids)-1))
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
@@ -5556,9 +5617,24 @@ class Service:
                     # #1603: a parallel request stays counted as queued until it is registered as running below -
                     # waiting here for the fifo (an image encode, a /v1/vram resize) left it neither - and one on a
                     # loaded engine has nothing to start, so it does not wait for the fifo at all
+                    legacy_sampling = sampling
+                    def select_after_ready():
+                        cap = getattr(self.engine, "poly_milestone_cap", None)
+                        priority = getattr(self.checkpoints, "milestones", None)
+                        if type(cap) is not int:
+                            return legacy_sampling
+                        # A one-shot request suppresses semantic marks and the immediate write,
+                        # not the native prompt-end or an explicitly enabled idle/shutdown flush.
+                        selected = sorted((priority or [])[:max(0, cap - 1)])
+                        one_shot = (legacy_sampling or {}).get("strata_checkpoint") is False
+                        return {**(legacy_sampling or {}), "strata_milestone": cap > 0, "strata_ds4_marks": False,
+                                **({"_poly_retain": selected} if one_shot else {}),
+                                "strata_checkpoints": [] if one_shot else selected}
+
                     try:
                         if not par:
                             self.ensure_loaded()
+                            sampling = select_after_ready()
                             # A lazy/restarted binary may advertise a different
                             # context or capability than during HTTP preparation.
                             # Don't replace live KV for an impossible Poly GEN.
@@ -5572,6 +5648,7 @@ class Service:
                         elif not (self.loaded() and not self._vision_down()):
                             with self.fifo:
                                 self.ensure_loaded()
+                        sampling = select_after_ready()
                     except BaseException:
                         if par:
                             with self.status_lock:
@@ -5766,6 +5843,17 @@ class Service:
                             if want != tuple(float((sampling or {}).get(k) or 0)
                                              for k in ("temperature", "presence_penalty")):
                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
+                            point_key = "_poly_retain" if (sampling or {}).get("strata_checkpoint") is False else "strata_checkpoints"
+                            if (sampling or {}).get("strata_milestone") and sampling.get(point_key):
+                                # The recovery splice replaces tokens inside the first system turn.
+                                # Its end and the historical assistants move by exactly the edit's
+                                # length, not by the generated suffix appended for this retry.
+                                shift = len(recover_prompt) - len(raw_ids) - len(ids)
+                                system_end = ids.index(self.tok.encode(IM_END, parse_special=True)[0])
+                                relocated = [p + shift if p >= system_end else p
+                                             for p in sampling[point_key]
+                                             if p >= system_end or ids[:p] == recover_prompt[:p]]
+                                sampling = {**sampling, point_key: relocated}
                             prompt = recover_prompt
                             with self.status_lock:
                                 st["reasoning_recoveries"] = recovery_count
@@ -5904,7 +5992,10 @@ class Service:
                                 emitted = raw_ids[native_begin:native_end] + native_tail
                                 if prompt is not ids:
                                     emitted = prompt[len(ids):] + emitted
-                                self._auto_last = (prompt[:len(ids)], emitted, dict(sampling or {}))
+                                save_sampling = dict(sampling or {})
+                                if save_sampling.get("strata_milestone") is True:
+                                    save_sampling["_poly_native_prompt_end"] = len(prompt) - 1
+                                self._auto_last = (prompt[:len(ids)], emitted, save_sampling)
                             if save_turn and len(ids) >= self.slot_save_min_tokens:
                                 # the request WAS save-sized: say out loud when a step skips the checkpoint -
                                 # every one of these reasons used to be silent, which made "no saves" a hunt

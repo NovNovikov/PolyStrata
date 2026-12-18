@@ -85,7 +85,7 @@ class ReadyTimeout(unittest.TestCase):
 import sys
 from pathlib import Path
 flag = Path(__file__).with_suffix('.legacy')
-print('READY 4096 stop' + ('' if flag.exists() else ' poly_auto_v1'), flush=True)
+print('READY 4096 stop' + ('' if flag.exists() else ' poly_auto_v1 poly_milestones=5'), flush=True)
 for line in sys.stdin:
     if line.startswith('QUIT'):
         break
@@ -93,9 +93,11 @@ for line in sys.stdin:
         engine = self.service(script).engine
         engine.restart()
         self.assertTrue(engine.poly_auto_v1 and engine.can_stop)
+        self.assertEqual(engine.poly_milestone_cap, 5)
         (self.root / 'feature.legacy').touch()
         engine.restart()
         self.assertFalse(engine.poly_auto_v1)
+        self.assertIsNone(engine.poly_milestone_cap)
         self.assertTrue(engine.can_stop)
 
     def test_ready_timeout_on_lazy_load_answers_the_request(self):

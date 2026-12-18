@@ -230,7 +230,7 @@ class FakeProc:
     def write(self, s):
         self.sent.append(s)
         cmd, _, path = s.strip().partition(" ")
-        if cmd == "SAVE":
+        if cmd in ("SAVE", "AUTOSAVE"):
             if self.engine.fail:
                 self.engine.lines.put("SERR invalid 0 no complete session to save\n")
             else:
@@ -397,6 +397,70 @@ class Hooks(unittest.TestCase):
         n = self.svc.auto_restore_session(again, self.sampling())
         self.assertEqual(n, 2050)
         self.assertTrue(any(s.startswith("RESTORE ") for s in self.engine.proc.sent))
+
+    def test_milestone_autosave_indexes_native_prompt_end_only(self):
+        self.svc.slot_save_auto = True
+        self.engine.poly_milestone_cap = 5
+        self.engine.saved = len(self.ids) + 2
+        self.engine.saved_marks = [100, 1100, self.engine.saved]
+        sampling = dict(self.sampling(), strata_milestone=True,
+                        strata_checkpoints=[100, 1100], _poly_native_prompt_end=self.engine.saved)
+        self.svc.auto_save_session(self.ids, [9301, 9302, 9303, 9304], sampling)
+        (session, meta), = auto.list_entries(auto.auto_dir(self.dir.name))
+        self.assertTrue(self.engine.proc.sent[-1].startswith("AUTOSAVE "))
+        self.assertEqual(meta["saved_tokens"], self.engine.saved)
+        self.assertEqual(auto.entry_pairs(meta)[0],
+                         (self.engine.saved, auto.prefix_sha(self.ids + [9301, 9302], self.engine.saved)))
+        self.assertTrue(session.endswith(f"-{self.engine.saved}.bin"))
+        before = len(self.engine.proc.sent)
+        self.svc.auto_save_session(self.ids, [9301, 9302, 9303, 9900], sampling)
+        self.assertEqual(len(self.engine.proc.sent), before)
+
+    def test_milestone_lookup_ranks_usable_states_not_largest_token_hash(self):
+        # Same history. A longer one-shot save has only prompt end; the shorter
+        # normal file actually holds the required root and previous milestone.
+        self.svc.slot_save_auto = True
+        self.engine.poly_milestone_cap = 5
+        self.engine.poly_auto_v1 = True
+        files = []
+        for n, marks in ((2000, []), (1950, [100, 550])):
+            self.engine.saved = n - 1
+            self.engine.saved_marks = marks + [n-1]
+            sampling = dict(strata_milestone=True, strata_checkpoints=marks, _poly_native_prompt_end=n-1)
+            self.svc.auto_save_session(self.ids[:n], [9001], sampling)
+            files.append(Path(self.engine.proc.sent[-1].strip().partition(" ")[2]).name)
+        request = dict(strata_milestone=True, strata_checkpoints=[100, 550])
+        self.engine.auto_reply = "RESTORED 1949 1234 1.0"
+        self.assertEqual(self.svc.auto_restore_session(self.ids, request), 1949)
+        self.assertTrue(self.engine.proc.sent[-1].rstrip().endswith(files[1]))
+        # Without the earlier obligations the longer prompt-end wins.
+        self.engine.auto_reply = "RESTORED 1999 1234 1.0"
+        self.assertEqual(self.svc.auto_restore_session(self.ids, dict(request, strata_checkpoints=[])), 1999)
+        self.assertTrue(self.engine.proc.sent[-1].rstrip().endswith(files[0]))
+        # An absent middle obligation still permits every indexed predecessor,
+        # not just the previously requested root. Missing marks beyond a file
+        # end never penalize that file.
+        for points, depth in (([100, 600], 550), ([100, 550, 1960], 1949)):
+            self.assertEqual(self.svc.auto_restore_session(self.ids, dict(request, strata_checkpoints=points)), depth)
+            self.assertTrue(self.engine.proc.sent[-1].rstrip().endswith(files[1]))
+
+    def test_milestone_files_are_distinct_across_models_and_state_keys(self):
+        self.svc.slot_save_auto = True
+        self.engine.poly_milestone_cap = 5
+        self.engine.saved = len(self.ids)-1
+        self.engine.saved_marks = [100, self.engine.saved]
+        scope = dict(strata_milestone=True, strata_checkpoints=[100], _poly_native_prompt_end=self.engine.saved)
+        store = auto.auto_dir(self.dir.name)
+        for model, tune in [('first', .3), ('second', .3), ('second', .4)]:
+            self.svc.model = model
+            sampling = dict(scope, strata_tune={'pcie_frac': tune})
+            self.svc.auto_save_session(self.ids, [9100], sampling)
+        entries = auto.list_entries(store)
+        self.assertEqual(len(entries), 3)
+        for model, tune in [('first', .3), ('second', .3), ('second', .4)]:
+            self.svc.model = model
+            keys = self.svc.auto_session_keys(self.ids, dict(scope, strata_tune={'pcie_frac': tune}))
+            self.assertIsNotNone(auto.find_best(store, self.ids, keys, model, 1, entries))
 
     def test_index_uses_saved_checkpoint_positions_even_below_floor(self):
         self.svc.slot_save_auto = True
@@ -657,6 +721,31 @@ class IdleShutdown(unittest.TestCase):
         self.assertIsNotNone(self.svc._auto_last)
         self.assertEqual(self.auto_files(), [])
         self.svc.slot_save_idle_seconds = 0
+
+    def test_negotiated_deferred_save_omits_generated_suffix(self):
+        self.engine.poly_milestone_cap = 5
+        self.svc.checkpoints.milestones = [20]
+        self.engine.saved = len(self.ids) - 1
+        self.engine.saved_marks = [self.engine.saved]
+        self.deferred_turn()
+        self.svc.auto_idle_save()
+        commands = [s for s in self.engine.proc.stdin.sent if 'SAVE ' in s]
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(commands[0].startswith('AUTOSAVE '), commands)
+        files = self.auto_files()
+        self.assertEqual(len(files), 1)
+        meta = auto.read_meta(files[0].parent, files[0].name)
+        self.assertEqual(meta['prefixes'], [[self.engine.saved, auto.prefix_sha(self.ids, self.engine.saved)]])
+
+    def test_cap_zero_never_falls_back_to_full_automatic_save(self):
+        # Even with physical marks available (e.g. explicit RESTORE of an old file).
+        self.engine.poly_milestone_cap = 0
+        self.engine.saved = len(self.ids)
+        self.engine.saved_marks = [self.engine.saved]
+        self.svc.checkpoints.milestones = []
+        self.deferred_turn()
+        self.svc.auto_idle_save()
+        self.assertEqual(self.auto_files(), [])
 
     def test_idle_cannot_index_a_manual_restore_under_the_previous_turn(self):
         self.deferred_turn()

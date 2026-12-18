@@ -90,7 +90,7 @@ public:
     int64_t resume(const std::vector<int32_t>& ids, const std::vector<int64_t>* desired = nullptr) {
         const int64_t n = (int64_t) ids.size();
         anchors_.clear();
-        semantic_ = desired && !desired->empty() && desired->size() <= 3;
+        semantic_ = desired && !desired->empty() && desired->size() <= 4;
         if (desired) checkpoints_at(*desired);
         size_t best = cur_;
         int64_t at = 0, same = 0;
@@ -125,7 +125,8 @@ public:
             slots_[cur_] = Slot{};
             e_.reset();
         } else if (best != cur_ || at < len(cur())) {
-            const bool parked = best != cur_ && !slots_[best].disk.empty();
+            const bool entering = best != cur_;
+            const bool parked = entering && !slots_[best].disk.empty();
             if (best != cur_ && !enter(best, at, staged)) {
                 // The old conversation has already been parked if possible. No second park
                 // may read back partially replaced rows. Restart this prompt from a clean KV.
@@ -136,7 +137,7 @@ public:
                 const BlobPtr state = staged.loan ? staged.loan : checkpoint(source, at);
                 // The conversation is left at `at`.  If the prompt the client sent for it went on from there, the
                 // client may send that again, so the conversation is parked and this one goes on in a copy.
-                if (!o_.keep_branches || same >= cur().prompt || !branch(at, parked, staged.replace_live))
+                if (!o_.keep_branches || same >= cur().prompt || !branch(at, parked, staged.replace_live, entering))
                     cut(cur(), at);
                 e_.load_state(state->data(), at);
             }
@@ -173,9 +174,9 @@ public:
     /// Before the engine reads the token at `at`; `last` says it is the prompt's last.  Takes a checkpoint if one is
     /// due.  One sits before the last token of every prompt, so coming back to it leaves a token to read and the
     /// logits that come with it.
-    void before(int64_t at, bool last) {
+    void before(int64_t at, bool last, const std::vector<int64_t>* retain = nullptr) {
         if (o_.checkpoints < 1 || at < 1 || (!last && !std::binary_search(anchors_.begin(), anchors_.end(), at))) return;
-        if (const BlobPtr b = mark(at)) e_.save_state(b->data());
+        if (const BlobPtr b = mark(at, last ? retain : nullptr)) e_.save_state(b->data());
     }
 
     /// For an engine that reads past checkpoints in one go, of n tokens from `at`: the checkpoints due after the
@@ -243,7 +244,20 @@ public:
         return at;
     }
     /// The first n tokens of the conversation are the prompt the client sent.
-    void prompt_was(int64_t n) { cur().prompt = std::min(n, len(cur())); }
+    void prompt_was(int64_t n, bool milestone = false, const std::vector<int64_t>* retain = nullptr) {
+        cur().prompt = std::min(n, len(cur()));
+        Slot& s = cur();
+        s.auto_end = milestone && n <= len(s) && n > 1 && checkpoint(s.marks, n - 1) &&
+            std::all_of(anchors_.begin(), anchors_.end(), [&](int64_t p) { return bool(checkpoint(s.marks, p)); }) ? n - 1 : 0;
+        if (s.auto_end) {
+            s.marks.erase(std::remove_if(s.marks.begin(), s.marks.end(), [&](const Checkpoint& m) {
+                // A one-shot requests no new history snapshots. Do not erase a
+                // valid one it borrowed and that a normal swipe can use again.
+                return m.pos != n - 1 && !std::binary_search(anchors_.begin(), anchors_.end(), m.pos) &&
+                       !(retain && std::find(retain->begin(), retain->end(), m.pos) != retain->end());
+            }), s.marks.end());
+        }
+    }
     /// After an engine error: the conversation being read is lost.  The caller resets the engine.
     void drop() {
         if (borrowed(cur()) && return_loan()) cur_ = take(cur_);
@@ -287,7 +301,7 @@ public:
     /// protocol needs, and `flaw`, when given, as the write's own words about it).
     SOut snapshot(const std::filesystem::path& dir, const std::string& name,
                   const std::function<void(uint64_t, uint64_t)>& emit, size_t& file_bytes, bool& published,
-                  const char** flaw = nullptr, std::vector<int64_t>* written_marks = nullptr) {
+                  const char** flaw = nullptr, std::vector<int64_t>* written_marks = nullptr, bool prompt_only = false) {
         file_bytes = 0;
         published = false;
         if (written_marks) written_marks->clear();
@@ -320,7 +334,12 @@ public:
         // a future delta; reopening it here would discard marks added since the GEN.
         Slot& s = cur();
         if (!complete()) return SOut::empty;
-        const int64_t end = len(s), from = saved(s);
+        if (prompt_only && !s.auto_end) {
+            if (flaw) *flaw = "the live slot has no complete milestone prompt";
+            return SOut::checkpoint;
+        }
+        const int64_t end = prompt_only ? s.auto_end : len(s);
+        const int64_t from = prompt_only ? untrimmed_rows(s, end) : saved(s);
         // A missing anchor cannot be repaired by capturing the live end (except
         // at that exact position). Check before any state or row allocation so
         // an impossible SAVE neither copies KV nor reports a misleading OOM.
@@ -337,7 +356,7 @@ public:
             }
         }
         std::vector<Checkpoint> staged;
-        if (s.marks.back().pos != end) {
+        if (!prompt_only && s.marks.back().pos != end) {
             // Reserve the mandatory end before considering any optional copy.
             const BlobPtr hold = blob(e_.state_bytes());
             if (!hold) return SOut::memory;
@@ -360,7 +379,7 @@ public:
         std::vector<SessionFile::StreamRows> tail_rows;
         if (from < end) {   // the rows the engine still holds alone
             const size_t bytes = (size_t) (end - from) * e_.row_bytes();
-            if (o_.session_dir.empty() && (!o_.admit || o_.admit(bytes))) {
+            if (!prompt_only && o_.session_dir.empty() && (!o_.admit || o_.admit(bytes))) {
                 try {
                     fresh = blob(bytes);
                     if (fresh) s.rows.reserve(s.rows.size() + 1);
@@ -396,22 +415,29 @@ public:
         parts.reserve(marks.size());
         for (const Checkpoint& m : marks) {
             // In semantic mode persist the requested anchors, prompt-end state and live end only.
+            if (m.pos > end || (prompt_only && m.pos != end &&
+                !std::binary_search(anchors_.begin(), anchors_.end(), m.pos))) continue;
             if (semantic_ && !std::binary_search(anchors_.begin(), anchors_.end(), m.pos) &&
                 m.pos != s.prompt - 1 && m.pos != end) continue;
             parts.push_back({m.pos, SessionFile::part_of(m.state->data(), m.state->bytes())});
         }
-        if (semantic_ && parts.size() > 5) {
-            if (flaw) *flaw = "the checkpoint set exceeds five states";
+        if (semantic_ && parts.size() > anchors_.size() + 2) {
+            if (flaw) *flaw = "the checkpoint set exceeds its anchors and two ends";
             return SOut::checkpoint;
         }
         std::vector<SessionFile::StreamRows> rows;
         rows.reserve(s.rows.size() + tail_rows.size());
         for (const Rows& r : s.rows)
-            rows.push_back({r.first, r.count, r.keep, SessionFile::part_of(r.blob->data(), r.blob->bytes())});
+            if (r.first < (prompt_only ? from : end))
+                rows.push_back({r.first, r.count, std::min(r.keep, end - r.first),
+                                SessionFile::part_of(r.blob->data(), r.blob->bytes())});
         for (const SessionFile::StreamRows& r : tail_rows) rows.push_back(r);
         if (written_marks) written_marks->reserve(parts.size());
         SessionFile::WStat st;
-        const bool ok = SessionFile::write_stream(dir, name, s.prompt, e_.state_bytes(), e_.row_bytes(), s.seq,
+        std::vector<int32_t> prefix;
+        if (prompt_only) prefix.assign(s.seq.begin(), s.seq.begin() + end);
+        const bool ok = SessionFile::write_stream(dir, name, std::min(s.prompt, end), e_.state_bytes(), e_.row_bytes(),
+                                                  prompt_only ? prefix : s.seq,
                                                   parts, rows, &st, emit);
         file_bytes = st.bytes;
         published = st.published;
@@ -502,10 +528,18 @@ public:
 
     /// The bytes the engine holds that the SAVE of the whole session takes: the seq, the rows it did not save
     /// yet, and one state more than the checkpoints' count (a save takes the state of the conversation's end).
-    size_t save_bytes() const {
+    int64_t save_depth(bool prompt_only = false) const {
+        return prompt_only ? slots_[cur_].auto_end : len(slots_[cur_]);
+    }
+
+    size_t save_bytes(bool prompt_only = false) const {
         const Slot& s = slots_[cur_];
-        return s.seq.size() * 4 + (size_t) (len(s) - saved(s)) * e_.row_bytes() +
-               (s.marks.size() + 1) * e_.state_bytes() + 128;
+        const int64_t depth = save_depth(prompt_only);
+        const auto marks = std::count_if(s.marks.begin(), s.marks.end(), [&](const auto& m) {
+            return m.pos == depth || (m.pos < depth && std::binary_search(anchors_.begin(), anchors_.end(), m.pos));
+        });
+        return (size_t) depth * 4 + (size_t) (prompt_only ? depth : std::max<int64_t>(0, depth - saved(s))) * e_.row_bytes() +
+               (prompt_only ? marks : s.marks.size() + 1) * e_.state_bytes() + 128;
     }
 
     /// Between requests: what the parked conversations hold leaves the process.  On the laptop four parked
@@ -546,6 +580,7 @@ private:
         std::vector<Checkpoint> marks;  // by position
         std::vector<Rows> rows;         // back to back from row 0; a parked conversation has all of its rows
         uint64_t stamp = 0;
+        int64_t auto_end = 0;           // actual checkpoint; remains the same when parking cuts seq/prompt to it
         bool held = false;              ///< the engine sits at this conversation's last token
         std::string disk;               // the session file that holds the blobs; empty: they are here
         std::vector<int64_t> disk_marks;  // where that file's checkpoints are, while its blobs are in it
@@ -654,7 +689,7 @@ private:
             // Compare actual indexed checkpoints, never the length or hash in
             // the Python hint. A parked file can still fail materialization:
             // leave it in the GEN picker, not as a veto on the only usable copy.
-            const auto* desired = query->anchors.size() <= 3 ? &query->anchors : nullptr;
+            const auto* desired = query->anchors.size() <= 4 ? &query->anchors : nullptr;
             const auto n = (int64_t) query->ids.size();
             const int64_t same = common(cur().seq, query->ids);
             query->live = slot_reach(cur(), same, n, cur().held, desired, false);
@@ -795,6 +830,18 @@ private:
     static int64_t len(const Slot& s) { return (int64_t) s.seq.size(); }
     static int64_t saved(const Slot& s) { return s.rows.empty() ? 0 : s.rows.back().first + s.rows.back().keep; }
 
+    // A kept prefix of a layer-major record still has the original physical
+    // stride. Serialize only whole records before the cut, then recapture in
+    // compact device chunks, never by slicing bytes out of a host record.
+    static int64_t untrimmed_rows(const Slot& s, int64_t end) {
+        int64_t from = 0;
+        for (const Rows& r : s.rows) {
+            if (r.keep != r.count || r.count > end - r.first) break;
+            from = r.first + r.count;
+        }
+        return from;
+    }
+
     static int64_t common(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
         size_t n = 0;
         while (n < a.size() && n < b.size() && a[n] == b[n]) ++n;
@@ -850,18 +897,28 @@ private:
 
     // A checkpoint of the current conversation at `at`, its state still to be written.  Null: there is one there,
     // or no memory for it.
-    BlobPtr mark(int64_t at) {
+    BlobPtr mark(int64_t at, const std::vector<int64_t>* retain) {
         Slot& s = cur();
         if (!s.marks.empty() && s.marks.back().pos == at) return nullptr;
         const BlobPtr b = blob(e_.state_bytes());
         if (!b) return nullptr;
         s.marks.push_back({at, b});
-        trim_marks(s);
+        trim_marks(s, retain);
         return b;
     }
 
-    void trim_marks(Slot& s) {
+    void trim_marks(Slot& s, const std::vector<int64_t>* retain = nullptr) {
         while (s.marks.size() > (size_t) o_.checkpoints) {
+            if (retain && !retain->empty() && !semantic_ && o_.checkpoints > 0) {
+                // A one-shot extended the old prompt. Its old prompt-end can give way
+                // to the new end before any exact, already resident R/F/L snapshot.
+                // Never ask reach() or inside() to manufacture an optional hint.
+                const auto end = s.marks.end() - 1;
+                const auto stale = std::find_if(s.marks.begin(), end, [&](const Checkpoint& k) {
+                    return std::find(retain->begin(), retain->end(), k.pos) == retain->end();
+                });
+                if (stale != end) { s.marks.erase(stale); continue; }
+            }
             std::vector<int64_t> pos;
             for (const Checkpoint& m : s.marks) pos.push_back(m.pos);
             s.marks.erase(s.marks.begin() + (std::ptrdiff_t) drop_of(pos));
@@ -894,6 +951,7 @@ private:
         if (at >= len(s)) return;
         s.seq.resize((size_t) at);
         s.prompt = std::min(s.prompt, at);
+        if (at < s.auto_end) s.auto_end = 0;
         while (!s.marks.empty() && s.marks.back().pos > at) s.marks.pop_back();
         while (!s.rows.empty() && s.rows.back().first >= at) s.rows.pop_back();
         if (!s.rows.empty()) s.rows.back().keep = std::min(s.rows.back().keep, at - s.rows.back().first);
@@ -905,15 +963,18 @@ private:
 
     // The parked conversations and what they hold; a blob several of them share counts once.  The current one
     // counts when `with` is its slot.
-    Held held(size_t with, const std::vector<bool>& skip = {}, size_t incoming = SIZE_MAX) const {
+    Held held(size_t with, const std::vector<bool>& skip = {}, size_t incoming = SIZE_MAX,
+              int64_t row_before = INT64_MAX, int64_t mark_through = INT64_MAX) const {
         Held h;
         std::vector<const Blob*> seen;
         for (size_t i = 0; i < slots_.size(); ++i) {
             const Slot& s = slots_[i];
             if (s.seq.empty() || (i == cur_ && i != with) || i == incoming || (!skip.empty() && skip[i])) continue;
             ++h.count;
-            for (const Checkpoint& m : s.marks) seen.push_back(m.state.get());
-            for (const Rows& r : s.rows) seen.push_back(r.blob.get());
+            for (const Checkpoint& m : s.marks)
+                if (i != cur_ || m.pos <= mark_through) seen.push_back(m.state.get());
+            for (const Rows& r : s.rows)
+                if (i != cur_ || r.first < row_before) seen.push_back(r.blob.get());
         }
         std::sort(seen.begin(), seen.end());
         seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
@@ -932,7 +993,11 @@ private:
         // it from both limits, not from the simultaneous physical cost. Any
         // shared blobs still held by another parked slot count once there.
         for (;;) {
-            const Held h = held(cur_, victims, keep);
+            // The outgoing milestone slot retains only these existing blobs. In particular a
+            // layer-major record containing generated rows may be replaced by a compact prefix.
+            // Any other slot still owning the old record is charged its full physical bytes.
+            const Held h = held(cur_, victims, keep, cur().auto_end ? from : INT64_MAX,
+                                cur().auto_end ? end : INT64_MAX);
             if (h.bytes <= budget - extra && h.count <= (size_t) o_.park_slots) break;
             size_t out = slots_.size();
             for (size_t i = 0; i < slots_.size(); ++i)
@@ -959,12 +1024,20 @@ private:
                 for (const auto& m : slots_[i].marks) credit(m.state);
                 for (const auto& r : slots_[i].rows) credit(r.blob);
             }
+            if (cur().auto_end) {
+                for (const auto& m : cur().marks) if (m.pos > end) credit(m.state);
+                for (const auto& r : cur().rows) if (r.first >= from) credit(r.blob);
+            }
             if (growth == extra || !o_.admit(growth)) return false;
         }
         if (from < end) {
             const BlobPtr b = blob(extra);
             if (!b) return false;
             e_.save_rows(from, end - from, b->data());
+            // Only commit after admission and successful allocation/capture. When records are
+            // removed their vector already has room for the replacement (no failing append).
+            while (cur().auto_end && !cur().rows.empty() && cur().rows.back().first >= from)
+                cur().rows.pop_back();
             cur().rows.push_back({b, from, end - from, end - from});
         }
         cut(cur(), end);
@@ -1010,19 +1083,35 @@ private:
     // Copies the rows the current conversation still has only in the engine, up to its last checkpoint; what it
     // read after that cannot be come back to and is dropped.  With a session dir the whole conversation goes to a
     // file there instead of the host memory.  False: it cannot be kept.
-    bool park(size_t keep) {
+    bool park(size_t keep, int64_t need = 0, int64_t device_rows = INT64_MAX) {
         audit::Scope audit_phase("park");
         audit::HostSpan audit_span(__FILE__, __LINE__, "session-park-total");
         Slot& s = cur();
         const bool disk = !o_.session_dir.empty();
         if (borrowed(s)) return return_loan();
-        if ((o_.park_mib < 1 && !disk) || o_.park_slots < 1 || s.marks.empty() || s.marks.back().pos < o_.park_min)
-            return false;
+        const int64_t end = s.marks.empty() ? 0 : s.auto_end ? s.auto_end : s.marks.back().pos;
+        if ((o_.park_mib < 1 && !disk) || o_.park_slots < 1 || !end || end < o_.park_min ||
+            end < need || !checkpoint(s.marks, end)) return false;
         const Clock::time_point t0 = Clock::now();
-        const int64_t end = s.marks.back().pos, from = saved(s);
+        const int64_t backed = std::min(end, saved(s));
+        // On an interior branch immediately after entering a RAM slot, only 'need' rows were
+        // restored to the device. Its untouched suffix must use the original host backing.
+        if (end > device_rows && backed < end) return false;
+        int64_t from = s.auto_end && end <= device_rows ? untrimmed_rows(s, end) : backed;
+        if (!disk && from < backed) {
+            // A sibling may already own the complete strided record. In that case copying
+            // would spend more RAM (and could evict that very sibling) rather than save it.
+            const size_t compact = held(cur_, {}, keep, from, end).bytes;
+            const size_t kept = held(cur_, {}, keep, backed, end).bytes;
+            if (kept - compact <= (size_t) (backed - from) * e_.row_bytes()) from = backed;
+        }
         if (!disk && !park_ram(keep, from, end)) {
-            say("skipped", end, t0, slots_.size());
-            return false;
+            // A compact copy can fail under physical RAM pressure. Reuse an existing strided
+            // prefix if its *full backing* fits the same quota; do not discard a usable slot.
+            if (from >= backed || !park_ram(keep, backed, end)) {
+                say("skipped", end, t0, slots_.size());
+                return false;
+            }
         }
         if (disk) {
             // The file takes the whole chain and all the rows, streamed from where they live: the blobs exist
@@ -1037,6 +1126,7 @@ private:
             std::vector<std::pair<int64_t, SessionFile::SessionPart>> parts;
             parts.reserve(s.marks.size());
             for (const Checkpoint& m : s.marks) {
+                if (m.pos > end) break;
                 // the checkpoints the slot's file already has are in that file
                 if (!whole && std::find(s.disk_marks.begin(), s.disk_marks.end(), m.pos) != s.disk_marks.end())
                     continue;
@@ -1046,7 +1136,7 @@ private:
             rows.reserve(s.rows.size() + 1);
             if (whole) {   // the rows the host holds are the file's
                 for (const Rows& r : s.rows) {
-                    if (r.first < end)
+                    if (r.first < (s.auto_end ? from : end))
                         rows.push_back({r.first, r.count, std::min(r.keep, end - r.first),
                                         SessionFile::part_of(r.blob->data(), r.blob->bytes())});
                 }
@@ -1158,7 +1248,7 @@ private:
 
     // Parks the current conversation whole and goes on at `at` in a copy of its start, which shares what is
     // saved.  False: it cannot be parked.
-    bool branch(int64_t at, bool parked, bool staged_prefix) {
+    bool branch(int64_t at, bool parked, bool staged_prefix, bool entering) {
         const size_t from = cur_;
         // the copy keeps its start's checkpoints and rows: taken before park() clears them, which park()
         // does when the session dir takes them into a file, else the copy would be a sequence nothing
@@ -1179,7 +1269,7 @@ private:
             if (len(cur()) < o_.park_min) return false;
             cur().marks = std::vector<Checkpoint>{};
             cur().held = false;
-        } else if (!park(slots_.size())) return false;
+        } else if (!park(slots_.size(), at, entering ? at : INT64_MAX)) return false;
         const size_t to = take(from);
         const Slot& a = slots_[from];
         Slot b;
@@ -1292,7 +1382,7 @@ private:
         // AUTORESTORE precedes the next GEN: do not inherit the previous
         // request's semantic policy, and leave the live slot unchanged.
         const auto& anchors = probe ? probe->anchors : anchors_;
-        const bool semantic = probe ? !anchors.empty() && anchors.size() <= 3 : semantic_;
+        const bool semantic = probe ? !anchors.empty() && anchors.size() <= 4 : semantic_;
         Slot& s = slots_[i];
         const bool live = i == cur_;
         const auto needs_state = [&](int64_t p) {
@@ -1350,7 +1440,7 @@ private:
         // then at most the configured number of recent states. All other marks
         // stay indexed on disk for an earlier branch or a different semantic set.
         std::vector<int64_t> wanted;
-        const size_t limit = std::min(s.disk_marks.size(), std::max<size_t>(o_.checkpoints, semantic ? 4 : 1));
+        const size_t limit = std::min(s.disk_marks.size(), std::max<size_t>(o_.checkpoints, semantic ? anchors.size() + 1 : 1));
         wanted.reserve(limit);
         for (const int64_t p : s.disk_marks)
             if (needs_state(p) && !checkpoint(s.marks, p)) wanted.push_back(p);
@@ -1718,7 +1808,7 @@ private:
     std::vector<Checkpoint> due_;   // inside()'s checkpoints, until read() makes them the conversation's
     std::vector<int64_t> after_;    // where the conversation's checkpoints are once that read is done
     std::vector<int64_t> anchors_;  // semantic assistant boundaries in the prompt being read
-    bool semantic_ = false;         // this request supplied the supported three semantic points
+    bool semantic_ = false;         // this request supplied the supported semantic points
     int blobs_ = 0;                 // the blobs ever asked for, for a test's fail_blob_at lever
 };
 

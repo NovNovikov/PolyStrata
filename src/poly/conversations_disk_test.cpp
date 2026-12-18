@@ -1408,6 +1408,271 @@ void fallback_test(const std::filesystem::path& dir) {
           "the SAVE produced after a GEN fallback is a complete, bit-exact stand-alone RESTORE");
 }
 
+// Two independent rendered token streams take turns. Drive the real checkpoint scheduler,
+// disk parking and manual SAVE -> RESTORE, not a prediction of the planner's hit count.
+void fixed_milestones(const std::filesystem::path& root, int cap, bool disk) {
+    auto o = options(disk ? root / "park" : std::filesystem::path{});
+    o.checkpoints = cap;
+    o.park_mib = 32;
+    std::filesystem::create_directories(root);
+    Fake e;
+    Conversations<Fake> c(e, o);
+    auto src = text(3127, 3000), other = text(431, 3000);
+    std::copy_n(src.begin(), 3, other.begin());
+    auto end = [](int m) { return 70 + 90*m; };
+    auto points = [&](int m) {
+        std::vector<int64_t> p{end(m), 27};
+        int f = m-m%5;
+        if (f && f != m) p.push_back(end(f));
+        if (f > 5 && m%5 < 3) p.push_back(end(f-5));
+        p.resize(std::min<size_t>(p.size(), cap-1));
+        std::sort(p.begin(),p.end());
+        return p;
+    };
+    auto read = [&](const std::vector<int32_t>& ids, const std::vector<int64_t>& p) {
+        auto at = c.resume(ids, &p);
+        const int64_t n = ids.size();
+        for (int64_t i = at; i < n;) {
+            bool last = i == n-1;
+            auto m = last ? 1 : n-1-i;
+            c.before(i,last);
+            std::vector<std::pair<int64_t, uint8_t*>> due;
+            c.inside(i,m,due);
+            int64_t done = 0;
+            for (const auto& d : due) {
+                e.eval(ids.data()+i+done, d.first-done);
+                done = d.first;
+                if (d.second) e.save_state(d.second);
+            }
+            e.eval(ids.data()+i+done,m-done);
+            c.read(ids.data()+i,m);
+            i += m;
+        }
+        c.prompt_was(n, true);
+        check(e.holds(ids), "each alternating request matches the independently computed cold state and KV");
+        return at;
+    };
+    for (int m=1; m<=16; ++m) {
+        auto p=points(m);
+        const int n=end(m)+35;
+        for (auto family : {&src, &other}) {
+            std::vector<int32_t> ids(family->begin(), family->begin()+n);
+            const auto at=read(ids,p);
+            check(m == 1 ? at == 0 : at >= end(m-1)+34,
+                  "promotion/overlap never forces an unchanged context back to an early old mark");
+            std::vector<int64_t> marks;
+            std::size_t bytes; bool published;
+            const char* name=family==&src ? "a.bin" : "b.bin";
+            auto expected=p; expected.push_back(n-1); expected.push_back(n);
+            check(c.snapshot(root,name,{},bytes,published,nullptr,&marks)==Conversations<Fake>::SOut::saved &&
+                  published && expected==marks, "manual SAVE has all physical semantic marks and both real ends");
+            std::vector<int64_t> automatic;
+            check(c.snapshot(root,"auto.bin",{},bytes,published,nullptr,&automatic,true)==Conversations<Fake>::SOut::saved &&
+                  published && std::equal(automatic.begin(),automatic.end(),expected.begin(),expected.end()-1) &&
+                  e.holds(ids), "automatic SAVE has exactly the active requested points and prompt end, live state unchanged");
+            if (family==&src && (m==12 || m==13)) {
+                Fake r; Conversations<Fake> restarted(r,o);
+                int64_t tokens; std::string err; bool touched;
+                check(restarted.sideload(root/name,0,err,tokens,bytes,touched)==Conversations<Fake>::SLoad::ok,
+                      "fresh process opened standalone milestone file");
+                int rewind=cap>=5 && m==12 ? end(5) : end(10);
+                ids.resize(rewind); ids.push_back(-99);
+                check(restarted.resume(ids)==rewind && r.holds(restarted.seq()),
+                      "fork uses exact persisted checkpoint with its correct original rows");
+            }
+        }
+    }
+}
+
+// A one-shot borrows the same already-evaluated history without requesting
+// any new semantic marks. Its idle file is prompt-only, but the live anchors
+// must survive for the very next regular swipe (with no other slot or file).
+void milestone_one_shot(const std::filesystem::path& dir) {
+    std::filesystem::create_directories(dir);
+    auto o = options({}); o.park_mib = 0; o.checkpoints = 5;
+    Fake e; Conversations<Fake> c(e, o);
+    const auto ids = text(809, 300);
+    const std::vector<int64_t> anchors{20,80,170}, empty, hints{20,80,135,170};
+    const auto run = [&](const auto& wanted, const auto& retain) {
+        const auto at = c.resume(ids, &wanted);
+        for (auto i = at; i < (int64_t)ids.size(); ++i) {
+            c.before(i, i == 299);
+            e.eval(ids.data()+i,1);
+            c.read(ids.data()+i,1);
+        }
+        c.prompt_was(300,true,&retain);
+        check(e.holds(ids), "one-shot sequence kept exact KV");
+        return at;
+    };
+    check(run(anchors, empty)==0 && run(empty,hints)==299, "absent optional 135 never forces a rewind");
+    size_t bytes; bool published; std::vector<int64_t> marks;
+    check(c.snapshot(dir,"oneshot.bin",{},bytes,published,nullptr,&marks,true)==Conversations<Fake>::SOut::saved
+          && marks==std::vector<int64_t>{299}, "one-shot wrote only the prompt end, no optional or phantom anchor");
+    check(run(anchors,empty)==299, "regular swipe after one-shot reuses real R/F/L rather than replaying from zero");
+    check(c.resume(ids,&hints)==80, "an absent optional hint was not manufactured");
+}
+
+// A one-shot extends an exact full-cap prompt instead of swiping the same end.
+void milestone_one_shot_extended() {
+    const auto full = text(809, 350);
+    const std::vector<int64_t> all{20, 80, 170, 230}, empty;
+    for (int cap = 1; cap <= 6; ++cap) {
+        auto o = options({});
+        o.park_mib = 0;
+        o.checkpoints = cap;
+        Fake e;
+        Conversations<Fake> c(e, o);
+        const std::vector<int64_t> anchors(all.begin(), all.begin() + std::min(cap - 1, 4));
+        const auto run = [&](int n, const auto& wanted, const auto& keep) {
+            const std::vector<int32_t> ids(full.begin(), full.begin() + n);
+            const auto at = c.resume(ids, &wanted);
+            for (auto i = at; i < n; ++i) {
+                c.before(i, i == n - 1, &keep);
+                e.eval(ids.data() + i, 1);
+                c.read(ids.data() + i, 1);
+            }
+            c.prompt_was(n, true, &keep);
+            check(e.holds(ids), "one-shot extension leaves the exact model state");
+            return at;
+        };
+        check(run(300, anchors, empty) == 0, "regular turn at configured mark cap");
+        check(run(350, empty, anchors) == 300, "one-shot extension must not rewind");
+        check(run(350, anchors, empty) == 349, "one-shot must not evict R/F/L to retain the obsolete end");
+    }
+}
+
+// A RAM park already ends at the original prompt-end mark. Branching from
+// that parked slot must not subtract the last-token offset a second time.
+void milestone_ram_branch() {
+    auto o = options({});
+    o.park_mib = 32;
+    o.checkpoints = 6;
+    Fake e;
+    Conversations<Fake> c(e, o);
+    const auto a = text(49, 450), b = text(67, 250);
+    auto fork = a;
+    fork[250] ^= 1;
+    const auto run = [&](const std::vector<int32_t>& ids, int expected) {
+        const auto at = c.resume(ids);
+        check(at == expected, "interior fork preserves the original RAM parked milestone");
+        go_on_batch(e,c,ids,at);
+        c.prompt_was(ids.size(),true);
+        check(e.holds(ids), "RAM parked fork keeps the correct rows");
+    };
+    run(a, 0);
+    run(b, 0);
+    run(fork, 200);
+    run(a, 449);
+}
+
+// A full manual SAVE can leave one layer-major RAM record spanning the entire generated
+// tail. The next unrelated turn must park the much smaller prompt when that fits. Under
+// pressure a strided backing that already fits is safe even on an interior parked branch.
+void milestone_ram_physical_budget(const std::filesystem::path& dir, bool pressure) {
+    std::filesystem::create_directories(dir);
+    auto o = options({});
+    o.checkpoints = 5;
+    o.park_mib = pressure ? 2 : 1;
+    bool allow_copy = true;
+    o.admit = [&](size_t n) { return allow_copy || !n; };
+    Fake e;
+    Conversations<Fake> c(e, o);
+    const auto full = text(127, 74000), b = text(129, 10000);
+    std::vector<int32_t> a(full.begin(), full.begin() + 10000);
+    const std::vector<int64_t> points{100, 1000, 8000};
+    const auto read = [&](const std::vector<int32_t>& ids, int64_t expect) {
+        const auto at = c.resume(ids, &points);
+        check(at == expect && e.holds(c.seq()), "parked branch restores the expected bit-exact prefix");
+        for (auto i = at; i < (int64_t)ids.size(); ++i) {
+            c.before(i, i + 1 == (int64_t)ids.size());
+            e.eval(ids.data()+i, 1);
+            c.read(ids.data()+i, 1);
+        }
+        c.prompt_was(ids.size(), true);
+        check(e.holds(ids), "all rows and recurrent state survive RAM repark");
+    };
+    read(a, 0);
+    e.eval(full.data() + a.size(), full.size() - a.size());
+    c.read(full.data() + a.size(), full.size() - a.size());
+    size_t bytes; bool published;
+    check(c.snapshot(dir, "full.bin", {}, bytes, published) == Conversations<Fake>::SOut::saved &&
+          published && e.holds(full), "full SAVE kept the true generated end");
+    allow_copy = !pressure;
+    read(b, 0);
+    const auto physical_rows = pressure ? full.size() : a.size() - 1;
+    check(c.parked() == 1 && c.parked_bytes() == physical_rows*e.row_bytes() + 4*e.state_bytes(),
+          "one RAM slot, exact compact size or charged full fallback allocation");
+    allow_copy = true;
+    auto fork = a;
+    fork[2000] ^= 1;
+    read(fork, 1000);
+    read(a, 9999);
+}
+
+void milestone_autosave(const std::filesystem::path& root, bool disk) {
+    std::filesystem::create_directories(root);
+    auto o = options(disk ? root / "park" : std::filesystem::path{});
+    o.park_mib = 32;
+    o.checkpoints = 6;
+    Fake e;
+    Conversations<Fake> c(e, o);
+    auto a = text(443, 230);
+    auto b = text(440, 122);
+    const std::vector<int64_t> anchors{30,90,120};
+    check(c.resume(a, &anchors) == 0, "fresh milestone request");
+    for (auto i : {30,90,120,199,200,230}) {
+        auto pos = e.at;
+        if (pos == 200) c.prompt_was(200, true);
+        e.eval(a.data() + pos, i - pos);
+        c.read(a.data() + pos, i - pos);
+        c.before(i, i == 199);
+    }
+    std::vector<int64_t> marks;
+    size_t bytes = 0;
+    bool published = false;
+    using C = Conversations<Fake>;
+    check(c.snapshot(root, "full.bin", {}, bytes, published, nullptr, &marks) == C::SOut::saved &&
+          marks == std::vector<int64_t>({30,90,120,199,230}), "manual SAVE keeps generated end");
+    check(c.snapshot(root, "auto.bin", {}, bytes, published, nullptr, &marks, true) == C::SOut::saved &&
+          marks == std::vector<int64_t>({30,90,120,199}), "AUTOSAVE writes only requested marks and prompt end");
+    check(e.holds(a) && c.seq() == a && c.save_depth(true) == 199, "AUTOSAVE leaves live state intact");
+    auto read = [&](const char* name, int depth) {
+        Fake r;
+        C other(r, options({}));
+        bool touched = false;
+        int64_t n = 0;
+        std::string err;
+        check(other.sideload(root / name, 0, err, n, bytes, touched) == C::SLoad::ok && n == depth &&
+              r.holds({a.begin(),a.begin()+depth}), "ordinary standalone RESTORE reads exactly the saved depth");
+        check(other.snapshot(root, "refused.bin", {}, bytes, published, nullptr, nullptr, true) == C::SOut::checkpoint,
+              "non-milestone RESTORE does not enable AUTOSAVE");
+    };
+    read("auto.bin", 199);
+    read("full.bin", 230);
+    auto physical = [&](const auto& path, int expected) {
+        using File = strata::poly::SessionFile;
+        File::Restore in;
+        check(in.open(path, 1000) && in.index(), "open physical KV records");
+        int64_t rows = 0;
+        for (size_t i = 0; i < in.rows; ++i) {
+            const auto& r = in.row(i);
+            check(r.pos == rows && r.keep == r.count &&
+                  r.bytes == (uint64_t) r.count * e.row_bytes(), "record has no hidden generated tail");
+            rows += r.count;
+        }
+        check(rows == expected, "only expected number of physical rows were written");
+    };
+    physical(root / "auto.bin", 199);
+    physical(root / "full.bin", 230);
+    check(c.resume(b) == 0, "unrelated prompt parks the milestone session");
+    if (disk)
+        for (const auto& entry : std::filesystem::directory_iterator(root / "park"))
+            if (entry.path().extension() == ".bin") physical(entry.path(), 199);
+    go_on_batch(e,c,b,0);
+    a.push_back(1);
+    check(c.resume(a, &anchors) == 199 && e.holds(c.seq()), "automatic park reopens only through the prompt end");
+}
+
 }  // namespace
 
 int main() {
@@ -1416,6 +1681,15 @@ int main() {
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("poly-sessions-" + std::to_string(tick));
     std::filesystem::create_directories(dir);
+    for (int cap : {4,5,6})
+        for (bool disk : {false,true}) fixed_milestones(dir/("milestone-"+std::to_string(cap)+"-"+std::to_string(disk)),cap,disk);
+
+    milestone_ram_branch();
+    for (const bool pressure : {false,true}) milestone_ram_physical_budget(dir / "milestone-ram-budget", pressure);
+    milestone_one_shot(dir / "milestone-oneshot");
+    milestone_one_shot_extended();
+    milestone_autosave(dir / "milestone-disk", true);
+    milestone_autosave(dir / "milestone-host", false);
 
     {
         using File = strata::poly::SessionFile;
