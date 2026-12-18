@@ -219,55 +219,56 @@ struct Pictures {
 // Reads a request's pictures and finds their places: each takes the next run of `pad` in ids, a token a row.
 // Those ids then become numbers below zero made from the picture, so that the conversation cache tells a picture
 // from another one of the same size.  Returns what is wrong, or nothing.
-std::string take_pictures(const std::string& path, int32_t pad, int n_embd, std::vector<int32_t>& ids, Pictures& out) {
-    struct Record {
-        int n, nx;
-        size_t off;
-    };
+std::string take_pictures(const std::string& path, int32_t pad, int n_embd, std::vector<int32_t>& ids, Pictures* out) {
+    struct Record { int n, nx; size_t off, at; };
     std::vector<Record> records;
-    out = Pictures{};
-    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (out) *out = Pictures{};
+    struct Close { void operator()(FILE* file) const { std::fclose(file); } };
+    std::unique_ptr<FILE, Close> f(std::fopen(path.c_str(), "rb"));
     if (!f) return "cannot open " + path;
-    std::string err;
-    for (;;) {
-        int32_t hdr[5];   // 'SVE1', rows, rows of a line, lines, a row's floats
-        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-        if (got == 0) break;
-        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[1] > 1 << 20 || hdr[2] < 1 || hdr[3] < 1 ||
-            (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != n_embd) {
-            err = "bad embeddings file (expected strata-vision records of width " + std::to_string(n_embd) + ")";
-            break;
-        }
-        const size_t off = out.rows.size(), count = (size_t) hdr[1] * (size_t) n_embd;
-        out.rows.resize(off + count);
-        if (std::fread(out.rows.data() + off, sizeof(float), count, f) != count) {
-            err = "short embeddings file";
-            break;
-        }
-        records.push_back({hdr[1], hdr[2], off});
-    }
-    std::fclose(f);
-    if (!err.empty()) return err;
-
     size_t i = 0;
-    for (size_t k = 0; k < records.size(); ++k) {
-        const Record& r = records[k];
+    for (;;) {
+        int32_t hdr[5];
+        const size_t got = std::fread(hdr, 1, sizeof hdr, f.get());
+        if (!got && std::feof(f.get())) break;
+        if (got != sizeof hdr || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[1] > 1 << 20 ||
+            hdr[2] < 1 || hdr[3] < 1 || (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != n_embd)
+            return "bad embeddings file (expected strata-vision records of width " + std::to_string(n_embd) + ")";
+        const int n = hdr[1], nx = hdr[2];
         while (i < ids.size() && ids[i] != pad) ++i;
-        for (int j = 0; j < r.n; ++j)
-            if (i + (size_t) j >= ids.size() || ids[i + (size_t) j] != pad)
-                return "picture " + std::to_string(k + 1) + " has " + std::to_string(r.n) +
+        for (int j = 0; j < n; ++j)
+            if ((size_t) j >= ids.size() - i || ids[i + (size_t) j] != pad)
+                return "picture " + std::to_string(records.size() + 1) + " has " + std::to_string(n) +
                        " rows and the prompt fewer places for it";
-        const float* rows = out.rows.data() + r.off;
-        const int32_t grid[2] = {r.n, r.nx};
-        const uint64_t h = fnv1a(rows, (size_t) r.n * (size_t) n_embd * sizeof(float), fnv1a(grid, sizeof grid));
-        for (int j = 0; j < r.n; ++j)
-            ids[i + (size_t) j] = -1 - (int32_t) ((h + (uint64_t) j * 0x9E3779B97F4A7C15ull) >> 33);
-        out.at.push_back({(int64_t) i, r.n, r.nx, rows});
-        i += (size_t) r.n;
+        const size_t count = (size_t) n * n_embd;
+        const int32_t grid[2] = {n, nx};
+        uint64_t h = fnv1a(grid, sizeof grid);
+        if (out) {
+            const size_t off = out->rows.size();
+            out->rows.resize(off + count);
+            float* rows = out->rows.data() + off;
+            if (std::fread(rows, sizeof(float), count, f.get()) != count) return "short embeddings file";
+            h = fnv1a(rows, count * sizeof(float), h);
+            records.push_back({n, nx, off, i});  // install the pointers after the last resize
+        } else {
+            // AUTORESTOREI: compare the very same native identities without a second resident image tensor.
+            uint8_t buf[16384];
+            for (size_t left = count * sizeof(float); left;) {
+                const size_t part = std::min(left, sizeof buf);
+                if (std::fread(buf, 1, part, f.get()) != part) return "short embeddings file";
+                h = fnv1a(buf, part, h);
+                left -= part;
+            }
+        }
+        for (int j = 0; j < n; ++j)
+            ids[i + j] = -1 - (int32_t) ((h + (uint64_t) j * 0x9E3779B97F4A7C15ull) >> 33);
+        i += n;
     }
     if (std::find(ids.begin() + (std::ptrdiff_t) i, ids.end(), pad) != ids.end())
         return "the prompt has more pictures than the embeddings file";
     if (!ids.empty() && ids.back() < 0) return "a prompt cannot end in a picture";
+    if (out) for (const Record& r : records)
+        out->at.push_back({(int64_t) r.at, r.n, r.nx, out->rows.data() + r.off});
     return {};
 }
 
@@ -381,6 +382,10 @@ struct Session {
     static CacheOptions with_floor(const CacheFlags& f, int max_context) {
         CacheOptions o = f.o;
         o.log = stderr;
+        o.restore_wait = [](const char* phase, uint64_t bytes) {
+            std::printf("SWAIT %s %lld\n", phase, (long long)session_phase_limit_s(bytes));
+            std::fflush(stdout);
+        };
         o.restore_max_tokens = (uint64_t) max_context;
         o.restore_floor_bytes = (uint64_t) f.min_free_mib << 20;
         o.restore_available = [] { return strata::core::available_host_bytes(); };
@@ -395,6 +400,7 @@ struct Session {
 
     struct Result {
         int64_t produced = 0, resume = 0, read = 0;
+        int64_t prompt_end = 0, saved_end = 0;
         int64_t gave_way = -1;   // where `between` stopped the read
         int64_t guessed = 0, guessed_right = 0;
         double prompt_ms = 0, decode_ms = 0;
@@ -410,12 +416,12 @@ struct Session {
                     const std::vector<int64_t>& checkpoints,
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr, bool milestone = false,
-                    const std::vector<int64_t>* retain = nullptr) {
+                    const std::vector<int64_t>* retain = nullptr, bool end_mode = false) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
-        r.resume = kept.resume(ids, &checkpoints);
+        r.resume = kept.resume(ids, &checkpoints, end_mode ? retain : nullptr);
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
@@ -483,7 +489,9 @@ struct Session {
             }
         }
         engine.end_read();
-        kept.prompt_was(n, milestone && std::strcmp(r.finish, "cancel") != 0, retain);
+        if (end_mode && std::strcmp(r.finish, "cancel") != 0)
+            r.prompt_end = kept.full_prompt_was(n);
+        else kept.prompt_was(n, milestone && std::strcmp(r.finish, "cancel") != 0, retain);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
 
@@ -604,6 +612,7 @@ struct Session {
             }
         }
         r.decode_ms = ms_since(t0);
+        if (end_mode) r.saved_end = kept.full_end();
         if (trace_policy) {
             std::fprintf(stderr, "strata-poly: draft-policy begin produced=%lld rounds=%zu decode_ms=%.3f\n",
                          (long long) r.produced, policy_trace.size(), r.decode_ms);
@@ -625,7 +634,7 @@ struct Session {
 // the key image_pad, the token whose runs in the ids are the pictures' places. `checkpoints` holds semantic chat
 // boundary positions, as token-prefix lengths, supplied by the server after rendering the template.
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, std::vector<int64_t>& checkpoints,
-               std::string& pictures, std::vector<int32_t>& ids, bool& milestone, std::vector<int64_t>& retain) {
+               std::string& pictures, std::vector<int32_t>& ids, bool& milestone, std::vector<int64_t>& retain, bool& end_mode) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     char* p = nullptr;
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
@@ -634,6 +643,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     checkpoints.clear();
     retain.clear();
     milestone = false;
+    end_mode = false;
     for (;;) {   // key=value tokens, then the file and the ids
         while (*p == ' ') ++p;
         const char* start = p;
@@ -657,6 +667,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "seed") s.seed = std::strtoull(v, nullptr, 10);
         else if (key == "image_pad") pad = (int32_t) std::atoi(v);
         else if (key == "milestone") milestone = std::string_view(v) == "1";
+        else if (key == "end_mode") end_mode = std::string_view(v) == "1";
         else if (key == "checkpoints" || key == "retain") {
             auto& points = key == "retain" ? retain : checkpoints;
             const char* q = v;
@@ -674,7 +685,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     }
     pictures.clear();
     if (geni) {
-        const char* end = std::strchr(p, ' ');
+        const char* end = end_mode ? std::strrchr(p, ' ') : std::strchr(p, ' ');
         if (!end || end == p || pad < 0) return false;
         pictures.assign(p, (size_t) (end - p));
         p = const_cast<char*>(end);
@@ -708,7 +719,7 @@ int serve(Session& ss, const Options& o) {
     if (!ss.flags.o.session_dir.empty())
         std::printf("INFO session_dir=%s session_max_mib=%lld\n", SessionFile::to_utf8(ss.flags.o.session_dir).c_str(),
                     (long long) ss.flags.o.session_max_mib);
-    std::printf("READY %d stop poly_auto_v1 poly_milestones=%d\n", engine.max_context(), ss.flags.o.checkpoints);
+    std::printf("READY %d stop poly_auto_v1 poly_milestones=%d poly_prompt_end_v1 poly_auto_images_v1\n", engine.max_context(), ss.flags.o.checkpoints);
     std::fflush(stdout);
 
     static Lines lines;   // its thread may still be in a read when this function returns
@@ -833,7 +844,7 @@ int serve(Session& ss, const Options& o) {
         // write whole sessions to their store and come back with them.  The answers' shapes and refusal words
         // are the Qwen engine's (src/program/generate.cpp): the server reads the lines without caring which
         // engine speaks them, and the same store gives it both.
-        const bool compare = line.rfind("AUTORESTORE ", 0) == 0;
+        const bool compare = line.rfind("AUTORESTORE ", 0) == 0 || line.rfind("AUTORESTOREI ", 0) == 0;
         const bool prompt_only = line.rfind("AUTOSAVE ", 0) == 0;
         if (compare || prompt_only || line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
             const bool want = prompt_only || line.rfind("SAVE ", 0) == 0;
@@ -841,7 +852,9 @@ int serve(Session& ss, const Options& o) {
             size_t start = prompt_only ? 9 : want ? 5 : 8;
             std::string path;
             try {
-                if (!compare || query.parse(line, engine.max_context(), start, engine.n_vocab()))
+                if (!compare || (query.parse(line, engine.max_context(), start, engine.n_vocab()) &&
+                    (query.picture.empty() || (engine.sees() && take_pictures(std::string(query.picture), query.pad,
+                        engine.n_embd(), query.ids, nullptr).empty()))))
                     path = SessionFile::path_argument(line, start);
             } catch (const std::bad_alloc&) {
                 std::printf("SERR memory 0 cannot allocate session command\n");
@@ -874,8 +887,13 @@ int serve(Session& ss, const Options& o) {
                     } else {
                         std::error_code ec;
                         const auto fs = std::filesystem::space(home, ec);
-                        const size_t need = ss.kept.save_bytes(prompt_only);
-                        if (!ec && fs.available < (uint64_t) need + ((uint64_t) ss.flags.min_save_free_mib << 20)) {
+                        // A full-end SAVE has E already, and also writes previously backed
+                        // rows. Enforce the space actually consumed by its packed staging file.
+                        const bool packed_cap = !prompt_only && ss.kept.full_end_mode();
+                        const uint64_t floor = (uint64_t) ss.flags.min_save_free_mib << 20;
+                        const uint64_t ceiling = ec ? UINT64_MAX : fs.available > floor ? fs.available - floor : 0;
+                        const size_t need = packed_cap ? 1 : ss.kept.save_bytes(prompt_only);
+                        if (!ec && ceiling < need) {
                             std::fprintf(stderr, "strata-poly: the file needs %zu MiB, %lld of the disk besides; %s "
                                                  "has %llu MiB free\n",
                                          need >> 20, ss.flags.min_save_free_mib, path.c_str(),
@@ -895,7 +913,8 @@ int serve(Session& ss, const Options& o) {
                                                                              (unsigned long long) total);
                                                                  std::fflush(stdout);
                                                              },
-                                                             bytes, published, &flaw, &written_marks, prompt_only);
+                                                             bytes, published, &flaw, &written_marks, prompt_only,
+                                                             packed_cap ? ceiling : UINT64_MAX);
                             if (out == strata::poly::Conversations<Engine>::SOut::empty) {
                                 refuse("invalid", false, "no complete session to save");
                             } else if (out == strata::poly::Conversations<Engine>::SOut::checkpoint) {
@@ -1087,9 +1106,9 @@ int serve(Session& ss, const Options& o) {
             std::fflush(stdout);
             continue;
         }
-        bool milestone = false;
+        bool milestone = false, end_mode = false;
         std::vector<int64_t> retain;
-        if (!parse_gen(line, max_new, s, pad, checkpoints, file, ids, milestone, retain)) {
+        if (!parse_gen(line, max_new, s, pad, checkpoints, file, ids, milestone, retain, end_mode)) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
             continue;
@@ -1109,13 +1128,14 @@ int serve(Session& ss, const Options& o) {
         std::string wrong;
         if (file.empty()) pictures = Pictures{};
         else if (!engine.sees()) wrong = "this model does not read pictures";
-        else wrong = take_pictures(file, pad, engine.n_embd(), ids, pictures);
+        else wrong = take_pictures(file, pad, engine.n_embd(), ids, &pictures);
         if (!wrong.empty()) {
             std::printf("ERR %s\n", wrong.c_str());
             std::fflush(stdout);
             continue;
         }
 
+        end_mode = end_mode && slots.empty() && ss.flags.o.checkpoints > 0;
         const auto exchange_before = engine.exchange_stats();
         strata::poly::audit::begin_request();
         engine.reset_stage_stats();   // the staging counters are per request
@@ -1207,7 +1227,7 @@ int serve(Session& ss, const Options& o) {
                     }
                     std::fflush(stdout);
                 },
-                slots.empty() ? nullptr : &between, milestone, &retain);
+                slots.empty() ? nullptr : &between, milestone, &retain, end_mode);
 #ifdef STRATA_POLY_CUDA_PROFILER
             capture.stop();
 #endif
@@ -1267,9 +1287,19 @@ int serve(Session& ss, const Options& o) {
         strata::poly::audit::collect();
         strata::poly::audit::report("request");
         engine.print_stage_stats("request");   // the staging and the DMA window over the whole request
-        std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0\n", (long long) r.produced, n,
+        std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0", (long long) r.produced, n,
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
+        if (end_mode) {
+            std::printf(" prompt_end=%lld saved_end=%lld kept_marks=", (long long) r.prompt_end,
+                        (long long) r.saved_end);
+            bool first_mark = true;
+            if (r.prompt_end) ss.kept.full_marks([&](int64_t p) {
+                std::printf("%s%lld", first_mark ? "" : ",", (long long) p);
+                first_mark = false;
+            });
+        }
+        std::putchar('\n');
         std::fflush(stdout);
         engine.print_memory("request");
         engine.trim();
@@ -1826,7 +1856,7 @@ int main(int argc, char** argv) {
             if (!images.empty()) {
                 if (!engine.sees()) throw std::runtime_error("this model does not read pictures");
                 if (image_pad < 0) throw std::runtime_error("--images needs --image-pad");
-                const std::string wrong = take_pictures(images, image_pad, engine.n_embd(), ids, pictures);
+                const std::string wrong = take_pictures(images, image_pad, engine.n_embd(), ids, &pictures);
                 if (!wrong.empty()) throw std::runtime_error(wrong);
             }
             rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs);

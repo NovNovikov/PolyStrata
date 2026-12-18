@@ -72,6 +72,56 @@ old checkpoint policy. Existing files remain readable. On migration or an edited
 absent required checkpoint must be rebuilt starting from a real earlier state, sometimes from
 zero; a matching prefix in a different conversation is not a guarantee of an available state.
 
+### Optional: freeze prompt ends, save the generated end
+
+Set **`"checkpoint_mode": "prompt-end"`** at the top level of the server config (for
+example `strata-mimo-mopd-q2k.json`, **not** inside engine `args`) and restart the
+launcher. Or pass `--checkpoint-mode prompt-end` to `serve/server.py`. Rebuild
+`strata-poly` as well as updating the server. This mode needs the matching solo Poly
+engine; an old binary or batch engine does not silently substitute a different policy.
+Omit the setting or use `semantic` to get the default policy above.
+
+There is **no latest-assistant (L) checkpoint** in this mode. S remains the verified
+initial instruction block. P is the state immediately before the final native prompt
+token (the engine reads that token for logits). E is the live end **after decode**, at
+the number of tokens the engine actually committed; an emitted but uncommitted last
+token is not part of E. With `--slot-save-auto`, server files index and save E as well
+as P. Automatic engine parks keep E too, independently of server autosave. Reuse
+requires matching tokens, including the rendered generation header; a difference inside an
+answer can make P useful when E no longer matches. On image requests the updated
+engine compares the embedded rows too before replacing a better live state.
+
+| Historical assistant count in this request | Frozen P retained, apart from current P |
+| --- | --- |
+| 5 | P5 is both the current P and F1 |
+| 6–9 | F1 |
+| 10 | F1; P10 becomes F2 |
+| 11–12 | F2 and F1 |
+| 13–14 | F2 |
+
+Repeating the same assistant count does not move an existing F if its token prefix still matches.
+F is an **actual earlier P**, not a re-render of an historical assistant. If turn 5 was
+skipped, no F1 is manufactured. A changed history or image discards incompatible hints;
+a missing hint never forces prefill or a shorter restore. A bounded journal
+(`.poly-prompt-ends-v1.json` in the engine's session directory, otherwise in the enabled
+server autosave directory) remembers up to 512 observed ordinal/prefix identities, not
+prompts or KV. Without disk caching it stays in RAM. Deleting the journal loses labels,
+not sessions. Old manual saves remain readable. The server keeps this automatic index
+separate by mode, template, model shard file identities at load, KV format and expert
+routing settings. Use a separate **engine parking directory** for each model and incompatible
+configuration as usual: engine-managed parks are separate from this server index.
+
+`--prompt-cache 4` suffices for S, both overlapping Fs and P. With a smaller limit P
+comes first, then S, the current F and the previous F; P coinciding with F uses one
+slot. E is the one additional state already allowed for a full SAVE. At 0 automatic
+checkpoint creation stays off. Existing autosave minimum sizes, idle/one-shot rules,
+memory admission and disk limits still apply. Full files can be larger than in the
+default mode and capturing a distinct E takes an additional native state copy. If the
+cache RAM floor or allocation refuses that copy, P stays usable and the automatic
+full file is skipped; a later explicit SAVE can try again. A new full auto file
+whose packed size plus index exceeds the entire server store cap is discarded
+without evicting older usable files. Staging still needs free disk space.
+
 ## What was checked before the first run
 
 `poly_mimo2_attn_test` compares both new kernels against a separate scalar double reference: the split and the

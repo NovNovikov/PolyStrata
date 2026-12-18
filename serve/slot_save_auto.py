@@ -121,7 +121,7 @@ def strict_auto_name(name: str) -> bool:
         return False
     sha, dash, num = stem.partition("-")
     return (dash == "-" and len(sha) == 16 and all(c in "0123456789abcdef" for c in sha)
-            and num.isdigit() and int(num) > 0)
+            and num.isascii() and num.isdecimal() and int(num) > 0)
 
 
 def write_meta(dir: Path, session: str, meta: dict) -> None:
@@ -135,7 +135,7 @@ def write_meta(dir: Path, session: str, meta: dict) -> None:
 def read_meta(dir: Path, session: str) -> dict | None:
     try:
         return json.loads((dir / meta_name(session)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -143,7 +143,7 @@ def _meta_length(meta: dict) -> int:
     """The full length for ordering (a corrupt value sorts first, never crashes)."""
     try:
         return int(meta.get("ntokens") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
@@ -176,16 +176,18 @@ def entry_pairs(meta: dict) -> list[tuple[int, str]]:
     if isinstance(pairs, list) and pairs:
         out = []
         for item in pairs:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
             try:
                 length, sha = int(item[0]), str(item[1])
-            except (TypeError, ValueError, IndexError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if length > 0 and len(sha) == 64:
                 out.append((length, sha))
         return sorted(set(out), reverse=True)
     try:
         return [(int(meta.get("ntokens") or 0), str(meta.get("sha256") or ""))]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return []
 
 
@@ -249,7 +251,7 @@ def find_best(dir: Path, ids, keys: str, model: str, floor: int,
         if max_saved_tokens > 0:
             try:
                 saved = int(meta.get("saved_tokens") or meta.get("ntokens") or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if saved > max_saved_tokens:
                 continue
@@ -268,7 +270,7 @@ def find_best(dir: Path, ids, keys: str, model: str, floor: int,
     for session, meta in entries:
         try:
             size = int(meta.get("ntokens") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             size = 0
         usable, raw = match_depth(meta, hashes, n_all, image_spans, required)
         if not raw:
@@ -348,6 +350,12 @@ def evict(dir: Path, max_count: int, max_bytes: int, entries=None) -> None:
                 os.remove(dir / name)
             except OSError:
                 pass
+
+
+def pair_bytes(directory: Path, session: str) -> int:
+    """The retained cost, including the index and any engine sidecar."""
+    return ((directory / session).lstat().st_size + (directory / meta_name(session)).lstat().st_size
+            + _sidecar_size(directory, session))
 
 
 def _sidecar_size(dir: Path, session: str) -> int:

@@ -13,11 +13,15 @@ namespace strata::poly {
 struct AutoRestore {
     std::vector<int32_t> ids;
     std::vector<int64_t> anchors;
+    std::string_view picture; // borrowed from the command line until the comparison is complete
+    int32_t pad = -1;
     int64_t live = 0, candidate = 0;
 
     // AUTORESTORE <count> <id,id,...> <checkpoint,...|-> <unquoted path>
     // The path is last and retains spaces. Reject partial lists before any file access.
     bool parse(std::string_view line, int64_t context, size_t& path_at, int64_t vocab = INT64_MAX) {
+        picture = {};
+        pad = -1;
         ids.clear();
         anchors.clear();
         const auto token = [&]() {
@@ -49,7 +53,15 @@ struct AutoRestore {
         const size_t size = line.size();
         int64_t count;
         // A GEN must leave room for at least one new token.
-        if (token() != "AUTORESTORE" || !number(token(), count) || count <= 0 || count >= context ||
+        const auto cmd = token();
+        if (cmd == "AUTORESTOREI") {
+            size_t bytes = 0;
+            if (!number(token(), pad) || pad >= vocab || !number(token(), bytes) || !bytes ||
+                bytes >= line.size() || line[bytes] != ' ') return false;
+            picture = line.substr(0, bytes);
+            line.remove_prefix(bytes + 1);
+        } else if (cmd != "AUTORESTORE") return false;
+        if (!number(token(), count) || count <= 0 || count >= context ||
             !list(token(), ids, false) || (int64_t) ids.size() != count) return false;
         const auto points = token();
         if (points != "-" && !list(points, anchors, true)) return false;

@@ -246,7 +246,7 @@ public:
                              const std::vector<StreamRows>& rows, WStat* st = nullptr,
                              const std::function<void(uint64_t, uint64_t)>& say = {},
                              const std::string& parent = {}, uint64_t branch_at = 0,
-                             const ParkWrite* park = nullptr) {
+                             const ParkWrite* park = nullptr, uint64_t max_file_bytes = UINT64_MAX) {
         if (st) *st = WStat{};
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -277,7 +277,7 @@ public:
             ~Temp() { if (exists) { std::error_code ec; std::filesystem::remove(path, ec); } }
         } scratch{tmp};
         std::unique_ptr<FILE, FileClose> file(f);
-        const uint64_t limit = park ? park->max_bytes : std::numeric_limits<uint64_t>::max();
+        const uint64_t limit = park ? park->max_bytes : max_file_bytes;
         const auto flush_dir = [&]() -> int {   // 1 (no flush available), 0 (flushed), -1 (flush refused)
 #ifdef _WIN32
             return 1;
@@ -354,7 +354,8 @@ public:
             }
             packer.finish();
             if (packer.failed()) {
-                fail = packer.limited() ? "the packed park exceeds its available byte budget" : "the write fell short";
+                fail = packer.limited() ? (park ? "the packed park exceeds its available byte budget" :
+                                                "the packed session exceeds its available byte budget") : "the write fell short";
                 no_room = packer.limited() || lacked(errno);
                 return false;
             }
@@ -363,15 +364,15 @@ public:
         const bool delta = !parent.empty();
         const uint64_t header_bytes = delta ? 128 : 56;
         if (header_bytes > limit || seq.size() > (limit - header_bytes) / sizeof(int32_t)) {
-            if (st) { st->fail = "the park header exceeds its available byte budget"; st->no_room = true; }
+            if (st) { st->fail = park ? "the park header exceeds its available byte budget" : "the session header exceeds its available byte budget"; st->no_room = true; }
             return false;
         }
         const auto room = [&](uint64_t header) {
-            if (!park) return true;
+            if (!park && limit == UINT64_MAX) return true;
             const int64_t pos = tell(f);
             if (pos < 0) { fail = "the file position could not be read"; return false; }
             if ((uint64_t) pos > limit || header > limit - (uint64_t) pos) {
-                fail = "a park record header exceeds its available byte budget";
+                fail = park ? "a park record header exceeds its available byte budget" : "a session record header exceeds its available byte budget";
                 no_room = true;
                 return false;
             }

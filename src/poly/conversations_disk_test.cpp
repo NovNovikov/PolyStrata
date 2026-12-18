@@ -47,6 +47,7 @@ struct Fake {
     size_t state = 8;
     bool sparse_state = false;
     bool fail_device_write = false;
+    bool fail_device_read = false;
     std::vector<uint64_t> a = std::vector<uint64_t>(ctx), b = std::vector<uint64_t>(ctx);
 
     void reset() { h = 1, at = 0; }
@@ -68,6 +69,7 @@ struct Fake {
     void load_state(const uint8_t* src, int64_t pos) { std::memcpy(&h, src, 8), at = pos; }
     size_t row_bytes() const { return 16; }
     void save_rows(int64_t first, int64_t n, uint8_t* dst) const {
+        if (fail_device_read) throw std::runtime_error("device read refused");
         std::memcpy(dst, &a[(size_t) first], (size_t) n * 8);
         std::memcpy(dst + n * 8, &b[(size_t) first], (size_t) n * 8);
     }
@@ -575,6 +577,12 @@ void auto_compare_test(const std::filesystem::path& dir) {
     check(q.parse(line, 5, off, 23) && q.ids == std::vector<int32_t>{22, 11, 0, 9} &&
           q.anchors == std::vector<int64_t>{1, 2} && File::from_utf8(File::path_argument(line, off)) == path,
           "auto command keeps the entire path and the same points as GEN");
+    const std::string picture = "synthetic image.sve";
+    const auto cmp = "AUTORESTOREI 11 " + std::to_string(picture.size()) + " " + picture + " 4 22,11,0,9 1,2 " + File::to_utf8(path);
+    check(q.parse(cmp, 5, off, 23) && q.pad == 11 && q.picture == picture && q.ids[1] == 11 &&
+          File::from_utf8(File::path_argument(cmp, off)) == path, "image comparison preserves both paths and positions");
+    check(!q.parse("AUTORESTOREI 3 999 p 2 1,3 - b", 5, off, 23) &&
+          !q.parse("AUTORESTOREI 23 1 p 2 1,3 - b", 5, off, 23), "invalid image query must not replace a slot");
     check(q.parse("AUTORESTORE 1 0 - a", 2, off, 1) && q.anchors.empty(), "no anchors");
     check(!q.parse(line, 4, off, 23) && !q.parse(line, 5, off, 22),
           "no replacement when the next GEN cannot start: context exhausted or first token outside vocabulary");
@@ -922,23 +930,35 @@ void late_restore_test(const std::filesystem::path& dir) {
         f.write((const char*) &bad_run, sizeof bad_run);
         check((bool) f, "damaged last packed run fixture");
     }
-    for (bool disk : {false, true}) {
-        auto o = options(disk ? dir / "cache" : std::filesystem::path{});
+    for (bool disk : {false, true}) for (bool full : {false, true}) for (bool automatic : {false, true}) {
+        auto o = options(disk ? dir / ("cache-" + std::to_string(full) + std::to_string(automatic)) :
+                                    std::filesystem::path{}, 1);
+        o.park_mib = 8;
+        int phases = 0;
+        o.restore_wait = [&](const char*, uint64_t) { ++phases; };
         Fake e;
         Conversations<Fake> c(e, o);
         auto live = text(97, 130);
         go_on_batch(e, c, live, c.resume(live));
+        strata::poly::AutoRestore query;
+        query.ids = ids;
+        query.ids.push_back(1);
+        auto* q = automatic ? &query : nullptr;
+        if (full) {
+            c.full_prompt_was(live.size());
+            check(c.full_end() == (int64_t)live.size(), "outgoing live full state ready for optional park");
+        }
         std::string err;
         int64_t n;
         size_t bytes;
         bool touched = false;
-        check(c.sideload(bad, 0, err, n, bytes, touched) == Load::unreadable && !touched &&
-              c.seq() == live && e.holds(live), "last malformed block is refused before the first GPU write");
+        check(c.sideload(bad, 0, err, n, bytes, touched, q) == Load::unreadable && !touched &&
+              c.seq() == live && e.holds(live) && phases == 0 && !c.parked(), "last malformed block is refused before the first GPU write");
         bool threw = false;
         e.fail_device_write = true;
-        try { c.sideload(good, 0, err, n, bytes, touched); }
+        try { c.sideload(good, 0, err, n, bytes, touched, q); }
         catch (const std::runtime_error&) { threw = true; }
-        check(threw && touched, "a device error is fatal, not an ordinary, reversible refusal");
+        check(threw && touched && phases == (full && automatic ? 2 : 0), "a device error is fatal, not an ordinary, reversible refusal");
     }
 }
 
@@ -1673,6 +1693,276 @@ void milestone_autosave(const std::filesystem::path& root, bool disk) {
     check(c.resume(a, &anchors) == 199 && e.holds(c.seq()), "automatic park reopens only through the prompt end");
 }
 
+void prompt_end_admission(const std::filesystem::path& dir, bool fail_blob) {
+    std::filesystem::create_directories(dir);
+    auto o = options({});
+    bool admitting = false;
+    o.admit = [&](size_t) { return admitting; };
+    if (fail_blob) o.fail_blob_at = 2;
+    Fake e;
+    Conversations<Fake> c(e, o);
+    const auto ids = text(773, 60);
+    go_on_batch(e, c, ids, c.resume(ids));
+    check(c.full_prompt_was(60) == 59, "F remains available before an optional E copy");
+    admitting = fail_blob;
+    check(c.full_end() == 0, "automatic E must not bypass admission or report an unavailable state");
+    std::vector<int64_t> marks;
+    c.full_marks([&](int64_t p) { marks.push_back(p); });
+    check(marks == std::vector<int64_t>{59} && e.holds(ids), "a refused E doesn't invalidate P or live KV");
+    size_t bytes;
+    bool published;
+    admitting = true;
+    check(c.snapshot(dir, "manual.bin", {}, bytes, published, nullptr, &marks) == Conversations<Fake>::SOut::saved
+          && marks == std::vector<int64_t>{59, 60}, "manual SAVE can still retry after a refused automatic E");
+}
+
+// A clean RAM or verified disk park is already a usable candidate. Mounting a duplicate auto file
+// first would replace the *other* live chat before GEN could park it.
+enum class ParkFault { none, truncated, optional_payload, required_payload, outgoing_read, incoming_write };
+void parked_full_vs_autofile(const std::filesystem::path& dir, bool disk, ParkFault fault = ParkFault::none) {
+    std::filesystem::create_directories(dir);
+    auto o = options(disk ? dir / "park" : std::filesystem::path{}, 1);
+    o.park_mib = 8;
+    Fake e;
+    using C = Conversations<Fake>;
+    C c(e, o);
+    const auto a = text(773, 70), b = text(774, 90);
+    std::vector<int64_t> frozen;
+    const auto run = [&](const std::vector<int32_t>& ids, int64_t expect) {
+        const auto depth = c.resume(ids, nullptr, &frozen);
+        check(depth == expect, "GEN picks original parked endpoint, including non-saved other chat");
+        go_on_batch(e, c, ids, depth);
+        check(c.full_prompt_was(ids.size()) == (int64_t)ids.size()-1 &&
+              c.full_end() == (int64_t)ids.size(), "real prompt and committed endpoints exist");
+    };
+    run(a, 0);
+    size_t bytes;
+    bool published, touched;
+    check(c.snapshot(dir, "a.bin", {}, bytes, published) == C::SOut::saved, "auto file for A exists");
+    run(b, 0);
+    strata::poly::AutoRestore q;
+    q.ids = a;
+    q.ids.push_back(1);
+    std::string err;
+    int64_t tokens;
+    if (fault == ParkFault::optional_payload || fault == ParkFault::required_payload) {
+        // Keep the entire index and all rows intact; change only P or E.
+        for (const auto& entry : std::filesystem::directory_iterator(o.session_dir)) {
+            if (entry.path().extension() != ".bin") continue;
+            uint64_t at;
+            {
+                strata::poly::SessionFile::Restore in;
+                check(in.open(entry.path(), INT64_MAX, true) && in.index(0, true) &&
+                      in.marks == 2 && in.records[0].pos == (int64_t)a.size()-1,
+                      "locate the parked P without changing its record header");
+                at = in.records[fault == ParkFault::optional_payload ? 0 : 1].at;
+            }
+            std::fstream f(entry.path(), std::ios::in | std::ios::out | std::ios::binary);
+            f.seekp((std::streamoff)at);
+            const uint64_t bad = UINT64_MAX;
+            f.write(reinterpret_cast<const char*>(&bad), sizeof bad);
+            check(f.good(), "only the selected payload is damaged");
+        }
+        frozen = {(int64_t)a.size()-1};
+    }
+    if (fault == ParkFault::truncated)
+        for (const auto& entry : std::filesystem::directory_iterator(o.session_dir))
+            if (entry.path().extension() == ".bin") std::filesystem::resize_file(entry.path(), 1);
+    if (fault == ParkFault::truncated || fault == ParkFault::required_payload) {
+        check(c.sideload(dir / "a.bin", 0, err, tokens, bytes, touched, &q) == C::SLoad::ok &&
+              touched && e.holds(a), "stale engine park never blocks a valid standalone full save");
+        run(q.ids, a.size());
+        auto next = b;
+        next.push_back(2);
+        run(next, b.size()); // fallback loaded A, but B still qualified for normal parking
+        return;
+    }
+    check(c.sideload(dir / "a.bin", 0, err, tokens, bytes, touched, &q) == C::SLoad::keep_live &&
+          !touched && e.holds(b) && q.live == (int64_t)a.size(), "do not replace B with a duplicate of parked A");
+    // The AUTO command took the keep path. Fault only GEN's outgoing B readback;
+    // verified native A must still enter with its actual KV (RAM or disk). In
+    // contrast, a true incoming write fault must remain visible to the caller.
+    if (fault == ParkFault::incoming_write) {
+        e.fail_device_write = true;
+        bool failed = false;
+        try { c.resume(q.ids, nullptr, &frozen); }
+        catch (const std::runtime_error& ex) { failed = std::string(ex.what()) == "device write refused"; }
+        check(failed, "an incoming native device write is not optional");
+        return;
+    }
+    e.fail_device_read = fault == ParkFault::outgoing_read;
+    run(q.ids, a.size());
+    e.fail_device_read = false;
+    if (fault == ParkFault::optional_payload) {
+        std::vector<int64_t> marks;
+        c.full_marks([&](int64_t p) { marks.push_back(p); });
+        check(std::find(marks.begin(), marks.end(), frozen.front()) == marks.end(),
+              "a failed optional decode must never install partially decoded state");
+    }
+    auto next = b;
+    next.push_back(2);
+    run(next, fault == ParkFault::outgoing_read ? 0 : (int64_t)b.size());
+}
+
+// A exists only in the standalone auto store, not in the new native process.
+void cold_full_vs_unsaved(const std::filesystem::path& dir, bool disk, bool can_park, bool read_fails = false) {
+    std::filesystem::create_directories(dir);
+    auto o = options(disk ? dir / "park" : std::filesystem::path{}, 1);
+    o.park_mib = 8;
+    if (!can_park) o.park_slots = 0;
+    std::vector<std::pair<std::string, uint64_t>> phases;
+    o.restore_wait = [&](const char* name, uint64_t bytes) { phases.emplace_back(name, bytes); };
+    Fake e;
+    using C = Conversations<Fake>;
+    const auto a = text(773, 70), b = text(774, 90);
+    const std::vector<int64_t> frozen;
+    const auto run = [&](C& c, const auto& ids, int64_t expect) {
+        const auto depth = c.resume(ids, nullptr, &frozen);
+        check(depth == expect, "cold standalone restore and unsaved live chat: actual native depth");
+        go_on_batch(e, c, ids, depth);
+        check(c.full_prompt_was(ids.size()) && c.full_end() == (int64_t)ids.size(), "both native ends exist");
+    };
+    size_t bytes;
+    bool published, touched;
+    {
+        C previous(e, o);
+        run(previous, a, 0);
+        check(previous.snapshot(dir, "a.bin", {}, bytes, published) == C::SOut::saved, "prior standalone A saved");
+    }
+    C c(e, o);
+    run(c, b, 0); // no native A to probe; no standalone B to fall back to
+    strata::poly::AutoRestore q;
+    q.ids = a;
+    q.ids.push_back(1);
+    std::string err;
+    int64_t tokens;
+    e.fail_device_read = read_fails; // fail copying outgoing B only, not loading candidate A
+    check(c.sideload(dir / "a.bin", 0, err, tokens, bytes, touched, &q) == C::SLoad::ok && touched &&
+          e.holds(a), "real standalone A wins even if outgoing B cannot be parked");
+    if (can_park) {
+        check(phases.size() == 2 && phases[0].first == "park" &&
+              phases[0].second >= b.size() * e.row_bytes() &&
+              phases[1] == std::make_pair(std::string("read"), uint64_t(bytes)),
+              "optional rotation gets its own outgoing-size allowance, then resets the incoming one");
+    } else check(phases.empty(), "disabled parking does not announce a park");
+    e.fail_device_read = false;
+    run(c, q.ids, a.size());
+    auto next = b;
+    next.push_back(2);
+    run(c, next, can_park && !read_fails ? (int64_t)b.size() : 0);
+}
+
+void prompt_end_mode(const std::filesystem::path& dir, bool disk, int cap) {
+    std::filesystem::create_directories(dir);
+    auto o = options(disk ? dir / "park" : std::filesystem::path{});
+    o.park_min = 1;
+    o.park_mib = 32;
+    o.checkpoints = cap;
+    Fake e;
+    using C = Conversations<Fake>;
+    auto owner = std::make_unique<C>(e, o);
+    C& c = *owner;
+    const auto full = text(773, 250);
+    const auto turn = [&](int prompt, int end, int want_reuse, const std::vector<int64_t>& frozen) {
+        const std::vector<int32_t> ids(full.begin(), full.begin() + prompt);
+        const std::vector<int64_t> root = cap > 1 ? std::vector<int64_t>{20} : std::vector<int64_t>{};
+        int64_t p = c.resume(ids, &root, &frozen);
+        check(p == want_reuse, "F is optional; the committed end can resume without rewinding");
+        const auto eval_to = [&](int target) {
+            if (target <= p) return;
+            e.eval(full.data() + p, target - p);
+            c.read(full.data() + p, target - p);
+            p = target;
+        };
+        if (p < 20 && !root.empty()) {
+            eval_to(20);
+            c.before(20, false);
+        }
+        eval_to(prompt - 1);
+        c.before(prompt - 1, true, &frozen);
+        eval_to(prompt);
+        check(c.full_prompt_was(prompt) == prompt - 1, "computed P is reported, not guessed");
+        eval_to(end);
+        check(c.full_end() == end && e.holds(c.seq()), "SAVE-end equals committed decoder state");
+    };
+    turn(60, 68, 0, {});
+    turn(80, 90, 68, cap == 4 ? std::vector<int64_t>{59, 71} : std::vector<int64_t>{});
+    std::vector<int64_t> marks;
+    size_t bytes;
+    bool published;
+    const auto expected = cap == 4 ? std::vector<int64_t>{20, 59, 79, 90} : std::vector<int64_t>{79, 90};
+    check(c.snapshot(dir, "full.bin", {}, bytes, published, nullptr, &marks) == C::SOut::saved &&
+          marks == expected, "SAVE writes S, verified F, P and actual SAVE-end; not missing F or L");
+    const size_t actual_file = bytes;
+    check(c.snapshot(dir, "full.bin", {}, bytes, published, nullptr, &marks, false, actual_file - 1) == C::SOut::storage
+          && !published && std::filesystem::file_size(dir / "full.bin") == actual_file && e.holds(c.seq()),
+          "packed room covers every row, including cached rows: refusal preserves prior file and live state");
+    // A cached row block may change chunking, but not how many state bytes
+    // are serialized; here all rows are in one block in either case.
+    check(c.snapshot(dir, "full.bin", {}, bytes, published, nullptr, &marks, false, actual_file) == C::SOut::saved
+          && published && bytes == actual_file && marks == expected, "an exact packed fit charges no duplicate E");
+    {
+        Fake edited_engine;
+        C edited(edited_engine, options({}));
+        bool touched = false;
+        int64_t depth = 0;
+        std::string err;
+        check(edited.sideload(dir / "full.bin", 0, err, depth, bytes, touched) == C::SLoad::ok && depth == 90,
+              "reopen full file before an answer edit");
+        std::vector<int32_t> changed(full.begin(), full.begin() + 95);
+        ++changed[82]; // within the previously decoded answer, after P79, before E90
+        const std::vector<int64_t> root = cap > 1 ? std::vector<int64_t>{20} : std::vector<int64_t>{};
+        check(edited.resume(changed, &root) == 79 && edited_engine.holds(edited.seq()),
+              "edited answer rejects saved E90 and actually resumes matching P79 with correct KV and rows");
+    }
+    const auto b = text(774, 45);
+    check(c.resume(b) == 0, "another conversation parks the generated endpoint");
+    go_on_batch(e, c, b, 0);
+    turn(101, 105, 90, cap == 4 ? std::vector<int64_t>{79} : std::vector<int64_t>{});
+    check(c.snapshot(dir, "rotated.bin", {}, bytes, published, nullptr, &marks) == C::SOut::saved &&
+          marks == (cap == 4 ? std::vector<int64_t>{20,79,100,105} : std::vector<int64_t>{100,105}),
+          "the retired F is no longer written");
+
+    Fake r;
+    C restored(r, options({}));
+    bool touched = false;
+    int64_t depth = 0;
+    std::string err;
+    check(restored.sideload(dir / "rotated.bin", 0, err, depth, bytes, touched) == C::SLoad::ok &&
+          depth == 105 && r.holds({full.begin(), full.begin() + depth}),
+          "RESTORE reads real generated KV rows, not just generated token IDs");
+
+    if (disk) {
+        check(c.resume(b) > 0, "park the extended A while returning to B");
+        bool found_delta = false;
+        for (const auto& entry : std::filesystem::directory_iterator(dir / "park")) {
+            const auto h = strata::poly::SessionFile::read_head(entry.path());
+            if (!h || h->seq.size() != 105) continue;
+            found_delta = !h->parent.empty() && h->branch_at == 90 && h->rows_last == 105 &&
+                std::find(h->mark_pos.begin(), h->mark_pos.end(), 59) == h->mark_pos.end();
+        }
+        check(found_delta, "new park writes only added KV rows and no retired F");
+        owner.reset();  // reopen under a new engine and a fresh directory lock
+        Fake cold_engine;
+        C cold(cold_engine, o);
+        const std::vector<int64_t> root = cap > 1 ? std::vector<int64_t>{20} : std::vector<int64_t>{};
+        const std::vector<int64_t> frozen = cap == 4 ? std::vector<int64_t>{79} : std::vector<int64_t>{};
+        const std::vector<int32_t> ids(full.begin(), full.begin() + 120);
+        const int64_t depth = cold.resume(ids, &root, &frozen);
+        check(depth == 105 && cold_engine.holds(cold.seq()), "cold disk planner resumes actual generated end");
+        cold_engine.eval(full.data() + depth, 119 - depth);
+        cold.read(full.data() + depth, 119 - depth);
+        cold.before(119, true, &frozen);
+        cold_engine.eval(full.data() + 119, 1);
+        cold.read(full.data() + 119, 1);
+        check(cold.full_prompt_was(120) == 119 && cold.full_end() == 120,
+              "reopened parked disk prefix generates a new actual P and E");
+        check(cold.snapshot(dir, "cold.bin", {}, bytes, published, nullptr, &marks) == C::SOut::saved &&
+              marks == (cap == 4 ? std::vector<int64_t>{20,79,119,120} : std::vector<int64_t>{119,120}),
+              "ancestor's retired F is not carried into the next full snapshot");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1684,6 +1974,22 @@ int main() {
     for (int cap : {4,5,6})
         for (bool disk : {false,true}) fixed_milestones(dir/("milestone-"+std::to_string(cap)+"-"+std::to_string(disk)),cap,disk);
 
+    for (bool disk : {false, true})
+        cold_full_vs_unsaved(dir / ("full-cold-read-fault-" + std::to_string(disk)), disk, true, true);
+    for (bool disk : {false,true}) for (bool admitted : {false,true})
+        cold_full_vs_unsaved(dir / ("full-cold-rotate-" + std::to_string(disk) + std::to_string(admitted)), disk, admitted);
+    for (bool disk : {false,true}) {
+        parked_full_vs_autofile(dir / ("full-swap-read-" + std::to_string(disk)), disk, ParkFault::outgoing_read);
+        parked_full_vs_autofile(dir / ("full-swap-write-" + std::to_string(disk)), disk, ParkFault::incoming_write);
+    }
+    parked_full_vs_autofile(dir / "full-bad-optional", true, ParkFault::optional_payload);
+    parked_full_vs_autofile(dir / "full-bad-required", true, ParkFault::required_payload);
+    parked_full_vs_autofile(dir / "full-stale-auto", true, ParkFault::truncated);
+    for (bool disk : {false,true}) parked_full_vs_autofile(dir / (disk ? "full-disk-auto" : "full-ram-auto"), disk);
+    for (bool disk : {false,true})
+        for (int cap : {1,4})
+            prompt_end_mode(dir / ("prompt-end-" + std::to_string(disk) + "-" + std::to_string(cap)), disk, cap);
+    for (bool fail : {false,true}) prompt_end_admission(dir / ("full-refused-" + std::to_string(fail)), fail);
     milestone_ram_branch();
     for (const bool pressure : {false,true}) milestone_ram_physical_budget(dir / "milestone-ram-budget", pressure);
     milestone_one_shot(dir / "milestone-oneshot");
