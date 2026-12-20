@@ -1143,6 +1143,7 @@ struct Options {
     bool conversation_spill_persist = false;
     int64_t conversation_spill_mib = -1;
     bool session_save_reclaim = false;
+    bool session_stream_save = false;   // --serve SAVE: stream checkpoints/live from the pools (opt-in, no copies)
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
     bool prompt_cache_tail = false;   // optional extra checkpoint at an existing near-tail chunk boundary
@@ -1353,6 +1354,8 @@ void usage() {
                  "                       if that branch is revisited)\n"
                  "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
                  "  --session-save-reclaim  --serve: reclaim unpinned host caches if SAVE needs RAM (opt-in)\n"
+                 "  --session-stream-save  --serve: stream a SAVE straight from the live pools into the file's\n"
+                 "    16 MiB ring, without the host staging copies (opt-in; byte-identical files)\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
@@ -1463,7 +1466,7 @@ void usage() {
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
                  "                       when you give none) and the prompt does not use CPU experts\n"
-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
+                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -4036,7 +4039,7 @@ int main(int argc, char** argv) {
         if (!kp.empty() && std::getenv("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: ROCM_KPACK_PATH=%s\n", kp.c_str());
     }
 #endif
-    // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM — EXCEPT when
+    // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM Р Р†Р вЂљРІР‚Сњ EXCEPT when
     // running on sm_70 (V100 / Titan V) through the volta-forever libcuda shim, where EAGER forces multi-minute JIT
     // translation of unused sm_80+/sm_90+/sm_120 kernels (volta_forever.hpp switches the default to LAZY).
     if (strata::core::apply_default_cuda_module_loading()) {
@@ -4383,6 +4386,7 @@ int main(int argc, char** argv) {
         else if (a == "--serve") { o.serve = true; strata::core::set_serve_error_line(true); }   // #6054: a check that fails ends at once, with an ERR line
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
+        else if (a == "--session-stream-save") o.session_stream_save = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
 #if defined(STRATA_GPU_METAL)  // loop-metal
         else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
@@ -17794,8 +17798,13 @@ int main(int argc, char** argv) {
             };
             const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
                                  imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
+#ifdef STRATA_WITH_LOOP
+            if (in_main || conversations.holds(sl.ids, {}, sl.cvec, 0, sl.lora)) return;
+            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec, 0, sl.lora)) {
+#else
             if (in_main || conversations.holds(sl.ids, {}, sl.cvec, sl.lora)) return;
             if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec, sl.lora)) {
+#endif
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
@@ -19432,7 +19441,43 @@ int main(int argc, char** argv) {
                         };
                         std::vector<ConvCheckpoint> disk_checks;
                         std::string why;
-                        if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why)) {
+                        strata::core::SessionWriteOptions wo;
+                        wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
+                        wo.progress = moving;
+                        wo.phase = blocking;
+                        strata::core::SessionStatus st;
+                        if (o.session_stream_save) {
+                            // Streaming SAVE (opt-in): checkpoints and the live running state stream
+                            // straight from their owners into the file's 16 MiB ring - no host staging
+                            // copies.  Byte-identical files; the default path below is untouched.
+                            if (!admit(strata::core::session_stream_peak_bytes(sl), why)) {
+                                refuse(why, strata::core::SessionError::memory);
+                                continue;
+                            }
+#ifdef STRATA_WITH_LOOP
+                            const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, loop_key_cached, lora_cached};
+#else
+                            const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, lora_cached};
+#endif
+                            strata::core::SavedConversationStream stream;
+                            std::vector<strata::core::SessionKvSource> sources;
+                            blocking("capture", 0);
+                            if (!strata::core::session_stream_snapshot(stream, sources, view, ss, g,
+                                                                       mtp.kv_state(), err,
+                                                                       (size_t) std::max(o.prompt_cache, 1))) {
+                                refuse(err, strata::core::SessionError::io);
+                                continue;
+                            }
+                            capture_ms = ms();
+                            kept = stream.checkpoints.size();
+                            if (!strata::core::session_file_write_stream(path, stream, sources, id, bytes,
+                                                                         err, wo, &st)) {
+                                refuse(err, st.error, st.published);
+                                continue;
+                            }
+                        } else {
+                        if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why,
+                                                                    (size_t) std::max(o.prompt_cache, 1))) {
                             refuse(why, strata::core::SessionError::memory);
                             continue;
                         }
@@ -19452,14 +19497,10 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         capture_ms = ms();
-                        strata::core::SessionWriteOptions wo;
-                        wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
-                        wo.progress = moving;
-                        wo.phase = blocking;
-                        strata::core::SessionStatus st;
                         if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
                             refuse(err, st.error, st.published);
                             continue;
+                        }
                         }
                         if (st.dir_flush_unsupported)
                             std::fprintf(stderr, "strata serve: session saved to %s; this filesystem cannot flush a "
