@@ -1043,13 +1043,21 @@ std::string g_df2_pack_path;
 
 Dflash2Drafter::~Dflash2Drafter() {}
 
-bool Dflash2Drafter::load(const std::string& pack_path, int device, std::string& err) {
-    device_ = device;
+bool Dflash2Drafter::load(const std::string& pack_path, int device, std::string& err, Dflash2Target target) {
     std::vector<int> taps;
     std::map<std::string, gguf::Tensor> ten;
     std::map<std::string, std::string> cfg;
     uint64_t total = 0, data_off = 0;
     if (!strata::metal_engine::df2_read_index(pack_path, taps, ten, total, data_off, cfg, err)) return false;
+    const auto hidden = cfg.find("hidden");
+    const auto vocab = cfg.find("vocab");
+    const auto book = ten.find("candidate_selector.predecessor_codebook");
+    // Old Metal packs may omit the vocabulary field; the selector supplies its row count.
+    const int64_t pack_vocab = vocab != cfg.end() ? std::atoll(vocab->second.c_str()) :
+                               book != ten.end() && book->second.shape.size() == 2 ? (int64_t) book->second.shape[1] : 0;
+    if (!dflash2_target_matches(hidden != cfg.end() ? std::atoll(hidden->second.c_str()) : 0,
+                               pack_vocab, taps, target, err)) return false;
+    device_ = device;
     taps_ = taps;
     if (cfg.count("mask_token")) mask_token_ = std::atoi(cfg["mask_token"].c_str());
     g_df2_pack_path = pack_path;

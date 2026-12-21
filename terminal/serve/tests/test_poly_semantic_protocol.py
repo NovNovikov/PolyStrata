@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 if not (server_root := os.environ.get("POLY_SERVER_ROOT")):
     raise unittest.SkipTest("requires POLY_SERVER_ROOT pointing to the separate Poly server checkout")
@@ -224,6 +225,89 @@ class NativeSemanticProtocol(unittest.TestCase):
                 self.assertEqual(engine.reused, 48, "divergent suffix must resume at the fourth mark")
             finally:
                 engine.close()
+
+
+@unittest.skipUnless(os.environ.get("POLY_QWEN_DF2_BASELINE_ARGV") and os.environ.get("POLY_QWEN_DF2_PACK"),
+                     "no opt-in native Qwen/LoRA and DFlash2 paths")
+class NativeDraftParity(unittest.TestCase):
+    def test_native_dflash2_greedy_parity_and_proposals_with_lora_off_and_on(self):
+        argv = json.loads(os.environ["POLY_QWEN_DF2_BASELINE_ARGV"])
+        if (not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv)
+                or not Path(argv[0]).is_absolute()):
+            self.fail("POLY_QWEN_DF2_BASELINE_ARGV must be a JSON string array with an absolute executable")
+        pack = Path(os.environ["POLY_QWEN_DF2_PACK"])
+        self.assertTrue(pack.is_absolute(), "use an absolute DFlash2 pack path")
+        names = {a.partition("=")[0] for a in argv[1:]}
+        self.assertEqual(argv[1:].count("--lora"), 1, "supply one output-head-only --lora fixture")
+        self.assertFalse(names & {"--serve", "--spec", "--mtp", "--mtp-draft-vocab", "--draft",
+                                  "--draft-model", "--draft-fallback", "--draft-tap", "--pipeline-windows",
+                                  "--session-dir", "--batch", "--slots", "--lookup", "--lookup-chain",
+                                  "--suffix-draft", "--lookup-max-t", "--lora-scaled"},
+                         "pass isolated common arguments only, without drafting, slot and cache paths")
+        adapter_index = argv.index("--lora") + 1
+        self.assertLess(adapter_index, len(argv), "missing --lora fixture path")
+        adapter = Path(argv[adapter_index])
+        self.assertTrue(adapter.is_absolute(), "use an absolute output-head-only adapter path")
+        with mock.patch.object(sys, "path", [str(Path(__file__).resolve().parents[2] / "tools"), *sys.path]):
+            from gguf_reader import GGUFFile
+        self.assertEqual({t.name for t in GGUFFile(adapter).tensors},
+                         {"output.weight.lora_a", "output.weight.lora_b"},
+                         "this gate needs an output-head-only GGUF; other adapted layers could hide a dropped head")
+        common = argv[1:] + ["--pipeline-windows", "0", "--suffix-draft", "0", "--lookup-max-t", "0"]
+        prompt = json.loads(os.environ["POLY_QWEN_DF2_TEST_IDS"]) if "POLY_QWEN_DF2_TEST_IDS" in os.environ else [
+            100 + i % 64 for i in range(256)]
+        self.assertTrue(isinstance(prompt, list) and prompt and
+                        all(type(t) is int and 0 <= t < 248320 for t in prompt), "expected Qwen4 token IDs")
+        native_projection_key = StrataEngine.projection_key
+
+        def projection_key(sampling):
+            # External Poly server versions may predate this branch's per-turn
+            # LoRA key. Supply only that key if the actual encoder omits it.
+            key = native_projection_key(sampling)
+            return key if " lora=" in key else key + f" lora={int(sampling['lora'])}"
+
+        def run(args, expect_drafts):
+            results = {}
+            with tempfile.TemporaryDirectory() as root:
+                log = Path(root) / "engine.log"
+                engine = StrataEngine(argv[0], args, cwd=root, log=str(log),
+                                      env={**os.environ, "STRATA_DF2_HEAD": "native", "STRATA_DRAFT_LOG": "1"})
+                try:
+                    engine.silence_s = 180.0
+                    self.assertEqual(engine.batch, 0)
+                    for enabled in (False, True):
+                        with self.subTest(dflash2=expect_drafts, lora=enabled):
+                            sampling = {"temperature": 0.0, "seed": 1, "lora": enabled, "strata_checkpoint": False}
+                            with mock.patch.object(StrataEngine, "projection_key", staticmethod(projection_key)):
+                                tokens = [t for t in engine.generate(prompt, 64, sampling, threading.Event())
+                                          if t is not None]
+                            self.assertTrue(tokens)
+                            self.assertNotEqual(engine.last["finish"], "nonfinite")
+                            offered = engine.last.get("drafts_offered")
+                            self.assertIsNotNone(offered, "native DONE must report draft statistics")
+                            if expect_drafts:
+                                self.assertGreater(offered, 0, "an engine that never proposed a draft does not pass")
+                            else:
+                                self.assertEqual(offered, 0, "baseline is not draft-free")
+                            results[enabled] = tokens
+                finally:
+                    engine.close()
+                diagnostics = log.read_text(encoding="utf-8", errors="replace")
+                if expect_drafts:
+                    self.assertIn("DFlash2 drafter on (", diagnostics)
+                    self.assertIn("no MTP layer is loaded (--draft-fallback none)", diagnostics)
+                    self.assertEqual(diagnostics.count(" drafter=dflash2 "), 2)
+                    self.assertNotIn(" drafter=mtp ", diagnostics)
+                else:
+                    self.assertNotIn("DFlash2 drafter on (", diagnostics)
+            return results
+
+        baseline = run(common + ["--draft", "mtp", "--spec", "1"], False)  # MTP not loaded (no --mtp)
+        self.assertNotEqual(baseline[False], baseline[True],
+                            "head-only fixture did not change greedy tokens; use test IDs that show its effect")
+        dflash = run(common + ["--draft", "dflash2", "--draft-model", str(pack),
+                               "--draft-tap", "block-input", "--draft-fallback", "none", "--spec", "6"], True)
+        self.assertEqual(dflash, baseline, "DFlash2 must preserve the target's greedy token IDs for each LoRA state")
 
 
 if __name__ == "__main__":

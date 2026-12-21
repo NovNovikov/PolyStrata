@@ -16,6 +16,7 @@
 // own fixed K/V ring (kRing slots) and its selector reads only the rows it computed.
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,15 @@ inline int total(const std::vector<int>& requested, int n_layers) {
     int n = 0;
     for (int r : requested) if (requested_ok(r, n_layers)) ++n;
     return n;
+}
+
+/// Split landing reserves one contiguous span per stage. Preserve the pack's
+/// channel order and reject a channel list that could interleave those spans.
+inline bool ordered_targets(const std::vector<int>& requested) {
+    if (requested.empty() || requested.front() < 0) return false;
+    for (std::size_t i = 1; i < requested.size(); ++i)
+        if (requested[i] <= requested[i - 1]) return false;
+    return true;
 }
 
 /// The tap layers a stage [lb, le) keeps, in the pack's order (its buffer's slot order).
