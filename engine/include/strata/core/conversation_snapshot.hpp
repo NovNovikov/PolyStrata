@@ -137,6 +137,17 @@ bool session_stream_snapshot(SavedConversationStream& stream, std::vector<Sessio
                              const ConversationView& view, const SessionState& session,
                              const ModelGeometry& g, const QsaState& draft, std::string& error,
                              size_t max_checkpoints = ~size_t(0));
+bool session_stream_snapshot(SavedConversationStream& stream, std::vector<SessionKvSource>& kv,
+                             const ConversationView& view, const SessionState& session,
+                             const ModelGeometry& g, const QsaState* draft, std::string& error,
+                             size_t max_checkpoints = ~size_t(0),
+                             const std::vector<int64_t>& materialized_anchors = {}, int64_t semantic_tail = -1);
+// AUTOSAVE is the actual recorded prompt checkpoint, not a crop of the final recurrent state.
+// The returned stream references live pools and stored checkpoints; they must remain untouched until written.
+bool session_prompt_stream_snapshot(SavedConversationStream& stream, std::vector<SessionKvSource>& kv,
+                                    const ConversationView& view, const SessionState& session,
+                                    const ModelGeometry& g, const QsaState* draft, int64_t prompt_end,
+                                    const std::vector<int64_t>& required, std::string& error);
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session,
                                  const ModelGeometry& g, const QsaState& draft, size_t& bytes, std::string& error);
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,

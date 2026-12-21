@@ -26,8 +26,76 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <vector>
+#include <string_view>
+#include <limits>
 
 namespace strata::program::conv_cache {
+
+// READY reports the total number of semantic slots, not the number of historic
+// marks. Reserve one physical slot for an independent pin=N; the last advertised
+// slot is the prompt end. A server without this capability keeps its legacy keys.
+inline int milestone_slots(int cache, bool solo) {
+    return solo && cache >= 3 ? std::min(cache - 1, 5) : 0;
+}
+
+// Fail closed on malformed, overflowing, over-long or partially valid lists.
+inline std::vector<int64_t> checkpoint_positions(std::string_view text, size_t limit) {
+    std::vector<int64_t> out;
+    while (!text.empty()) {
+        const auto sep = text.find(',');
+        auto digits = text.substr(0, sep);
+        if (digits.empty() || out.size() >= limit) return {};
+        int64_t n = 0;
+        for (char c : digits) {
+            if (c < '0' || c > '9' || n > (std::numeric_limits<int64_t>::max() - (c - '0')) / 10) return {};
+            n = n * 10 + (c - '0');
+        }
+        if (!n) return {};
+        out.push_back(n);
+        if (sep == std::string_view::npos) break;
+        text.remove_prefix(sep + 1);
+        if (text.empty()) return {};
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Required anchors and the optional semantic tail belong to the current request, not the disk image.
+inline void clear_semantic_checkpoints(std::vector<int64_t>& anchors, int64_t& semantic_tail) {
+    anchors.clear();
+    semantic_tail = -1;
+}
+
+// A reused message tail can be explicitly pinned or become a semantic anchor without being recaptured.
+inline bool discard_replaced_tail(int64_t length, int64_t previous_tail, bool pinned,
+                                  const std::vector<int64_t>& anchors) {
+    return !pinned && previous_tail >= 0 && length == previous_tail &&
+           !std::binary_search(anchors.begin(), anchors.end(), length);
+}
+
+// Recreate the first missing semantic anchor behind the current state from the nearest earlier checkpoint.
+// Returns the original resume when no rewind is needed. `available` contains matching checkpoints only.
+inline int64_t semantic_resume(int64_t resume, const std::vector<int64_t>& anchors,
+                               const std::vector<int64_t>& available) {
+    for (const int64_t p : anchors) {
+        if (p >= resume) break;
+        if (std::find(available.begin(), available.end(), p) != available.end()) continue;
+        int64_t earlier = 0;
+        for (const int64_t c : available) if (c <= p) earlier = std::max(earlier, c);
+        return earlier;
+    }
+    return resume;
+}
+
+// The engine already holds the prefix at this boundary. Capture it before reading more tokens;
+// anchors strictly behind it are handled by semantic_resume, and later ones by the prompt cuts.
+template<class Capture>
+bool capture_resume_anchor(int64_t at, const std::vector<int64_t>& anchors, Capture capture) {
+    return !std::binary_search(anchors.begin(), anchors.end(), at) || capture(at);
+}
 
 /// The index in `stamps` of the chain item to drop once the chain holds more than `cap` items.  `stamps`
 /// are the items' last-use stamps; the caller owns the chain and erases the returned index.  Pure and

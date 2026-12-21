@@ -99,7 +99,7 @@ constexpr uint64_t kGoldenHash = 0x70f812b350360d09ull;
 
 bool same_checkpoint(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
     return a.ids == b.ids && a.imgs == b.imgs && a.gdn == b.gdn && a.ple == b.ple && a.tails == b.tails &&
-           a.dead == b.dead && a.block_pos == b.block_pos && a.used == b.used && b.stage_parts.empty();
+           a.dead == b.dead && a.block_pos == b.block_pos && a.used == b.used && a.pinned == b.pinned && b.stage_parts.empty();
 }
 
 bool same(const SavedConversation& a, const SavedConversation& b) {
@@ -364,6 +364,7 @@ int main() {
     {
         SavedConversation original = sample();
         original.lora = false;
+        original.live.pinned = original.checkpoints[0].pinned = true;
 #ifdef STRATA_WITH_LOOP
         original.loop_key = 123456;
 #endif
@@ -376,7 +377,7 @@ int main() {
 #endif
         auto stream_entry = [&](const ConversationCheckpoint& c) {
             SavedConversationStreamCheckpoint e;
-            e.ids = &c.ids; e.imgs = &c.imgs; e.used = c.used;
+            e.ids = &c.ids; e.imgs = &c.imgs; e.used = c.used; e.pinned = c.pinned;
             check(session_checkpoint_stream_source(e.state, c, error), "checkpoint stream source");
             return e;
         };
@@ -402,6 +403,24 @@ int main() {
               "captured checkpoints write succeeds");
         check(n1 == n2 && slurp(p) == slurp(dir / "captured-checkpoints.bin"),
               "streamed checkpoints equal the captured write");
+        SavedConversation readback;
+        check(session_file_read(p.string(), id, readback, n1, error) &&
+              same(original, readback) && !readback.lora,
+              "pins survive captured and streamed files without changing LoRA state");
+#ifdef STRATA_WITH_LOOP
+        check(readback.loop_key == original.loop_key, "pin trailer coexists with Loop key");
+#endif
+        // Damaged pin indices are rejected even before the payload checksum is read.
+        auto malformed = slurp(p);
+        uint64_t bad = original.checkpoints.size() + 1;
+        std::memcpy(malformed.data() + malformed.size() - 24, &bad, 8);
+        const fs::path bad_pin = dir / "bad-pin.bin";
+        spit(bad_pin, malformed);
+        check(rejects(bad_pin, id, "invalid saved pin index"), "pin outside the saved chain rejected");
+        bad = 0;
+        std::memcpy(malformed.data() + malformed.size() - 24, &bad, 8);
+        spit(bad_pin, malformed);
+        check(rejects(bad_pin, id, "invalid saved pin index"), "duplicate pin index rejected");
         // a failing stream source leaves no file
         auto broken = stream;
         broken.live.state.read = [](size_t, size_t, void*, size_t) { return false; };
@@ -737,6 +756,52 @@ int main() {
         check(session_phase_limit_s(0) == 60 && session_phase_limit_s(1198691396) == 60 + (1198691396 >> 22) &&
               session_phase_limit_s(UINT64_MAX) == 3600, "phase limit: 60 s + 1 s per 4 MiB, at most an hour");
     }
+    // Copying SAVE filters before spending RAM, and optional tail copies never crowd out the anchors.
+    {
+        const std::vector<ConversationCheckpoint> chain{
+            checkpoint(150, 2), checkpoint(140, 3), checkpoint(130, 4),
+            checkpoint(100, 5), checkpoint(80, 6), checkpoint(10, 7)};
+        const std::vector<int64_t> anchors{10, 80, 130};
+        const SessionSaveLive live{};
+        const uint64_t need = session_save_peak_bytes(nullptr, live) +
+                              2 * (chain[2].bytes() + chain[4].bytes() + chain[5].bytes());
+        const uint64_t with_tail = need + 2 * chain[0].bytes();
+        std::vector<ConversationCheckpoint> out;
+        std::vector<uint64_t> asked;
+        std::string why;
+        uint64_t budget = with_tail;
+        const auto admit = [&](uint64_t bytes, std::string& w) {
+            check(out.empty(), "semantic SAVE: all admission decisions precede the first copy");
+            asked.push_back(bytes);
+            if (bytes <= budget) return true;
+            w = "low RAM";
+            return false;
+        };
+        check(session_save_checkpoints(chain, live, admit, out, why, 6, anchors, 150) &&
+              asked == std::vector<uint64_t>{need, with_tail} && out.size() == 4 &&
+              same_checkpoint(out[0], chain[0]) && same_checkpoint(out[1], chain[2]) &&
+              same_checkpoint(out[2], chain[4]) && same_checkpoint(out[3], chain[5]),
+              "semantic SAVE: four-state budget saves the three anchors plus tail, not unrelated deeper states");
+        budget = need;
+        asked.clear();
+        check(session_save_checkpoints(chain, live, admit, out, why, 6, anchors, 150) &&
+              asked == std::vector<uint64_t>{need, with_tail} && out.size() == 3 &&
+              same_checkpoint(out[0], chain[2]) && same_checkpoint(out[1], chain[4]) &&
+              same_checkpoint(out[2], chain[5]), "semantic SAVE: drop optional tail before any required anchor");
+        asked.clear();
+        check(session_save_checkpoints(chain, live, admit, out, why, 3, anchors, 150) &&
+              asked == std::vector<uint64_t>{need} && out.size() == 3,
+              "semantic SAVE: reserve the file's slots for the required set");
+        budget = need - 1;
+        asked.clear();
+        check(!session_save_checkpoints(chain, live, admit, out, why, 6, anchors, 150) &&
+              asked == std::vector<uint64_t>{need} && out.empty() && why == "low RAM",
+              "semantic SAVE: insufficient RAM refuses before copying any part of the required set");
+        asked.clear();
+        check(!session_save_checkpoints(chain, live, admit, out, why, 6, {10, 81, 130}, 150) &&
+              asked.empty() && out.empty() && why == "a requested semantic checkpoint is missing",
+              "semantic SAVE: a missing anchor refuses before admission");
+    }
     // A: the SAVE's RAM preflight comes BEFORE the checkpoint is copied
     {
         std::vector<ConversationCheckpoint> chain;
@@ -807,6 +872,46 @@ int main() {
         check(fat[0].gdn.size() == (256u << 20) && fat[0].gdn[12345] == 0x22 &&
               slurp(old_file) == std::vector<char>(9, 'o'), "save: live state and the old file intact");
 #endif
+    }
+    // Two heads, partial last page. The underlying descriptor refuses any read of a future row,
+    // including the spare pooled row. Exercise every possible cross-boundary slice, not just full parts.
+    {
+        const std::array<uint8_t, 4> spare{250,251,252,253};
+        for (bool index : {false,true}) for (int end : {4,5,7,8}) {
+            SessionKvSource k;
+            const size_t page = 4, heads = 2, cells = (end + 3) / 4 * 4;
+            k.cells=cells; k.page_size=page; k.heads=heads; k.idx_dim=1;
+            k.pooled_rows=index ? end / 4 + 1 : 0;
+            k.sizes={cells*heads*3,cells*heads*2,cells*heads,0,size_t(k.pooled_rows)*4};
+            auto readable=[=](size_t p, size_t byte) {
+                if (p==4) return byte < k.sizes[4]-4;
+                const size_t row=byte/(k.sizes[p]/(heads*cells));
+                return row/(heads*page)*page+row%page < size_t(end);
+            };
+            k.read=[&](size_t p,size_t at,void* d,size_t n) {
+                for (size_t j=0;j<n;++j) {
+                    if (!readable(p,at+j)) return false;
+                    static_cast<uint8_t*>(d)[j]=static_cast<uint8_t>(1+p+at+j);
+                }
+                return true;
+            };
+            check(session_prefix_kv_source(k,end,index ? spare.data() : nullptr,index ? spare.size() : 0,error),
+                  "assemble prefix K/V descriptor");
+            for (size_t p=0;p<5;++p) {
+                bool exact=true;
+                for (size_t at=0;at<=k.sizes[p];++at) for (size_t n=0;n<=k.sizes[p]-at;++n) {
+                    std::vector<uint8_t> v(n);
+                    if (!k.read(p,at,v.data(),n)) { exact=false; break; }
+                    for (size_t j=0;j<n;++j) {
+                        const size_t pos=at+j;
+                        const uint8_t expected=readable(p,pos) ? uint8_t(1+p+pos) :
+                            p==4 ? spare[pos-(k.sizes[4]-4)] : uint8_t(0);
+                        if (v[j]!=expected) exact=false;
+                    }
+                }
+                check(exact,"no future bytes read: exact cell masks and historical spare row");
+            }
+        }
     }
     // Opt-in pressure reclamation does not change the selected file bytes, even with pin=N.
     for (bool pin : {false, true}) {

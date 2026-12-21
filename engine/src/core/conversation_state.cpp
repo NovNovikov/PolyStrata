@@ -805,48 +805,102 @@ bool session_live_stream_source(SessionStateSource& out, const SessionState& ss,
     return true;
 }
 
-// The stream edition of conversation_snapshot_sources: descriptors only, no vectors, no
-// copies.  EVERY checkpoint of the chain goes to the file (descriptors cost no RAM, the stream
-// reads each from its owner): a prompt that diverges from the stored conversation then resumes
-// from the deepest checkpoint under the divergence instead of re-reading down to it.
-bool session_stream_snapshot(SavedConversationStream& stream, std::vector<SessionKvSource>& kv,
-                             const ConversationView& view, const SessionState& ss,
-                             const ModelGeometry& g, const QsaState& draft, std::string& error,
-                             size_t max_checkpoints) {
-    if (!view_validate(view, ss, g, error) || !sync(error)) return false;
+namespace {
+SavedConversationStream stream_header(const ConversationView& view, const SessionState& ss, const ModelGeometry& g) {
     SavedConversationStream s;
-    s.geometry = geometry_key(g);
-    s.layer_lo = ss.layer_lo; s.layer_hi = ss.layer_hi;
-    s.cvec = view.cvec;
-    s.lora = view.lora;
+    s.geometry = geometry_key(g); s.layer_lo = ss.layer_lo; s.layer_hi = ss.layer_hi;
+    s.cvec = view.cvec; s.lora = view.lora;
 #ifdef STRATA_WITH_LOOP
     s.loop_key = view.loop_key;
 #endif
-    s.live.ids = &view.ids; s.live.imgs = &view.images; s.live.used = 0;
+    return s;
+}
+bool stored_entry(SavedConversationStreamCheckpoint& e, const ConversationCheckpoint& c, std::string& error) {
+    if (!c.stage_parts.empty()) return fail(error, "layer-split state cannot be saved");
+    e.ids = &c.ids; e.imgs = &c.imgs; e.used = c.used; e.pinned = c.pinned;
+    return session_checkpoint_stream_source(e.state, c, error);
+}
+bool stream_layers(std::vector<SessionKvSource>& sources, const SessionState& ss, const ModelGeometry& g,
+                   const QsaState* draft, int64_t upto, const ConversationCheckpoint* historic, std::string& error) {
+    const size_t layers = owned_qsa(ss), row = size_t(g.idx_key_dim) * sizeof(float);
+    std::vector<SessionKvSource> out(layers + (draft ? 1 : 0));
+    for (size_t j = 0; j < layers; ++j) {
+        if (!conversation_kv_source(out[j], owned(ss, j), g, upto, true, error)) return false;
+        if (historic && !session_prefix_kv_source(out[j], upto, historic->dead.data() + j * row, row, error)) return false;
+    }
+    if (draft && (!conversation_kv_source(out.back(), *draft, g, upto, false, error) ||
+                  (historic && !session_prefix_kv_source(out.back(), upto, nullptr, 0, error)))) return false;
+    sources = std::move(out);
+    return true;
+}
+} // namespace
+
+// The stream edition of conversation_snapshot_sources: no staging copies; checkpoints stream from their owners.
+bool session_stream_snapshot(SavedConversationStream& stream, std::vector<SessionKvSource>& kv,
+                             const ConversationView& view, const SessionState& ss,
+                             const ModelGeometry& g, const QsaState* draft, std::string& error,
+                             size_t max_checkpoints, const std::vector<int64_t>& materialized_anchors,
+                             int64_t semantic_tail) {
+    conversation_checkpoint_join(nullptr);
+    if (!view_validate(view, ss, g, error) || !sync(error)) return false;
+    auto s = stream_header(view, ss, g);
+    s.live.ids = &view.ids; s.live.imgs = &view.images;
     if (!session_live_stream_source(s.live.state, ss, g, view.ids.size(), error)) return false;
     std::vector<const ConversationCheckpoint*> order;   // deepest first, like the copying save path
     order.reserve(view.checkpoints.size());
-    for (const ConversationCheckpoint& c : view.checkpoints) order.push_back(&c);
-    std::sort(order.begin(), order.end(), [](const ConversationCheckpoint* a, const ConversationCheckpoint* b) {
-        return a->ids.size() > b->ids.size();
-    });
+    for (const ConversationCheckpoint& c : view.checkpoints) {
+        const auto depth = (int64_t)c.ids.size();
+        if (materialized_anchors.empty() || depth == semantic_tail ||
+            std::binary_search(materialized_anchors.begin(), materialized_anchors.end(), depth))
+            order.push_back(&c);
+    }
+    std::sort(order.begin(), order.end(), [](const auto* a, const auto* b) { return a->ids.size() > b->ids.size(); });
     if (max_checkpoints < order.size()) order.resize(max_checkpoints);
     for (const ConversationCheckpoint* c : order) {
-        if (!c->stage_parts.empty())
-            return fail(error, "layer-split state cannot be saved");
-        SavedConversationStreamCheckpoint entry;
-        entry.ids = &c->ids; entry.imgs = &c->imgs; entry.used = c->used;
-        if (!session_checkpoint_stream_source(entry.state, *c, error)) return false;
-        s.checkpoints.push_back(std::move(entry));
+        s.checkpoints.emplace_back();
+        if (!stored_entry(s.checkpoints.back(), *c, error)) return false;
     }
-    const int64_t upto = (int64_t) view.ids.size();
-    const size_t layers = owned_qsa(ss);
-    std::vector<SessionKvSource> out(layers + 1);
-    for (size_t j = 0; j < layers; ++j)
-        if (!conversation_kv_source(out[j], owned(ss, j), g, upto, true, error)) return false;
-    if (!conversation_kv_source(out.back(), draft, g, upto, false, error)) return false;
+    if (!stream_layers(kv, ss, g, draft, int64_t(view.ids.size()), nullptr, error)) return false;
     stream = std::move(s);
-    kv = std::move(out);
+    return true;
+}
+bool session_stream_snapshot(SavedConversationStream& stream, std::vector<SessionKvSource>& kv,
+                             const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
+                             const QsaState& draft, std::string& error, size_t max_checkpoints) {
+    return session_stream_snapshot(stream, kv, view, ss, g, &draft, error, max_checkpoints);
+}
+
+bool session_prompt_stream_snapshot(SavedConversationStream& stream, std::vector<SessionKvSource>& kv,
+                                    const ConversationView& view, const SessionState& ss,
+                                    const ModelGeometry& g, const QsaState* draft, int64_t end,
+                                    const std::vector<int64_t>& required, std::string& error) {
+    if (end <= 0 || uint64_t(end) > view.ids.size()) return fail(error, "no complete prompt checkpoint");
+    conversation_checkpoint_join(nullptr);
+    if (!view_validate(view, ss, g, error) || !sync(error)) return false;
+    auto s = stream_header(view, ss, g);
+    std::vector<int64_t> marks(required);
+    for (auto m : marks) if (m <= 0 || m > end) return fail(error, "requested checkpoint outside prompt");
+    for (const auto& c : view.checkpoints)
+        if (c.pinned && c.ids.size() < uint64_t(end)) marks.push_back(int64_t(c.ids.size()));
+    marks.push_back(end);
+    std::sort(marks.begin(), marks.end(), std::greater<int64_t>());
+    marks.erase(std::unique(marks.begin(), marks.end()), marks.end());
+    const ConversationCheckpoint* at_end = nullptr;
+    for (auto m : marks) {
+        const auto it = std::find_if(view.checkpoints.begin(), view.checkpoints.end(), [&](const auto& c) {
+            return c.ids.size() == uint64_t(m);
+        });
+        if (it == view.checkpoints.end()) return fail(error, "a required prompt checkpoint is missing");
+        if (m == end) {
+            at_end = &*it;
+            if (!stored_entry(s.live, *it, error)) return false;
+        } else {
+            s.checkpoints.emplace_back();
+            if (!stored_entry(s.checkpoints.back(), *it, error)) return false;
+        }
+    }
+    if (!stream_layers(kv, ss, g, draft, end, at_end, error)) return false;
+    stream = std::move(s);
     return true;
 }
 

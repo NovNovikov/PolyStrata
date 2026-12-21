@@ -14500,6 +14500,17 @@ int main(int argc, char** argv) {
         // --short-read's default (64) is a class default where the staged fused entry takes the pieces the windows would otherwise read (Prefill::short_read_default); the user's own value wins
         if (!o.short_read_set) o.short_read = strata::prefill::Prefill::short_read_default(o.short_read);
         std::vector<ConvCheckpoint> checks;
+        std::vector<int64_t> semantic_anchors;
+        int64_t semantic_tail = -1;
+        int64_t pending_explicit_pin = -1;  // protect its capture until pin_checkpoint marks it
+        bool semantic_auto_ready = false;  // completed milestone GEN only; independent of live/park policy
+        const int milestone_slots = strata::program::conv_cache::milestone_slots(
+            o.prompt_cache, o.batch <= 0 && stages.empty() && !multi_gpu && o.peer_device < 1);
+        auto protected_checkpoint = [&](const ConvCheckpoint& c) {
+            const int64_t pos = (int64_t)c.ids.size();
+            return c.pinned || pos == pending_explicit_pin || pos == semantic_tail ||
+                   std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), pos);
+        };
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
         // continues from, the first cell built from a real row (kva_floor.hpp).  Empty without KVA.
         strata::prefill::KvaFloorRegistry kva_floors;
@@ -15422,11 +15433,20 @@ int main(int argc, char** argv) {
                                  (long long) L, sync_ms, save_ms, stages.size() + 1);
                 }
             }
+            // The new explicit pin replaces the old one only once its snapshot exists, before
+            // eviction. The old pin must not compete with its replacement for the reserved slot.
+            if (L == pending_explicit_pin) {
+                for (auto& old : checks) old.pinned = false;
+                c.pinned = true;
+            }
             c.used = ++check_clock;
             if (seg_plan.chunk > 0 && L > seg_plan.from && L < seg_plan.to) c.plan = seg_plan;   // inside a planned segment
-            if (as_tail) {   // only one tail checkpoint stays alive: the previous request's goes
+            if (as_tail) {   // replace the designation, but retain an old tail that is now required
                 const int64_t old_tail = tail_ckpt_len;
-                auto old = [&](const ConvCheckpoint& k) { return old_tail >= 0 && (int64_t) k.ids.size() == old_tail; };
+                auto old = [&](const ConvCheckpoint& k) {
+                    return strata::program::conv_cache::discard_replaced_tail((int64_t) k.ids.size(),
+                                                                              old_tail, k.pinned, semantic_anchors);
+                };
                 if (ckpt_pool.on())
                     ckpt_pool.erase_if(checks, old);
                 else
@@ -15452,18 +15472,20 @@ int main(int argc, char** argv) {
                 // the pin=N prefix is never the victim (flags only when one is pinned: nothing changes without)
                 std::unique_ptr<bool[]> pin_flags;
                 for (const ConvCheckpoint& k : checks)
-                    if (k.pinned) {
+                    if (protected_checkpoint(k)) {
                         pin_flags.reset(new bool[checks.size()]);
-                        for (size_t i = 0; i < checks.size(); ++i) pin_flags[i] = checks[i].pinned;
+                        for (size_t i = 0; i < checks.size(); ++i)
+                            pin_flags[i] = protected_checkpoint(checks[i]);
                         break;
                     }
                 std::vector<int64_t> lens;
                 for (const ConvCheckpoint& k : checks) lens.push_back((int64_t) k.ids.size());
-                const size_t victim = o.prompt_cache_spread
+                size_t victim = o.prompt_cache_spread
                     ? strata::program::conv_cache::spread_victim(lens.data(), stamps.data(), stamps.size(),
                                                                  o.prompt_cache, tail_flags.get(), pin_flags.get())
                     : strata::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache,
                                                                    tail_flags.get(), pin_flags.get());
+                if (semantic_tail > 0 && pin_flags && pin_flags[victim] && !pin_flags[0]) victim = 0;
                 ckpt_pool.give(std::move(checks[victim]));   // (STRATA_CKPT_POOL; else nothing)
                 checks.erase(checks.begin() + (std::ptrdiff_t) victim);
             }
@@ -17136,7 +17158,9 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        // A zero cap disables automatic saves. Omitting it would make a current
+        // server treat this binary as a legacy one and save the generated end.
+        std::printf("READY %lld stop hold holdb poly_milestones=%d\n", (long long)o.max_context, milestone_slots);
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -19330,9 +19354,10 @@ int main(int argc, char** argv) {
             // (fingerprint file, state capture, file flush, rename + folder flush, validation, device transfer):
             // that step is allowed <seconds> (session_phase_limit_s) by the watchdog and by the server, no more.
             // (A verifier commit that fails before the command still answers ERR and exits, as for a request.)
-            if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
-                const bool save = line[0] == 'S';
-                const std::string path = line.substr(save ? 5 : 8);
+            const bool prompt_only_save = line.rfind("AUTOSAVE ", 0) == 0;
+            if (prompt_only_save || line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+                const bool save = prompt_only_save || line[0] == 'S';
+                const std::string path = line.substr(prompt_only_save ? 9 : save ? 5 : 8);
                 const auto t0 = Clock::now();
                 auto ms = [&] { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
                 auto refuse = [&](const std::string& why, strata::core::SessionError kind = strata::core::SessionError::invalid,
@@ -19389,16 +19414,26 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if (save) {
-                    if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
+                    if (prompt_only_save ? !semantic_auto_ready || semantic_tail < 1 : !live_ok || live.empty()) {
+                        refuse(prompt_only_save ? "no completed milestone prompt to save" : "no complete session to save"); continue;
+                    }
+                    const size_t saved_depth = prompt_only_save ? (size_t)semantic_tail : live.size();
                     size_t bytes = 0, kept = 0;
+                    std::vector<size_t> saved_positions;
                     double capture_ms = 0;
                     try {
-                        // RAM PREFLIGHT for the save (not a reservation), BEFORE anything is copied: the deepest
-                        // checkpoint is chosen by reference, and the copies it will take (the list below and the one
-                        // in `meta`), the copied live running state with its tokens and images, the K/V source
-                        // directory and the 16 MiB write buffer are asked for above the parking floor.  Only the
-                        // deepest checkpoint goes to disk (the next turn's resume point); the K/V is streamed from
-                        // the authoritative pools straight into the file, without a full host capture.
+                        // RAM preflight before copying: the live state, any admitted checkpoint copies,
+                        // the K/V directory and the write buffer must fit above the parking floor.
+                        // The K/V itself streams from the authoritative pools.
+                        auto required = prompt_only_save ? semantic_anchors :
+                            strata::core::session_materialized_anchors(checks, semantic_anchors, saved_depth);
+                        if (prompt_only_save) {
+                            required.push_back(semantic_tail);  // the source of the image must not be reclaimed
+                            for (const auto& c : checks)
+                                if (c.pinned && c.ids.size() <= saved_depth) required.push_back((int64_t)c.ids.size());
+                            std::sort(required.begin(), required.end());
+                            required.erase(std::unique(required.begin(), required.end()), required.end());
+                        }
                         strata::core::SessionSaveLive sl;
                         {
                             strata::core::ConversationStateSizes z;
@@ -19418,7 +19453,8 @@ int main(int argc, char** argv) {
                         pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM checks of a session save)
                         if (o.session_save_reclaim) {
                             const auto freed = strata::core::session_save_reclaim(
-                                checks, conversations, sl, floor, strata::core::available_host_bytes);
+                                checks, conversations, sl, floor, strata::core::available_host_bytes,
+                                required, prompt_only_save || o.session_stream_save, !prompt_only_save, semantic_tail);
                             if (freed.bytes || freed.checkpoints || freed.parked) {
                                 // A removed tail must not mark a later checkpoint at this length as a tail.
                                 if (tail_ckpt_len >= 0 && std::none_of(checks.begin(), checks.end(), [&](const auto& c) {
@@ -19446,10 +19482,13 @@ int main(int argc, char** argv) {
                         wo.progress = moving;
                         wo.phase = blocking;
                         strata::core::SessionStatus st;
-                        if (o.session_stream_save) {
-                            // Streaming SAVE (opt-in): checkpoints and the live running state stream
-                            // straight from their owners into the file's 16 MiB ring - no host staging
-                            // copies.  Byte-identical files; the default path below is untouched.
+                        // Bookkeeping is allocated before publication; an INFO allocation failure
+                        // must not report a live file as an unpublished SERR.
+                        saved_positions.reserve(checks.size() + 1);
+                        saved_positions.push_back(saved_depth);
+                        if (prompt_only_save || o.session_stream_save) {
+                            // For AUTOSAVE the live record is a stored prompt checkpoint, not the
+                            // device's current generated end. Both paths use the bounded stream writer.
                             if (!admit(strata::core::session_stream_peak_bytes(sl), why)) {
                                 refuse(why, strata::core::SessionError::memory);
                                 continue;
@@ -19462,45 +19501,56 @@ int main(int argc, char** argv) {
                             strata::core::SavedConversationStream stream;
                             std::vector<strata::core::SessionKvSource> sources;
                             blocking("capture", 0);
-                            if (!strata::core::session_stream_snapshot(stream, sources, view, ss, g,
-                                                                       mtp.kv_state(), err,
-                                                                       (size_t) std::max(o.prompt_cache, 1))) {
-                                refuse(err, strata::core::SessionError::io);
-                                continue;
+                            if (prompt_only_save) {
+                                if (!strata::core::session_prompt_stream_snapshot(stream, sources, view, ss, g, session_draft,
+                                                                                  semantic_tail, required, err)) {
+                                    refuse(err); continue;
+                                }
+                            } else {
+                                if (!strata::core::session_stream_snapshot(stream, sources, view, ss, g, session_draft, err,
+                                                                           (size_t)std::max(o.prompt_cache, 1),
+                                                                           required, semantic_tail)) {
+                                    refuse(err, strata::core::SessionError::io); continue;
+                                }
                             }
                             capture_ms = ms();
                             kept = stream.checkpoints.size();
+                            for (const auto& c : stream.checkpoints)
+                                if (c.ids) saved_positions.push_back(c.ids->size());
                             if (!strata::core::session_file_write_stream(path, stream, sources, id, bytes,
                                                                          err, wo, &st)) {
                                 refuse(err, st.error, st.published);
                                 continue;
                             }
                         } else {
-                        if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why,
-                                                                    (size_t) std::max(o.prompt_cache, 1))) {
-                            refuse(why, strata::core::SessionError::memory);
-                            continue;
-                        }
-                        kept = disk_checks.size();
+                            if (!strata::core::session_save_checkpoints(checks, sl, admit, disk_checks, why,
+                                                                        (size_t) std::max(o.prompt_cache, 1),
+                                                                        required, semantic_tail, false)) {
+                                refuse(why, strata::core::SessionError::memory);
+                                continue;
+                            }
+                            kept = disk_checks.size();
 #ifdef STRATA_WITH_LOOP
-                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, loop_key_cached, lora_cached};
+                            const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, loop_key_cached, lora_cached};
 #else
-                        const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, lora_cached};
+                            const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached, lora_cached};
 #endif
-                        strata::core::SavedConversation meta;
-                        std::vector<strata::core::SessionKvSource> sources;
-                        // the live running state comes off the device in one synchronous copy
-                        blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
-                        if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, session_draft,
-                                                                         err)) {
-                            refuse(err, strata::core::SessionError::io);
-                            continue;
-                        }
-                        capture_ms = ms();
-                        if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
-                            refuse(err, st.error, st.published);
-                            continue;
-                        }
+                            strata::core::SavedConversation meta;
+                            std::vector<strata::core::SessionKvSource> sources;
+                            // the live running state comes off the device in one synchronous copy
+                            blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
+                            if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, session_draft,
+                                                                             err)) {
+                                refuse(err, strata::core::SessionError::io);
+                                continue;
+                            }
+                            kept = meta.checkpoints.size();
+                            for (const auto& c : meta.checkpoints) saved_positions.push_back(c.ids.size());
+                            capture_ms = ms();
+                            if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
+                                refuse(err, st.error, st.published);
+                                continue;
+                            }
                         }
                         if (st.dir_flush_unsupported)
                             std::fprintf(stderr, "strata serve: session saved to %s; this filesystem cannot flush a "
@@ -19510,9 +19560,15 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     std::fprintf(stderr, "strata serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
-                                 "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
+                                 "in %.1f ms (state %.1f ms)\n", saved_depth, kept, checks.size(), bytes,
                                  path.c_str(), ms(), capture_ms);
-                    std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
+                    std::sort(saved_positions.begin(), saved_positions.end());
+                    saved_positions.erase(std::unique(saved_positions.begin(), saved_positions.end()), saved_positions.end());
+                    std::printf("INFO session_checkpoints=");
+                    for (size_t i = 0; i < saved_positions.size(); ++i)
+                        std::printf("%s%zu", i ? "," : "", saved_positions[i]);
+                    std::printf("\n");
+                    std::printf("SAVED %zu %zu %.1f\n", saved_depth, bytes, ms());
                 } else {
                     strata::core::SavedConversation image;
                     size_t bytes = 0;
@@ -19548,6 +19604,22 @@ int main(int argc, char** argv) {
                         refuse("not enough RAM to read the session", strata::core::SessionError::memory);
                         continue;
                     }
+                    // Preserve pin if the file's live record itself was the pinned mark. Allocate metadata
+                    // before a device write so an allocation failure leaves the outgoing session intact.
+                    std::vector<int32_t> pin_ids;
+                    std::vector<ImgKey> pin_imgs;
+                    if (image.live.pinned) {
+                        if (image.checkpoints.size() >= (size_t)std::max(o.prompt_cache, 1)) {
+                            refuse("the pinned live boundary does not fit the checkpoint limit"); continue;
+                        }
+                        try {
+                            pin_ids = image.live.ids;
+                            pin_imgs = image.live.imgs;
+                            image.checkpoints.reserve(image.checkpoints.size() + 1);
+                        } catch (const std::bad_alloc&) {
+                            refuse("not enough RAM for the pinned boundary", strata::core::SessionError::memory); continue;
+                        }
+                    }
                     const double read_ms = ms();
                     // the whole image against this engine, still without any device write
                     blocking("validate", bytes);
@@ -19575,9 +19647,19 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         return 1;
                     }
-                    live = std::move(image.live.ids);
-                    live_imgs = std::move(image.live.imgs);
+                    if (image.live.pinned) {
+                        live = std::move(pin_ids);
+                        live_imgs = std::move(pin_imgs);
+                        image.checkpoints.push_back(std::move(image.live));
+                    } else {
+                        live = std::move(image.live.ids);
+                        live_imgs = std::move(image.live.imgs);
+                    }
                     checks = std::move(image.checkpoints);
+                    strata::program::conv_cache::clear_semantic_checkpoints(semantic_anchors, semantic_tail);
+                    semantic_auto_ready = false;
+                    pending_explicit_pin = -1;
+                    tail_ckpt_len = -1;
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;
 #ifdef STRATA_WITH_LOOP
@@ -19603,6 +19685,8 @@ int main(int argc, char** argv) {
             const bool geni = bgen_rewritten ? bgen_img : (line.rfind("GENI ", 0) == 0);
             const bool is_gen = bgen_rewritten || geni || line.rfind("GEN ", 0) == 0;
             if (is_gen) {
+                pending_explicit_pin = -1;
+                semantic_auto_ready = false;
                 refresh_file_tier();
                 if (dc_learning || dc_calib) {   // the request's arrival, before its prompt is read: a pause since the last one ended starts a new busy run
                     const Clock::time_point dc_now = Clock::now();
@@ -19650,6 +19734,8 @@ int main(int argc, char** argv) {
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
             // when that reaches --prompt-cache-root.  Absent = checkpointed as before.
             int req_ckpt = 1;
+            bool req_milestone = false;
+            std::vector<int64_t> req_anchors, req_retain;
             // prefill=1 (with max_new 0): split serving.  Read the prompt as a request would, up to the place where the first
             // verify window starts (the session holds n - 1 tokens, exactly what a next turn that continues it needs), and
             // stop: no token is made.  A SAVE after it is the hand-over to another engine (docs/SPLIT_SERVE.md).
@@ -19699,6 +19785,11 @@ int main(int argc, char** argv) {
                     else if (key == "loop_cd_thinking") req_loop_cd_thinking = std::atoi(tok.c_str() + eq + 1) != 0;
 #endif
                     else if (key == "lora") req_lora = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "milestone") req_milestone = tok.substr(eq + 1) == "1";
+                    else if (key == "checkpoints" || key == "retain") {
+                        auto& positions = key == "retain" ? req_retain : req_anchors;
+                        positions = strata::program::conv_cache::checkpoint_positions(std::string_view(tok).substr(eq + 1), 4);
+                    }
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
@@ -19967,6 +20058,16 @@ int main(int argc, char** argv) {
                 wait_before[(size_t) r] = remote_experts[(size_t) r].ms_wait();
             }
             cur = ids;
+            strata::program::conv_cache::clear_semantic_checkpoints(semantic_anchors, semantic_tail);
+            const bool milestone = req_milestone && milestone_slots > 0 && n > 1;
+            const size_t historical_limit = milestone_slots ? (size_t)milestone_slots - 1 : 0;
+            if (req_ckpt && req_anchors.size() <= historical_limit) {
+                for (const int64_t p : req_anchors)
+                    if (p > 0 && p < n - 1 && (!geni || !row_ptr[(size_t)p - 1] || !row_ptr[(size_t)p]))
+                        semantic_anchors.push_back(p);
+            }
+            if (milestone || !semantic_anchors.empty()) semantic_tail = n - 1;
+            pending_explicit_pin = req_ckpt && req_pin > 0 && req_pin < n - 1 && semantic_tail > 0 ? req_pin : -1;
             const Clock::time_point r0 = Clock::now();
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
             tr("r0");
@@ -20969,6 +21070,39 @@ int main(int argc, char** argv) {
                 loop_key_cached = want_loop_key;
 #endif
                 lora_cached = want_lora;
+            }
+            // Match on the winning resident/disk path after LoRA, Loop, cvec, and image identity
+            // checks. Only required marks can force a replay. Retention hints are never a reason to rewind.
+            if (!semantic_anchors.empty() || pending_explicit_pin > 0) {
+                auto to_materialize = semantic_anchors;
+                if (pending_explicit_pin > 0) {
+                    to_materialize.push_back(pending_explicit_pin);
+                    std::sort(to_materialize.begin(), to_materialize.end());
+                }
+                std::vector<int64_t> available;
+                for (const ConvCheckpoint& c : checks) if (starts_with(c.ids, c.imgs)) available.push_back((int64_t)c.ids.size());
+                const int64_t earlier = strata::program::conv_cache::semantic_resume(resume, to_materialize, available);
+                if (earlier < resume) {
+                    if (from_live && live_ok && park_worth) {
+                        auto move_policy = std::move(park_drops);
+                        park_drops = nullptr;
+                        const bool parked_ok = park_current(0);
+                        park_drops = std::move(move_policy);
+                        if (!parked_ok) { std::printf("ERR parking before semantic rewind failed\n"); return 1; }
+                    }
+                    resume = earlier;
+                    from_live = false;
+                    lent_slot = -1;
+                    resume_plan = {};
+                }
+            }
+            if (milestone && !req_ckpt && req_retain.size() <= historical_limit) {
+                for (const auto& c : checks) {
+                    const int64_t p = (int64_t)c.ids.size();
+                    if (p <= resume && std::binary_search(req_retain.begin(), req_retain.end(), p) && starts_with(c.ids, c.imgs))
+                        semantic_anchors.push_back(p);
+                }
+                std::sort(semantic_anchors.begin(), semantic_anchors.end());
             }
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
             if (strata::kernels::lora().loaded) strata::kernels::lora_set_enabled(want_lora);
@@ -22474,16 +22608,17 @@ int main(int argc, char** argv) {
                 else if (req_pin >= n - 1)
                     std::fprintf(stderr, "strata serve: pin=%lld ignored: the prefix must be shorter than the prompt "
                                  "(%lld tokens)\n", (long long) req_pin, (long long) n);
-                else if (req_pin > read_from) pin_at = req_pin;
+                else if (req_pin > read_from || (req_pin == read_from && pending_explicit_pin > 0)) pin_at = req_pin;
                 else if (!pin_checkpoint(req_pin))
                     std::fprintf(stderr, "strata serve: pin=%lld: the cache has no checkpoint there to pin (it resumed from "
                                  "%lld)\n", (long long) req_pin, (long long) read_from);
             }
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
+            cuts.insert(cuts.end(), semantic_anchors.begin(), semantic_anchors.end());
             if (pin_at >= 0) {
                 cuts.push_back(pin_at);
-                std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
+            std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             int64_t at = read_from;
             // STRATA_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
@@ -22508,6 +22643,22 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
+            auto capture_checkpoint = [&](int64_t pos, bool as_tail) {
+                if (checkpoint_at(pos, nullptr, as_tail)) return true;
+                if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
+                    std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
+                    return false;
+                }
+                std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
+                                     "above); the request goes on without it\n", (long long) pos);
+                return true;
+            };
+            if ((at == semantic_tail || at == pin_at) && !capture_checkpoint(at, false)) return 1;
+            if (at == pin_at) pin_checkpoint(at);
+            // At a reused boundary the state is already exact. checkpoint_at reuses any existing snapshot.
+            if (!strata::program::conv_cache::capture_resume_anchor(at, semantic_anchors, [&](int64_t pos) {
+                    return capture_checkpoint(pos, false);
+                })) return 1;
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
@@ -22567,15 +22718,11 @@ int main(int argc, char** argv) {
                     break;
                 }
                 at = to;
-                if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
-                    !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
-                    if (!ckpt_why.empty() || !checkpoint_failure_is_survivable()) {   // #3350: only an unwell GPU ends the request
-                        std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
-                        return 1;
-                    }
-                    std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
-                                         "above); the request goes on without it\n", (long long) to);
-                }
+                if ((to == turn_at || to == root_at || to == message_at || to == pin_at || to == semantic_tail ||
+                     std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), to)) &&
+                    !capture_checkpoint(to, to == message_at && to != turn_at && to != root_at && to != pin_at &&
+                                        !std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), to)))
+                    return 1;
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
                 if (trace && to == message_at)
@@ -24363,6 +24510,7 @@ int main(int argc, char** argv) {
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
+                semantic_auto_ready = milestone && !nf_hit && live.size() >= (size_t)semantic_tail;
                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
             } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
                        pp_reached <= (int64_t) cur.size()) {

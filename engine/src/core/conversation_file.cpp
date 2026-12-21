@@ -715,24 +715,38 @@ void put_stream_checkpoint(Out& o, const SavedConversationStreamCheckpoint& c) {
     o.u64(c.used);
 }
 
+constexpr uint64_t kPinTrailer = 0x50494e5345543031ull;   // PINSET01
+constexpr uint64_t kLoopTrailer = 0x4c4f4f504b455931ull; // LOOPKEY1, unchanged
+
+template<typename Image>
+void put_extensions(Out& o, const Image& s) {
+#ifdef STRATA_WITH_LOOP
+    if (s.loop_key != 0) { o.u64(kLoopTrailer); o.u64(s.loop_key); }
+#endif
+    // No extension, and therefore identical v1 bytes, without an explicit pin.
+    // 0 indexes the live checkpoint; 1..n index the chain in wire order.
+    size_t count = s.live.pinned;
+    for (const auto& c : s.checkpoints) count += c.pinned;
+    if (!count) return;
+    o.u64(kPinTrailer); o.u64(count);
+    if (s.live.pinned) o.u64(0);
+    for (size_t j = 0; j < s.checkpoints.size(); ++j)
+        if (s.checkpoints[j].pinned) o.u64(j + 1);
+}
+
 void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
     for (int64_t g : s.geometry) o.i64(g);
     o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64((s.cvec ? 1 : 0) | (s.lora ? 0 : 2));   // bit 1: the LoRA adapter off (0 in older files)
     put_checkpoint(o, s.live);
     o.u64(s.checkpoints.size());
     for (const auto& c : s.checkpoints) put_checkpoint(o, c);
-#ifdef STRATA_WITH_LOOP
-    constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;   // "LOOPKEY1"
-#endif
     if (sources) {
         o.u64(sources->size());
         for (const auto& k : *sources) {
             put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
             for (size_t part = 0; part < 5; ++part) o.source(k, part);
         }
-#ifdef STRATA_WITH_LOOP
-        if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
-#endif
+        put_extensions(o, s);
         return;
     }
     o.u64(s.kv.size());
@@ -740,9 +754,7 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
         put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
         o.buffer(k.k); o.buffer(k.v); o.buffer(k.k_scale); o.buffer(k.v_scale); o.buffer(k.pooled);
     }
-#ifdef STRATA_WITH_LOOP
-    if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
-#endif
+    put_extensions(o, s);
 }
 
 void put_stream_payload(Out& o, const SavedConversationStream& s, const std::vector<SessionKvSource>& kv) {
@@ -756,9 +768,7 @@ void put_stream_payload(Out& o, const SavedConversationStream& s, const std::vec
         put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
         for (size_t part = 0; part < 5; ++part) o.source(k, part);
     }
-#ifdef STRATA_WITH_LOOP
-    if (s.loop_key != 0) { o.u64(0x4c4f4f504b455931ull); o.u64(s.loop_key); }
-#endif
+    put_extensions(o, s);
 }
 
 // ---- parsing: every count is checked against the bytes left and the caller's limits before anything is allocated
@@ -847,15 +857,28 @@ bool get_payload(In& in, SavedConversation& s) {
         if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
             !in.buffer(k.pooled, 4)) return false;
     }
+    if (!in.left) return true;
+    uint64_t tag = 0;
+    if (!in.u64(tag)) return false;
 #ifdef STRATA_WITH_LOOP
-    s.loop_key = 0;
-    if (in.left == 16) {
-        uint64_t magic = 0, lk = 0;
-        if (!in.u64(magic) || !in.u64(lk)) return false;
-        if (magic != 0x4c4f4f504b455931ull) return in.fail("invalid trailing payload bytes");
-        s.loop_key = lk;
+    if (tag == kLoopTrailer) {
+        if (!in.u64(s.loop_key)) return false;
+        if (!in.left) return true;
+        if (!in.u64(tag)) return false;
     }
 #endif
+    if (tag != kPinTrailer) return in.fail("invalid trailing payload bytes");
+    uint64_t count = 0;
+    if (!in.count(count, 8, s.checkpoints.size() + 1) || !count || count != in.left / 8 || in.left % 8)
+        return in.fail("invalid saved pin set");
+    uint64_t prev = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint64_t pos = 0;
+        if (!in.u64(pos) || pos > s.checkpoints.size() || (i && pos <= prev))
+            return in.fail("invalid saved pin index");
+        (pos ? s.checkpoints[size_t(pos - 1)] : s.live).pinned = true;
+        prev = pos;
+    }
     return true;
 }
 
@@ -1136,6 +1159,10 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
         n = sat_add(n, 7 * 8);
         for (uint64_t b : l.max_kv_bytes[(size_t) i]) n = sat_add(n, sat_add(8, b));
     }
+#ifdef STRATA_WITH_LOOP
+    n = sat_add(n, 16);   // optional Loop key trailer
+#endif
+    n = sat_add(n, sat_add(24, sat_mul(l.max_checkpoints, 8))); // tag, count, live pin and chain pins
     return std::min(n, l.max_file_bytes);
 }
 
@@ -1370,6 +1397,54 @@ bool session_checkpoint_stream_source(SessionStateSource& out, const Conversatio
     return true;
 }
 
+bool session_prefix_kv_source(SessionKvSource& s, int64_t depth, const uint8_t* spare,
+                              size_t spare_bytes, std::string& error) {
+    auto invalid = [&] { error = "invalid prefix K/V source geometry"; return false; };
+    if (!s.read || depth <= 0 || depth > s.cells || s.heads <= 0 || s.page_size <= 0 ||
+        s.cells % s.page_size || s.cells - depth >= s.page_size ||
+        static_cast<uint64_t>(s.cells) > SIZE_MAX / static_cast<uint64_t>(s.heads)) return invalid();
+    const size_t page = size_t(s.page_size), rows = size_t(s.cells) * size_t(s.heads);
+    const size_t last_page = (size_t(s.cells) - page) * size_t(s.heads);
+    const size_t keep = size_t(depth) - (size_t(s.cells) - page);
+    const auto sizes = s.sizes;
+    for (size_t p = 0; p < 4; ++p) if (sizes[p] % rows) return invalid();
+    if (s.pooled_rows < 0 ||
+        (s.pooled_rows ? !spare || !spare_bytes || sizes[4] % size_t(s.pooled_rows) ||
+                         sizes[4] / size_t(s.pooled_rows) != spare_bytes
+                       : sizes[4] || spare_bytes)) return invalid();
+    auto underlying = std::move(s.read);
+    s.read = [sizes, underlying = std::move(underlying), page, rows, last_page, keep, spare,
+              spare_bytes](size_t part, size_t off, void* dst, size_t n) {
+        if (part >= 5 || off > sizes[part] || n > sizes[part] - off || (n && !dst)) return false;
+        if (!n) return true;
+        auto* d = static_cast<uint8_t*>(dst);
+        if (part == 4) {
+            const size_t stable = sizes[4] - spare_bytes;
+            const size_t copy = off < stable ? std::min(n, stable - off) : 0;
+            if (copy && !underlying(part, off, d, copy)) return false;
+            if (n != copy) std::memcpy(d + copy, spare + ((off + copy) - stable), n - copy);
+            return true;
+        }
+        // Zero byte parts / requests were handled above. Interior pages transfer in one call.
+        if (keep == page) return underlying(part, off, d, n);
+        const size_t row = sizes[part] / rows, start = last_page * row;
+        const size_t whole = off < start ? std::min(n, start - off) : 0;
+        if (whole && !underlying(part, off, d, whole)) return false;
+        off += whole; d += whole; n -= whole;
+        const size_t stride = page * row, used = keep * row;
+        while (n) {
+            const size_t pos = (off - start) % stride;
+            const bool valid = pos < used;
+            const size_t chunk = std::min(n, (valid ? used : stride) - pos);
+            if (valid) { if (!underlying(part, off, d, chunk)) return false; }
+            else std::memset(d, 0, chunk);
+            off += chunk; d += chunk; n -= chunk;
+        }
+        return true;
+    };
+    return true;
+}
+
 const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain) {
     // A pinned shared prefix (pin=N) is the resume point the next queries want, so with one in the chain the file
     // keeps the deepest PINNED checkpoint, not a deeper periodic one a long private suffix made past it.  No pin:
@@ -1392,6 +1467,43 @@ uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const Se
     return n;
 }
 
+static const ConversationCheckpoint* checkpoint_at_position(const std::vector<ConversationCheckpoint>& chain,
+                                                             int64_t pos) {
+    if (pos <= 0) return nullptr;
+    for (const auto& c : chain)
+        if (c.ids.size() == uint64_t(pos)) return &c;
+    return nullptr;
+}
+
+std::vector<int64_t> session_materialized_anchors(const std::vector<ConversationCheckpoint>& chain,
+                                                  const std::vector<int64_t>& anchors, size_t depth) {
+    std::vector<int64_t> result;
+    if (anchors.empty()) return result;  // leave the legacy policy alone for an ordinary request
+    for (const auto& c : chain) {
+        const auto size = c.ids.size();
+        if (size > 0 && size <= depth && (c.pinned || std::binary_search(anchors.begin(), anchors.end(), (int64_t)size)))
+            result.push_back((int64_t)size);
+    }
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
+static uint64_t session_save_add_checkpoint(uint64_t need, const ConversationCheckpoint& c) {
+    return sat_add(need, sat_mul(2, c.bytes()));  // the list handed to capture and the copy in the image
+}
+
+uint64_t session_save_required_peak_bytes(const std::vector<ConversationCheckpoint>& chain,
+                                          const SessionSaveLive& live, const std::vector<int64_t>& anchors) {
+    uint64_t need = session_save_peak_bytes(nullptr, live);
+    for (const int64_t pos : anchors) {
+        const auto* c = checkpoint_at_position(chain, pos);
+        if (!c) return UINT64_MAX;
+        need = session_save_add_checkpoint(need, *c);
+    }
+    return need;
+}
+
 uint64_t session_stream_peak_bytes(const SessionSaveLive& live) {
     uint64_t n = sat_add(kBlock, uint64_t(1) << 20);                          // write buffer, small vectors
     n = sat_add(n, sat_mul(live.tokens, sizeof(int32_t)));                    // its token list
@@ -1403,8 +1515,47 @@ uint64_t session_stream_peak_bytes(const SessionSaveLive& live) {
 bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why,
-                              size_t max_checkpoints) {
+                              size_t max_checkpoints, const std::vector<int64_t>& semantic_anchors,
+                              int64_t semantic_tail, bool strict) {
     out.clear();
+    if (strict && !semantic_anchors.empty()) {
+        if (semantic_anchors.size() > max_checkpoints) {
+            why = "the session checkpoint limit is smaller than the required semantic set";
+            return false;
+        }
+        // Select by reference first: unrelated checkpoints must not spend any SAVE RAM.
+        std::vector<const ConversationCheckpoint*> required;
+        required.reserve(semantic_anchors.size());
+        uint64_t need = session_save_peak_bytes(nullptr, live);
+        for (auto it = semantic_anchors.rbegin(); it != semantic_anchors.rend(); ++it) {
+            const auto* c = checkpoint_at_position(chain, *it);
+            if (!c) {
+                why = "a requested semantic checkpoint is missing";
+                return false;
+            }
+            required.push_back(c);
+            need = session_save_add_checkpoint(need, *c);
+        }
+        // Both admission decisions happen before the first copy. Partial semantic files are not valid.
+        if (admit && !admit(need, why)) return false;
+        const ConversationCheckpoint* tail = nullptr;
+        if (required.size() < max_checkpoints &&
+            !std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), semantic_tail)) {
+            tail = checkpoint_at_position(chain, semantic_tail);
+            std::string optional_why;
+            if (tail && admit && !admit(session_save_add_checkpoint(need, *tail), optional_why)) tail = nullptr;
+        }
+        out.reserve(required.size() + (tail != nullptr));
+        for (const auto* c : required) {
+            if (tail && tail->ids.size() > c->ids.size()) {
+                out.push_back(*tail);
+                tail = nullptr;
+            }
+            out.push_back(*c);
+        }
+        if (tail) out.push_back(*tail);
+        return true;
+    }
     if (chain.empty()) return true;
     // every checkpoint RAM admits, deepest first: a file carrying them lets a prompt that DIVERGES from
     // the stored conversation resume at the deepest checkpoint under the divergence, not only at the end
@@ -1412,14 +1563,19 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
     // inside what this engine's read limits accept (the caller passes its own restore limit).
     std::vector<const ConversationCheckpoint*> order;
     order.reserve(chain.size());
-    for (const ConversationCheckpoint& c : chain) order.push_back(&c);
-    std::sort(order.begin(), order.end(), [](const ConversationCheckpoint* a, const ConversationCheckpoint* b) {
+    for (const ConversationCheckpoint& c : chain)
+        if (semantic_anchors.empty() || (int64_t)c.ids.size() == semantic_tail ||
+            std::binary_search(semantic_anchors.begin(), semantic_anchors.end(), (int64_t)c.ids.size()))
+            order.push_back(&c);
+    // Keep an explicit pin before spending RAM on optional marks in the manual semantic path.
+    std::sort(order.begin(), order.end(), [&](const auto* a, const auto* b) {
+        if (!semantic_anchors.empty() && a->pinned != b->pinned) return a->pinned;
         return a->ids.size() > b->ids.size();
     });
     if (max_checkpoints < order.size()) order.resize(max_checkpoints);
     uint64_t need = session_save_peak_bytes(nullptr, live);
     for (const ConversationCheckpoint* c : order) {
-        const uint64_t next = sat_add(need, sat_mul(2, c->bytes()));   // the list and the image's copy
+        const uint64_t next = session_save_add_checkpoint(need, *c);
         std::string w;
         if (admit && !admit(next, w)) {
             if (out.empty()) { why = w; return false; }   // the deepest one refused: nothing to save
@@ -1428,6 +1584,8 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
         need = next;
         out.push_back(*c);
     }
+    if (!semantic_anchors.empty())
+        std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.ids.size() > b.ids.size(); });
     return true;
 }
 

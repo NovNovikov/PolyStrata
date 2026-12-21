@@ -55,6 +55,65 @@ int64_t reuse_after_edit(bool spread, int64_t root, int64_t turn, int turns, int
 }
 
 int main() {
+    {
+        using strata::program::conv_cache::semantic_resume;
+        check(semantic_resume(900, {100, 400, 700}, {100, 400, 700, 800}) == 900,
+              "semantic checkpoints already present: keep the fast resume");
+        check(semantic_resume(900, {100, 500, 700}, {100, 400, 700, 800}) == 400,
+              "missing semantic checkpoint: rewind to nearest earlier state");
+        check(semantic_resume(900, {100, 500, 700}, {400, 700, 800}) == 0,
+              "missing first semantic checkpoint: restart at zero");
+        check(semantic_resume(400, {100, 500, 700}, {100, 300}) == 400,
+              "future checkpoints do not cause a rewind");
+        using strata::program::conv_cache::capture_resume_anchor;
+        const std::vector<int64_t> anchors{100, 150000, 170000};
+        const auto resume = semantic_resume(150000, anchors, {100, 149000});
+        check(resume == 150000, "an anchor at the live boundary does not rewind");
+        std::vector<int64_t> captured;
+        const auto capture = [&](int64_t p) { captured.push_back(p); return true; };
+        check(capture_resume_anchor(resume, anchors, capture) && captured == std::vector<int64_t>{150000},
+              "capture the missing boundary from the current state before reading more tokens");
+        check(capture_resume_anchor(149000, anchors, capture) && captured.size() == 1,
+              "do not capture a non-anchor or a future anchor at resume");
+        check(!capture_resume_anchor(resume, anchors, [](int64_t) { return false; }),
+              "propagate a fatal capture error at the resume boundary");
+        using strata::program::conv_cache::clear_semantic_checkpoints;
+        using strata::program::conv_cache::discard_replaced_tail;
+        constexpr int64_t old_tail = 80000;
+        std::vector<int64_t> required{10000, old_tail};
+        int64_t semantic_tail = 99999;
+        check(semantic_resume(90000, required, {10000, old_tail}) == 90000,
+              "an old message tail already supplies a required anchor behind resume");
+        check(!discard_replaced_tail(old_tail, old_tail, false, required),
+              "a new message tail must not delete the old tail once it is required");
+        check(!discard_replaced_tail(old_tail, old_tail, true, {}),
+              "a new message tail must not delete an explicitly pinned old tail without semantic anchors");
+        check(discard_replaced_tail(old_tail, old_tail, false, {10000}),
+              "ordinary tail replacement still discards the old optional checkpoint");
+        check(!discard_replaced_tail(10000, old_tail, false, {}) && !discard_replaced_tail(10000, -1, false, {}),
+              "tail replacement does not delete unrelated checkpoints");
+        clear_semantic_checkpoints(required, semantic_tail);
+        check(required.empty() && semantic_tail == -1,
+              "RESTORE into a different session leaves no old anchors or semantic tail for SAVE");
+        const uint64_t stamps[] = {1, 2, 3, 4, 5, 6};
+        const bool protected_semantic[] = {false, true, true, true, false, false};
+        check(eviction_victim(stamps, 6, 5, nullptr, protected_semantic) == 4,
+              "semantic checkpoints survive normal eviction");
+    }
+    {
+        using namespace strata::program::conv_cache;
+        check(milestone_slots(6, true) == 5 && milestone_slots(5, true) == 4 &&
+              !milestone_slots(2, true) && !milestone_slots(16, false),
+              "four marks plus prompt end with room for an independent pin; no false capability");
+        check(checkpoint_positions("40,10,30,20", 4) == std::vector<int64_t>({10,20,30,40}),
+              "wire: S F1 F2 L, including both stable boundaries during their overlap");
+        check(checkpoint_positions("1,2,3,4,5", 4).empty() && checkpoint_positions("9,", 4).empty() &&
+              checkpoint_positions("2,0", 4).empty() && checkpoint_positions("9223372036854775808", 4).empty(),
+              "reject all of an invalid control list, including integer overflow");
+        check(semantic_resume(7797, {54, 96, 330, 7797}, {54,96,330}) == 7797 &&
+              semantic_resume(7797, {54,96,330,7797}, {54,330}) == 54,
+              "only a genuinely missing required earlier state forces a replay");
+    }
     std::printf("conv_cache_test\n");
     {   // --prompt-cache-spread: 200 turns of 1,000 tokens after a 9,525-token system prompt, 6 checkpoints
         const int64_t end = 9525 + 200 * 1000;
