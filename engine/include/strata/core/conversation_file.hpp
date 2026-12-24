@@ -315,6 +315,23 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
 
+struct ConversationView {
+    const std::vector<int32_t>& ids;
+    const std::vector<ConversationImageKey>& images;
+    const std::vector<ConversationCheckpoint>& checkpoints;
+    bool cvec;
+#ifdef STRATA_WITH_LOOP
+    uint64_t loop_key = 0;
+#endif
+    bool lora = true;
+};
+// A metadata-only RESTORE shortcut for a healthy running session. True means its state and materialized
+// checkpoints cover the file, including its pins; tokens is the file depth, not the current live depth.
+// No state bytes are loaded and no RAM admission is needed. False leaves tokens/bytes zero and means
+// use the ordinary validated reader. Call only with committed live state and after joining its checkpoints.
+bool session_file_held(const std::string& path, const SessionFileIdentity& id, const ConversationView& live,
+                       const SessionReadLimits& limits, size_t& tokens, size_t& bytes);
+
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC
 // folder (\\server\share\dir\) and gives a drive root (C:\); empty for a bare file name (the current folder).

@@ -19627,11 +19627,40 @@ int main(int argc, char** argv) {
                 } else {
                     strata::core::SavedConversation image;
                     size_t bytes = 0;
+                    // A RESTORE starts a new save policy, even when it can keep the live engine state.
+                    auto reset_save_policy = [&] {
+                        strata::program::conv_cache::clear_semantic_checkpoints(semantic_anchors, semantic_tail);
+                        semantic_auto_ready = false;
+                        pending_explicit_pin = -1;
+                    };
                     try {
                         // bounds this session can ever restore (geometry, layer range, tokens, checkpoints, every
                         // state and K/V part), checked as the file is parsed and before each array is allocated; the
                         // file size follows from them.  The RAM the parse needs at its peak is asked first.
                         strata::core::SessionReadLimits limits;
+                        if (!strata::core::conversation_session_read_limits(
+                                limits, ss, g, session_draft, (uint64_t) o.max_context,
+                                (uint64_t) std::max(o.prompt_cache, 1), err)) {
+                            refuse(err, strata::core::SessionError::io);
+                            continue;
+                        }
+                        if (live_ok && !nan_flush) {
+#ifdef STRATA_WITH_LOOP
+                            const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, loop_key_cached, lora_cached};
+#else
+                            const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached, lora_cached};
+#endif
+                            size_t depth = 0;
+                            if (strata::core::session_file_held(path, id, view, limits, depth, bytes)) {
+                                reset_save_policy();
+                                std::fprintf(stderr, "strata serve: session already holds %zu saved tokens "
+                                                     "(%zu live) from %s; no state reread\n",
+                                             depth, live.size(), path.c_str());
+                                std::printf("RESTORED %zu %zu %.1f\n", depth, bytes, ms());
+                                std::fflush(stdout);
+                                continue;
+                            }
+                        }
                         limits.progress = moving;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);   // (the park pools' idle memory goes back before the RAM checks of a session load)
@@ -19644,12 +19673,6 @@ int main(int argc, char** argv) {
                                   ram_note(mem) + ")";
                             return false;
                         };
-                        if (!strata::core::conversation_session_read_limits(
-                                limits, ss, g, session_draft, (uint64_t) o.max_context,
-                                (uint64_t) std::max(o.prompt_cache, 1), err)) {
-                            refuse(err, strata::core::SessionError::io);
-                            continue;
-                        }
                         strata::core::SessionStatus st;
                         if (!strata::core::session_file_read(path, id, image, bytes, err, limits, &st)) {
                             refuse(err, st.error);
@@ -19711,9 +19734,7 @@ int main(int argc, char** argv) {
                         live_imgs = std::move(image.live.imgs);
                     }
                     checks = std::move(image.checkpoints);
-                    strata::program::conv_cache::clear_semantic_checkpoints(semantic_anchors, semantic_tail);
-                    semantic_auto_ready = false;
-                    pending_explicit_pin = -1;
+                    reset_save_policy();
                     tail_ckpt_len = -1;
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;

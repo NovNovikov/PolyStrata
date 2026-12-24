@@ -947,7 +947,10 @@ curl -X POST "http://127.0.0.1:8080/slots/0?action=restore" -H "Content-Type: ap
   host caches (retained K/V, oldest unpinned parked conversations, unpinned checkpoints), and the server waits up to 30 s for
   RAM accounting to catch up. It trades later prefix-cache hits for room to save and cannot guarantee a save.
 - Clients still send their messages and images; the file holds engine state and token identity, not a chat export. A follow-up
-  that continues the restored conversation reuses its state; a short tail may be read again. Only the deepest checkpoint is saved.
+  that continues the restored conversation reuses its state; a short tail may be read again.
+- If the active session already holds the saved prefix and all its usable checkpoint boundaries and pins, with the same model,
+  image keys and adapter settings, restore keeps the live session (even if it extends farther than the file). This checks
+  file metadata without loading or checksumming the redundant state. Otherwise restore reads and validates the whole file.
 - A file is bound to the model files (sampled by size and first and last MiB, not by path) and to the settings that change what
   the cells mean (engine version, CUDA or HIP, `--kv`, `STRATA_KV_ROT`, `--kv-resident`, `--max-context`, `--mtp-window`, the
   rope configuration, a loaded control vector and the arithmetic switches). Sampling, seeds, draft tuning and the expert

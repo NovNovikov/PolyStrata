@@ -123,16 +123,6 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, S
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
                                   const ModelGeometry& g, std::string& error, bool queued = false);
 
-struct ConversationView {
-    const std::vector<int32_t>& ids;
-    const std::vector<ConversationImageKey>& images;
-    const std::vector<ConversationCheckpoint>& checkpoints;
-    bool cvec;
-#ifdef STRATA_WITH_LOOP
-    uint64_t loop_key = 0;
-#endif
-    bool lora = true;
-};
 bool session_stream_snapshot(SavedConversationStream& stream, std::vector<SessionKvSource>& kv,
                              const ConversationView& view, const SessionState& session,
                              const ModelGeometry& g, const QsaState& draft, std::string& error,

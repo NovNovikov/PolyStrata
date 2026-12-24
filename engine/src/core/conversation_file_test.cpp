@@ -360,6 +360,170 @@ int main() {
               "image K/V plus sources refused");
     }
 
+
+    // Restore pre-peek: compare against the state the current process already holds. With no
+    // compatible live state or with a needed checkpoint/pin missing, leave the regular read in charge.
+    {
+        auto disk = sample();   // the large K buffer forces the peek to seek across multiple file blocks
+        for (auto& c : disk.checkpoints) c.imgs = disk.live.imgs;
+        disk.live.pinned = disk.checkpoints[0].pinned = true;
+        disk.lora = false;
+#ifdef STRATA_WITH_LOOP
+        disk.loop_key = 0x1234;
+#endif
+        const fs::path p = dir / "held.bin";
+        size_t disk_bytes = 0;
+        check(session_file_write(p.string(), disk, id, disk_bytes, error), "held fixture written");
+        auto live = disk.live;
+        auto points = disk.checkpoints;
+        points.push_back(disk.live);
+        int admitted = 0, progress = 0;
+        SessionReadLimits limits;
+        limits.geometry = disk.geometry;
+        limits.layer_range = {disk.layer_lo, disk.layer_hi};
+        limits.max_tokens = 4096;
+        limits.max_checkpoints = 4;
+        limits.max_kv_layers = disk.kv.size();
+        limits.admit = [&](uint64_t, std::string&) { ++admitted; return false; };
+        limits.progress = [&](uint64_t, uint64_t) { ++progress; };
+        auto view = [&]() {
+#ifdef STRATA_WITH_LOOP
+            return ConversationView{live.ids, live.imgs, points, disk.cvec, disk.loop_key, disk.lora};
+#else
+            return ConversationView{live.ids, live.imgs, points, disk.cvec, disk.lora};
+#endif
+        };
+        auto held = [&](const fs::path& path, const SessionFileIdentity& identity, const ConversationView& active) {
+            size_t depth = 1, bytes = 1;
+            const bool yes = session_file_held(path.string(), identity, active, limits, depth, bytes);
+            if (yes) check(depth == disk.live.ids.size() && bytes == disk_bytes, "held returns disk depth and size");
+            else check(!depth && !bytes, "peek miss clears outputs");
+            return yes;
+        };
+        check(held(p, id, view()), "held at the same depth with both pins");
+        check(admitted == 0 && progress == 0, "held does not admit RAM or report a full transfer");
+        live.ids.push_back(9876);
+        live.imgs.push_back({int64_t(disk.live.ids.size()), 42});
+        check(held(p, id, view()), "deeper live with a materialized boundary is held; later image ignored");
+
+        points.back().pinned = false;
+        check(!held(p, id, view()), "missing pin on the file's live boundary must be restored");
+        points.pop_back();
+        check(!held(p, id, view()), "deeper live without the file's boundary must be restored");
+        points.push_back(disk.live);
+
+        points[0].pinned = false;
+        check(!held(p, id, view()), "missing disk chain pin must be restored");
+        points[0].pinned = true;
+        points[1].pinned = true;
+        check(!held(p, id, view()), "extra live pin despite a disk pin trailer must be restored");
+        points[1].pinned = false;
+        const auto mark = points[1];
+        points.erase(points.begin() + 1);
+        check(!held(p, id, view()), "missing unpinned semantic anchor must be restored");
+        {
+            SavedConversation back;
+            size_t read = 0;
+            auto normal = limits;
+            normal.admit = {};
+            normal.progress = {};
+            check(session_file_read(p.string(), id, back, read, error, normal) &&
+                  same(disk, back) && !back.lora && back.checkpoints[1].ids == mark.ids,
+                  "ordinary restore still supplies the missing semantic checkpoint and pins");
+        }
+        points.push_back(mark);
+        points.back().ids[0] ^= 1;
+        check(!held(p, id, view()), "wrong branch at the same semantic depth must be restored");
+        points.back() = mark;
+        points.back().imgs[0].hash ^= 1;
+        check(!held(p, id, view()), "wrong image at the same semantic depth must be restored");
+        points.back() = mark;
+        points.back().gdn.pop_back();
+        check(!held(p, id, view()), "incomplete running state cannot stand in for a saved checkpoint");
+        points.back() = mark;
+
+        auto changed = view(); changed.lora = !changed.lora;
+        check(!held(p, id, changed), "different effective LoRA flag must be restored");
+        auto changed_cvec = view(); changed_cvec.cvec = !changed_cvec.cvec;
+        check(!held(p, id, changed_cvec), "different effective control-vector flag must be restored");
+#ifdef STRATA_WITH_LOOP
+        auto changed_loop = view(); changed_loop.loop_key = 0;
+        check(!held(p, id, changed_loop), "different effective Loop key must be restored");
+#endif
+        live.imgs[0].hash ^= 1;
+        check(!held(p, id, view()), "different image below the boundary must be restored");
+        live.imgs[0].hash ^= 1;
+        live.imgs.erase(live.imgs.begin());
+        check(!held(p, id, view()), "missing image below the boundary must be restored");
+        live.imgs = disk.live.imgs;
+        live.ids[0] ^= 1;
+        check(!held(p, id, view()), "different token below the boundary must be restored");
+        live.ids = disk.live.ids;
+        live.ids.pop_back();
+        check(!held(p, id, view()), "file deeper than live must be restored");
+        live.ids.clear();
+        check(!held(p, id, view()), "a fresh engine must restore normally");
+        live = disk.live;
+
+        check(!held(p, {id.model ^ 1, id.config}, view()), "peek rejects foreign model");
+        check(!held(p, {id.model, id.config ^ 1}, view()), "peek rejects foreign configuration");
+        limits.layer_range->second++;
+        check(!held(p, id, view()), "peek rejects different layer range");
+        limits.layer_range->second--;
+        (*limits.geometry)[5]++;
+        check(!held(p, id, view()), "peek rejects different geometry");
+        (*limits.geometry)[5]--;
+        check(!held(dir / "missing-held.bin", id, view()), "peek misses a missing file");
+
+        const auto d = slurp(p);
+        const auto bad = dir / "bad-held.bin";
+        auto broken = d; broken.resize(63);
+        spit(bad, broken);
+        check(!held(bad, id, view()) && rejects(bad, id, "size"), "torn header uses normal refusal");
+        broken = d; broken[20] ^= 1;
+        spit(bad, broken);
+        check(!held(bad, id, view()) && rejects(bad, id, "header checksum"), "bad header uses normal refusal");
+        broken = d; broken.pop_back();
+        spit(bad, broken);
+        check(!held(bad, id, view()) && rejects(bad, id, "size"), "torn payload uses normal refusal");
+        broken = d; broken.back() ^= 1;
+        spit(bad, broken);
+        check(!held(bad, id, view()) && rejects(bad, id, "end marker"), "bad end marker uses normal refusal");
+        broken = d;
+        const uint64_t invalid = UINT64_MAX;
+        std::memcpy(broken.data() + broken.size() - 24, &invalid, 8);
+        spit(bad, broken);
+        check(!held(bad, id, view()) && rejects(bad, id, "pin index"), "bad pin index uses normal refusal");
+        broken = d; broken[broken.size() / 2] ^= 1;    // inside the big K buffer (which must never be mounted)
+        spit(bad, broken);
+        check(held(bad, id, view()) && rejects(bad, id, "payload checksum"),
+              "ignoring redundant state does not install its corrupted K/V; a real read still rejects it");
+
+        // Legacy v1 without optional trailers, and an exact live end without a redundant host checkpoint.
+        disk.live.pinned = disk.checkpoints[0].pinned = false;
+        disk.lora = true;
+#ifdef STRATA_WITH_LOOP
+        disk.loop_key = 0;
+#endif
+        points = disk.checkpoints;
+        check(session_file_write(p.string(), disk, id, disk_bytes, error) && held(p, id, view()),
+              "legacy file has a held exact live end without a host checkpoint or trailers");
+        points[0].pinned = true;
+        check(!held(p, id, view()), "legacy file without pins must remove a stale live pin");
+        points[0].pinned = false;
+        points.push_back(disk.live);
+        live.ids.push_back(9876);
+        check(held(p, id, view()), "deeper live may retain additional unpinned points");
+        points.back().pinned = true;
+        check(!held(p, id, view()), "legacy file live boundary must not retain an extra pin");
+        points.back().pinned = false;
+        points.push_back(live);
+        points.back().pinned = false;
+        check(held(p, id, view()), "extra unpinned point above the file depth is harmless");
+        points.back().pinned = true;
+        check(!held(p, id, view()), "extra pin above the saved depth must be restored");
+    }
+
     // checkpoints/live streamed straight from their vectors (no host copy): byte-identical file
     {
         SavedConversation original = sample();

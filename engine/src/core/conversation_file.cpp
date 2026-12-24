@@ -173,11 +173,12 @@ public:
     }
     // a session to restore: the name itself is opened, never what a link or reparse point there points to; it must be
     // an ordinary disk file with one name
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool sequential = true) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
         h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                         FILE_FLAG_OPEN_REPARSE_POINT |
+                         (sequential ? FILE_FLAG_SEQUENTIAL_SCAN : FILE_FLAG_RANDOM_ACCESS), nullptr);
         if (h_ == INVALID_HANDLE_VALUE) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
         BY_HANDLE_FILE_INFORMATION info{};
         if (!GetFileInformationByHandle(h_, &info)) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
@@ -355,7 +356,7 @@ public:
     }
     // a session to restore: the name itself is opened, never what a symbolic link there points to; it must be a
     // regular file with one name (no hard link to a file elsewhere).  Checked on the opened descriptor.
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool sequential = true) {
         fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);   // NONBLOCK: a FIFO cannot hang
         if (fd_ < 0) {
             refused_ = errno == ELOOP;
@@ -370,7 +371,7 @@ public:
         const int fl = ::fcntl(fd_, F_GETFL);
         if (fl >= 0) ::fcntl(fd_, F_SETFL, fl & ~O_NONBLOCK);
         size = (uint64_t) st.st_size;
-        try_direct();
+        if (sequential) try_direct();
         return true;
     }
     // a model input: links followed (model folders are often linked)
@@ -826,6 +827,33 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
 
+template<class Reader, class Pin>
+bool get_extensions(Reader& in, size_t checkpoints, [[maybe_unused]] uint64_t& loop_key, Pin pin) {
+    if (!in.left) return true;
+    uint64_t tag = 0;
+    if (!in.u64(tag)) return false;
+#ifdef STRATA_WITH_LOOP
+    if (tag == kLoopTrailer) {
+        if (!in.u64(loop_key)) return false;
+        if (!in.left) return true;
+        if (!in.u64(tag)) return false;
+    }
+#endif
+    if (tag != kPinTrailer) return in.fail("invalid trailing payload bytes");
+    uint64_t count = 0;
+    if (!in.count(count, 8, checkpoints + 1) || !count || count != in.left / 8 || in.left % 8)
+        return in.fail("invalid saved pin set");
+    uint64_t prev = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint64_t pos = 0;
+        if (!in.u64(pos) || pos > checkpoints || (i && pos <= prev))
+            return in.fail("invalid saved pin index");
+        if (!pin((size_t) pos)) return false;
+        prev = pos;
+    }
+    return true;
+}
+
 bool get_payload(In& in, SavedConversation& s) {
     for (auto& g : s.geometry) if (!in.i64(g)) return false;
     // checked before any state array is read: a file of another geometry allocates nothing
@@ -857,29 +885,15 @@ bool get_payload(In& in, SavedConversation& s) {
         if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
             !in.buffer(k.pooled, 4)) return false;
     }
-    if (!in.left) return true;
-    uint64_t tag = 0;
-    if (!in.u64(tag)) return false;
 #ifdef STRATA_WITH_LOOP
-    if (tag == kLoopTrailer) {
-        if (!in.u64(s.loop_key)) return false;
-        if (!in.left) return true;
-        if (!in.u64(tag)) return false;
-    }
+    auto& loop_key = s.loop_key;
+#else
+    uint64_t loop_key = 0;
 #endif
-    if (tag != kPinTrailer) return in.fail("invalid trailing payload bytes");
-    uint64_t count = 0;
-    if (!in.count(count, 8, s.checkpoints.size() + 1) || !count || count != in.left / 8 || in.left % 8)
-        return in.fail("invalid saved pin set");
-    uint64_t prev = 0;
-    for (uint64_t i = 0; i < count; ++i) {
-        uint64_t pos = 0;
-        if (!in.u64(pos) || pos > s.checkpoints.size() || (i && pos <= prev))
-            return in.fail("invalid saved pin index");
-        (pos ? s.checkpoints[size_t(pos - 1)] : s.live).pinned = true;
-        prev = pos;
-    }
-    return true;
+    return get_extensions(in, s.checkpoints.size(), loop_key, [&](size_t pos) {
+        (pos ? s.checkpoints[pos - 1] : s.live).pinned = true;
+        return true;
+    });
 }
 
 bool has_stage_parts(const SavedConversation& s) {
@@ -901,6 +915,30 @@ void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
     std::memcpy(h + 32, &payload, 8);
     const uint64_t hh = session_hash64(h, 56, 0);
     std::memcpy(h + 56, &hh, 8);
+}
+
+// Both readers have already checked the minimum size and opened a single regular file.
+bool get_header(const uint8_t* h, uint64_t size, const SessionFileIdentity& id, uint64_t& payload,
+                std::string* error = nullptr) {
+    uint32_t version = 0, hsize = 0;
+    uint64_t model = 0, config = 0, r0 = 0, r1 = 0, hh = 0;
+    std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
+    std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
+    std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
+    auto fail = [&](const std::string& why) {
+        if (error) *error = "session file: " + why;
+        return false;
+    };
+    if (std::memcmp(h, kMagic, 8) != 0) return fail("not a Strata session file (magic)");
+    if (hh != session_hash64(h, 56, 0)) return fail("header checksum mismatch");
+    if (version != kVersion) return fail("unsupported version " + std::to_string(version));
+    if (hsize != kHeader || r0 || r1) return fail("invalid header fields");
+    if (model != id.model) return fail("saved with another model (model fingerprint differs)");
+    if (config != id.config) return fail("saved with another engine configuration (config fingerprint differs)");
+    if (payload > size || size - kHeader - kTrailer != payload)
+        return fail("size " + std::to_string(size) + " does not match the header (" +
+                    std::to_string(kHeader + payload + kTrailer) + ")");
+    return true;
 }
 } // namespace
 
@@ -1638,22 +1676,8 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     f.expected = size;
     uint8_t h[kHeader];
     if (!f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }
-    uint32_t version = 0, hsize = 0;
-    uint64_t model = 0, config = 0, payload = 0, r0 = 0, r1 = 0, hh = 0;
-    std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
-    std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
-    std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
-    if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
-    if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
-    if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
-    if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
-    if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
-    if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
-    if (payload > size || size - kHeader - kTrailer != payload) {
-        error = "session file: size " + std::to_string(size) + " does not match the header (" +
-                std::to_string(kHeader + payload + kTrailer) + ")";
-        return false;
-    }
+    uint64_t payload = 0;
+    if (!get_header(h, size, id, payload, &error)) return false;
     if (limits.admit) {
         std::string why;
         if (!limits.admit(session_read_peak_bytes(size), why)) {
@@ -1677,7 +1701,164 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     st.error = SessionError::none;
     return true;
 }
+
+// Read only the metadata needed to prove that no disk state has to be mounted. Skips are bounded by the
+// opened file's size and the runtime limits; unlike FileSource this never reads ahead into K/V or state.
+struct Peek {
+    RawFile& file;
+    uint64_t at, left;
+    bool read(void* dst, size_t n) {
+        if (n > left || !file.read_at(at, static_cast<uint8_t*>(dst), n)) return false;
+        return skip(n);
+    }
+    bool u64(uint64_t& v) { return read(&v, sizeof(v)); }
+    bool count(uint64_t& n, size_t elem, uint64_t limit) {
+        return u64(n) && n <= limit && n <= left / elem;
+    }
+    bool skip(uint64_t n) {
+        if (n > left) return false;
+        at += n;
+        left -= n;
+        return true;
+    }
+    bool fail(const char*) const { return false; }   // only the full reader reports a bad file
+
+    // Same token/image prefix as GEN. Compare in fixed-size chunks without allocating a copy of the tokens.
+    bool prefix(const ConversationView& live, size_t ceiling, size_t& depth, size_t& images) {
+        uint64_t n = 0;
+        if (!count(n, sizeof(int32_t), ceiling) || !n) return false;
+        depth = (size_t)n;
+        std::array<int32_t, 1024> ids;
+        for (size_t i = 0; i < depth;) {
+            const size_t take = std::min(ids.size(), depth - i);
+            if (!read(ids.data(), take * sizeof(int32_t)) ||
+                !std::equal(ids.data(), ids.data() + take, live.ids.data() + i)) return false;
+            i += take;
+        }
+        if (!count(n, 16, live.images.size())) return false;
+        images = (size_t)n;
+        for (size_t j = 0; j < images; ++j) {
+            uint64_t img[2];
+            const auto& key = live.images[j];
+            if (key.start < 0 || (uint64_t)key.start >= depth ||
+                !read(img, sizeof(img)) || img[0] != (uint64_t)key.start || img[1] != key.hash)
+                return false;
+        }
+        return images == live.images.size() || (uint64_t)live.images[images].start >= depth;
+    }
+
+    bool state(const SessionReadLimits& limits, const ConversationCheckpoint* point) {
+        const std::array<size_t, 5> sizes = point ?
+            std::array<size_t, 5>{point->gdn.size(), point->ple.size(), point->tails.size(),
+                                  point->dead.size(), point->block_pos.size()} : std::array<size_t, 5>{};
+        uint64_t n = 0;
+        for (size_t part = 0; part < sizes.size(); ++part)
+            if (!count(n, 1, limits.max_state_bytes[part]) || (point && n != sizes[part]) || !skip(n))
+                return false;
+        return skip(8);   // retention clock
+    }
+};
+
+bool held_impl(const std::string& path, const SessionFileIdentity& id, const ConversationView& live,
+               const SessionReadLimits& limits, size_t& tokens, size_t& bytes) {
+    if (live.ids.empty()) return false;
+    RawFile raw;
+    uint64_t size = 0, payload = 0;
+    uint8_t h[kHeader];
+    if (!raw.open_session(path, size, false) || size < kHeader + kTrailer ||
+        size > std::numeric_limits<size_t>::max() || size > session_read_max_file_bytes(limits) ||
+        !raw.read_at(0, h, sizeof h) || !get_header(h, size, id, payload)) return false;
+
+    Peek in{raw, kHeader, payload};
+    std::array<int64_t, 18> geometry;
+    std::pair<int64_t, int64_t> layers;
+    uint64_t flags = 0;
+    if (!in.read(geometry.data(), geometry.size() * sizeof(int64_t)) ||
+        (limits.geometry && geometry != *limits.geometry) ||
+        !in.read(&layers.first, 8) || !in.read(&layers.second, 8) ||
+        (limits.layer_range && layers != *limits.layer_range) ||
+        !in.u64(flags) || flags != uint64_t((live.cvec ? 1 : 0) | (live.lora ? 0 : 2))) return false;
+
+    auto at_point = [&](size_t depth, size_t images) -> const ConversationCheckpoint* {
+        // The chain may have been trimmed or taken from another branch. A size alone is not proof.
+        for (const auto& c : live.checkpoints)
+            if (c.ids.size() == depth && c.imgs.size() == images && c.stage_parts.empty() &&
+                std::equal(c.ids.begin(), c.ids.end(), live.ids.begin()) &&
+                std::equal(c.imgs.begin(), c.imgs.end(), live.images.begin())) return &c;
+        return nullptr;
+    };
+    size_t depth = 0, image_count = 0;
+    if (!in.prefix(live, (size_t)std::min<uint64_t>(live.ids.size(), limits.max_tokens), depth, image_count))
+        return false;
+
+    // At equal depth the current running state covers the file live record. At a greater depth the
+    // earlier file end is reusable by GEN only if its running-state checkpoint still exists in the chain.
+    const auto* at_end = at_point(depth, image_count);
+    if ((live.ids.size() > depth && !at_end) || !in.state(limits, at_end)) return false;
+
+    uint64_t marks = 0;
+    if (!in.count(marks, 72, std::min<uint64_t>(limits.max_checkpoints, live.checkpoints.size()))) return false;
+    // A nonzero entry records the depth of a pinned runtime point matching this disk record.
+    std::vector<size_t> pins((size_t)marks + 1);
+    pins[0] = at_end && at_end->pinned ? depth : 0;
+    for (size_t j = 1; j < pins.size(); ++j) {
+        size_t point_depth = 0, point_imgs = 0;
+        if (!in.prefix(live, depth, point_depth, point_imgs)) return false;
+        const auto* c = at_point(point_depth, point_imgs);
+        if (!c || !in.state(limits, c)) return false;
+        pins[j] = c->pinned ? point_depth : 0;
+    }
+
+    uint64_t kv_layers = 0;
+    if (!in.count(kv_layers, 96, limits.max_kv_layers) ||
+        (limits.max_kv_layers != UINT64_MAX && kv_layers != limits.max_kv_layers)) return false;
+    for (size_t j = 0; j < kv_layers; ++j) {
+        int64_t format = 0;
+        if (!in.read(&format, 8) || format < INT32_MIN || format > INT32_MAX || !in.skip(6 * 8)) return false;
+        for (size_t part = 0; part < 5; ++part) {
+            const uint64_t limit = j < limits.max_kv_bytes.size() ? limits.max_kv_bytes[j][part] : UINT64_MAX;
+            uint64_t n = 0;
+            if (!in.count(n, 1, limit) || !in.skip(n)) return false;
+        }
+    }
+
+    // Loop mode and pins are optional trailers. Pin sets must agree in both directions: an extra
+    // live pin would survive RESTORE and become mandatory for subsequent saves, even if the file
+    // never pinned that boundary. Extra *unpinned* checkpoints do not change this policy.
+    std::vector<size_t> disk_pins;
+    uint64_t loop_key = 0;
+    if (!get_extensions(in, (size_t)marks, loop_key, [&](size_t j) {
+            if (!pins[j] || (j == 0 && marks >= limits.max_checkpoints)) return false;
+            disk_pins.push_back(pins[j]);
+            return true;
+        }) || in.left) return false;
+    for (const auto& c : live.checkpoints)
+        if (c.pinned && std::find(disk_pins.begin(), disk_pins.end(), c.ids.size()) == disk_pins.end())
+            return false;
+#ifdef STRATA_WITH_LOOP
+    if (loop_key != live.loop_key) return false;
+#endif
+
+    // Validate the framing, not the skipped body checksum. The fast path never installs disk state.
+    uint8_t end[sizeof(kEnd)];
+    if (!raw.read_at(size - sizeof(end), end, sizeof(end)) || std::memcmp(end, kEnd, sizeof(end)) != 0)
+        return false;
+    tokens = depth;
+    bytes = (size_t)size;
+    return true;
+}
 } // namespace
+
+
+bool session_file_held(const std::string& path, const SessionFileIdentity& id, const ConversationView& live,
+                       const SessionReadLimits& limits, size_t& tokens, size_t& bytes) {
+    tokens = bytes = 0;
+    try {
+        return held_impl(path, id, live, limits, tokens, bytes);
+    } catch (const std::bad_alloc&) {
+        return false;   // uncertainty: let the ordinary reader decide and report
+    }
+}
 
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus* status) {
