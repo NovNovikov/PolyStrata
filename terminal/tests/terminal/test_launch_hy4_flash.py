@@ -245,6 +245,36 @@ def test_missing_engine_does_not_fall_back_to_download(tmp_path):
         hy4_flash.engine_path(S.LaunchSettings(engine_path=str(tmp_path / "missing")), tmp_path)
 
 
+def test_local_hy41_q5_command_without_mtp_or_dfly(tmp_path):
+    first = tmp_path / "Hy4.1-flash-Q5_K_M-00001-of-00002.gguf"
+    second = tmp_path / "Hy4.1-flash-Q5_K_M-00002-of-00002.gguf"
+    first.write_bytes(gguf_fixture(architecture="hy_v4_flash", expert_type=13))
+    second.touch()
+    pack = tmp_path / "pack"
+    for name in hy4_flash.PACK_FILES:
+        p = pack / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+    exe = tmp_path / "strata"
+    exe.write_bytes(GGUF_ENGINE + b" HY4_FLASH_KV_Q8 enabled")
+    exe.chmod(0o755)
+    parser = argparse.ArgumentParser()
+    add_parsers(parser.add_subparsers())
+    args = parser.parse_args(["launch", "--family", "hy4-flash", "--model-path", str(first),
+                              "--pack-path", str(pack), "--engine-path", str(exe), "--gpu", "0",
+                              "--context", "8192", "--mtp", "off", "--drafting", "off",
+                              "--vision", "off", "--tune", "skip"])
+    s, _ = settings_from_args(args, catalog(root=tmp_path))
+    c = computer()
+    c.gpus[0].update(name="NVIDIA RTX 4090", vram_gb=24)
+    with mock.patch.object(hy4_flash, "available_vram_gib", return_value=23.5):
+        hy4_flash.defaults(s, c)
+    cfg = hy4_flash.config(s, tmp_path)
+    assert cfg["args"][:6] == ["--native", str(first), "--pack", str(pack), "--context", "8192"]
+    assert cfg["mtp"] is False and cfg["drafting"] == "off"
+    assert "--mtp" not in cfg["args"] and "--draft" not in cfg["args"] and "--draft-model" not in cfg["args"]
+
+
 def test_shard_directory_and_second_shard_resolve_to_first(tmp_path):
     first = tmp_path / "model-00001-of-00002.gguf"
     second = tmp_path / "model-00002-of-00002.gguf"
@@ -286,6 +316,35 @@ def test_dfly_selects_external_worker_and_budgets_its_weights(tmp_path):
     s.draft_tokens = 6
     with pytest.raises(ValueError, match="1..5"):
         hy4_flash.defaults(s, computer())
+
+
+def test_dfly21_window_and_legacy_engine_cap(tmp_path):
+    import types
+    draft = tmp_path / "dfly21.gguf"
+    draft.write_bytes(gguf_fixture(architecture="hy_v4_next_dfly", expert_type=8))
+    old = tmp_path / "old-strata"
+    new = tmp_path / "new-strata"
+    old.write_bytes(GGUF_ENGINE + b"--draft dfly requires F16 or Q8_0 KV / HY4_FLASH_KV_Q8 enabled / "
+                    b"dfly: --draft-max exceeds the GGUF block size minus the anchor")
+    new.write_bytes(old.read_bytes() + b" HY4_FLASH_DFLY_SCHEMA_V2 k=7")
+    old.chmod(0o755)
+    new.chmod(0o755)
+    metadata = {"general.architecture": "hy_v4_next_dfly", "hy_v4_next_dfly.schema_version": 2,
+                "hy_v4_next_dfly.block_size": 8}
+    parsed = types.SimpleNamespace(metadata=metadata, tensors=[types.SimpleNamespace(type_id=8)])
+    s = S.LaunchSettings(family="hy4-flash", engine_path=str(old), dfly_model=str(draft), draft_tokens=7)
+    with mock.patch("tools.gguf_reader.GGUFFile", return_value=parsed):
+        with pytest.raises(ValueError, match="schema version 2"):
+            hy4_flash.defaults(s, computer())
+        s.engine_path = str(new)
+        hy4_flash.defaults(s, computer())
+        assert (s.mtp, s.drafting, s.draft_tokens) == ("off", "dfly", 7)
+        with mock.patch.object(hy4_flash, "model_file", return_value=draft), mock.patch.object(hy4_flash, "missing_pack", return_value=[]):
+            cfg = hy4_flash.config(s, tmp_path)
+        assert cfg["args"][-2:] == ["--draft-max", "7"]
+        metadata["hy_v4_next_dfly.block_size"] = 6
+        with pytest.raises(ValueError, match="1..5"):
+            hy4_flash.defaults(s, computer())
 
 
 def test_explicit_dfly_needs_weights_and_can_switch_a_saved_preset():

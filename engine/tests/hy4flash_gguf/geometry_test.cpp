@@ -413,6 +413,58 @@ int main(int argc, char** argv) {
               "a shard without the table reads fine, leaving the type unknown (a split model)");
     }
 
+    {   // Hy4.1 Xylolabs has no MTP block. Actual split path: first shard stores Q5_K/Q6_K weights,
+        // second shard stores IQ4_NL Engram rows with two extra singleton dimensions.
+        auto kv = keys(42, 0, 4, 3, 8, 32);
+        kv.erase(std::remove_if(kv.begin(), kv.end(), [](const Kv& k) {
+            return k.key == "hy_v4_flash.nextn_predict_layers";
+        }), kv.end());
+        uint64_t rows = 0;
+        for (const Kv& k : kv)
+            if (k.key == "hy_v4_flash.ple.head_vocab_sizes")
+                for (uint64_t n : k.arr) rows += n;
+        auto iq = table(20, rows);
+        iq.shape = {96, rows, 1, 1};
+        check(read(dir, "hy41-4d", kv, 0, {iq}).empty() &&
+              parsed.n_mtp_blocks == 0 && parsed.trunk_blocks == 42 &&
+              parsed.engram_total_rows == rows && parsed.engram_row_bytes == 54,
+              "Hy4.1 missing MTP key and 4D singleton IQ4_NL Engram are valid");
+        auto invalid = iq;
+        invalid.shape.back() = 2;
+        check(read(dir, "hy41-nonsingleton", kv, 0, {invalid}).find("singleton") != std::string::npos,
+              "non-singleton trailing Engram dimension is refused");
+        const auto first = dir / "hy41-Q5_K_M-00001-of-00002.gguf";
+        const auto second = dir / "hy41-Q5_K_M-00002-of-00002.gguf";
+        kv.push_back(fixture::u16("split.no", 0));
+        kv.push_back(fixture::u16("split.count", 2));
+        kv.push_back(fixture::i32("split.tensors.count", 3));
+        fixture::write(first, kv, {fixture::Tensor{"blk.1.ffn_gate_exps.weight", {256,2,1,1}, 13, 4},
+                                   fixture::Tensor{"blk.1.ffn_down_exps.weight", {256,2,1,1}, 14, 5}});
+        fixture::write(second, {fixture::u16("split.no", 1), fixture::u16("split.count", 2),
+                               fixture::i32("split.tensors.count", 3)}, {iq});
+        const auto model = strata::GgufModel::open(first.string());
+        Geometry target;
+        check(strata::check_architecture(model.meta()).empty() &&
+              strata::hy4_flash::read_geometry(model.meta(), target, 8192, model.find(iq.name)).empty() &&
+              target.n_mtp_blocks == 0 && target.engram_row_bytes == 54,
+              "engine entrypoint validates split Hy4.1 without a draft shard");
+        check(strata::tensor_payload_bytes(*model.find("blk.1.ffn_gate_exps.weight")) == 2*176 &&
+              strata::tensor_payload_bytes(*model.find("blk.1.ffn_down_exps.weight")) == 2*210 &&
+              strata::tensor_payload_bytes(*model.find(iq.name)) == 54*rows,
+              "Q5_K, Q6_K and IQ4_NL payloads have the exact expected sizes");
+        strata::hy4_flash::ModelFile physical(first.string());
+        const auto* tensor = physical.info(iq.name);
+        std::array<uint8_t, 54> last{};
+        check(tensor && physical.pread_at(physical.data_start()+tensor->offset+54*(rows-1), last.data(), last.size()) &&
+              last[0] == fixture::pattern(iq.seed, 54*(rows-1)),
+              "physical second-shard final IQ4_NL row reads through ModelFile");
+        // Header-only arithmetic for the real Xylolabs shared Engram payload (no 35 GiB data file).
+        auto real = *model.find(iq.name);
+        real.shape = {96, 660006416, 1, 1};
+        check(strata::tensor_payload_bytes(real) == UINT64_C(35640346464),
+              "real Xylolabs IQ4_NL payload size is 35,640,346,464 bytes");
+    }
+
     std::printf("max_context is the engine's limit, not the file's\n");
     check(read(dir, "ctx", keys(), 32768).empty() && parsed.max_context == 32768,
           "a given limit wins over the file's 1,048,576");

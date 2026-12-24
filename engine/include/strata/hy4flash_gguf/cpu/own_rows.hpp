@@ -18,6 +18,8 @@
 //          16 values of each of the group's sub-blocks 2g and 2g+1 (isum0, isum1 = exact dots of those 16 products); the half-0 lane
 //          applies the minimum terms, the half-1 lane the same fmas with a zero minimum;
 //          a = fma(isum0, (d sc_2g) da_2g, a);  a = fma(-(dmin m_2g), sa_2g, a);  a = fma(isum1, (d sc_2g+1) da_2g+1, a);  a = fma(-(dmin m_2g+1), sa_2g+1, a)
+//   Q5_K   lane = 8 (sb mod 4) + j, j = 32-value group of the superblock;
+//          a = fma(float(isum_32), (d sc_j) da_j, a); a = fma(-float(qsum_32), (dmin m_j) da_j, a)
 //   Q6_K   lane = 16 (sb mod 2) + 8 n + u, n = the 128-half, u = 0..7 owns values 4u..4u+3 of each of the four 32-runs p of that half;
 //          per run p in order: a = fma(float(sc * isum_4), d * da, a), sc = the scale of the 16-run the lane's values lie in
 // So a token's row is bit for bit the same alone, in a window of any width, in any job order, on any worker, in every
@@ -32,7 +34,9 @@
 namespace strata::hy4_flash::cpu::own_rows {
 
 /// GGUF type ids of the weight formats the Hy4 experts use.
-inline constexpr int kTypeQ8_0 = 8, kTypeQ4_K = 12, kTypeQ6_K = 14;
+inline constexpr int kTypeQ8_0 = 8, kTypeQ2_K = 10, kTypeQ3_K = 11, kTypeQ4_K = 12, kTypeQ5_K = 13, kTypeQ6_K = 14,
+                     kTypeIQ2_XXS = 16, kTypeIQ2_XS = 17, kTypeIQ3_XXS = 18, kTypeIQ4_NL = 20, kTypeIQ3_S = 21,
+                     kTypeIQ2_S = 22, kTypeIQ4_XS = 23, kTypeMXFP4 = 39, kTypeNVFP4 = 40;
 /// Tokens (activation rows) one kernel call shares a weight row between; more are handled in chunks of this many.
 inline constexpr int kMaxTokens = 8;
 
@@ -52,12 +56,41 @@ using DotRowsFn = void (*)(const std::uint8_t* w, std::size_t row_bytes, std::in
 /// Rule E: k floats (a multiple of 32) -> k/32 ActBlocks at `out`.
 using QuantFn = void (*)(const float* x, std::int64_t k, void* out);
 
+DotRowsFn iq2_xxs_rows_fn();
+DotRowsFn iq2_xs_rows_fn();
+DotRowsFn iq2_s_rows_fn();
+DotRowsFn iq3_s_rows_fn();
+DotRowsFn iq3_xxs_rows_fn();
+DotRowsFn iq4_xs_rows_fn();
+DotRowsFn q2_k_rows_fn();
+DotRowsFn q3_k_rows_fn();
+DotRowsFn q5_k_rows_fn();
+DotRowsFn mxfp4_rows_fn();
+DotRowsFn nvfp4_rows_fn();
+
 struct Kernels {
     Tier tier;
     const char* name;
     QuantFn quant;
     DotRowsFn q4k, q6k, q8_0;
-    DotRowsFn for_type(int type) const { return type == kTypeQ4_K ? q4k : type == kTypeQ6_K ? q6k : q8_0; }
+    DotRowsFn for_type(int type) const {
+        switch (type) {
+            case kTypeQ2_K:    return q2_k_rows_fn();
+            case kTypeQ3_K:    return q3_k_rows_fn();
+            case kTypeQ4_K:    return q4k;
+            case kTypeQ5_K:    return q5_k_rows_fn();
+            case kTypeQ6_K:    return q6k;
+            case kTypeIQ2_XXS: return iq2_xxs_rows_fn();
+            case kTypeIQ2_XS:  return iq2_xs_rows_fn();
+            case kTypeIQ2_S:   return iq2_s_rows_fn();
+            case kTypeIQ3_XXS: return iq3_xxs_rows_fn();
+            case kTypeIQ3_S:   return iq3_s_rows_fn();
+            case kTypeIQ4_XS:  return iq4_xs_rows_fn();
+            case kTypeMXFP4:   return mxfp4_rows_fn();
+            case kTypeNVFP4:   return nvfp4_rows_fn();
+            default:           return q8_0;
+        }
+    }
 };
 
 /// Whether this CPU (and OS) can run the tier and this build contains it.

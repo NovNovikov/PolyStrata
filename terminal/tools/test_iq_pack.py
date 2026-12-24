@@ -426,6 +426,48 @@ def expected_experts(model):
 
 class SplitArtifactTests(unittest.TestCase):
     setUpClass = require_gguf_py(unittest.TestCase)
+    def test_hy41_q5_local_split_pack(self):
+        # Actual pack CLI for a small Xylolabs-shaped split: Q5_K gate/up, Q6_K
+        # down; IQ4_NL Engram is a mapped tensor in shard 2, not a dense-arena entry.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            first = root / "Hy4.1-flash-Q5_K_M-00001-of-00002.gguf"
+            second = root / "Hy4.1-flash-Q5_K_M-00002-of-00002.gguf"
+            w = GGUFWriter(first, "hy_v4_flash")
+            w.add_uint16("split.no", 0)
+            w.add_uint16("split.count", 2)
+            w.add_int32("split.tensors.count", 6)
+            w.add_array("hy_v4_flash.engram.token_map", [0, 1, 2, 3])
+            w.add_tensor("blk.1.ffn_gate_inp.weight", np.ones((2,256), dtype=np.float32))
+            for role, kind, row_bytes in (("gate", Q.Q5_K, 176), ("up", Q.Q5_K, 176), ("down", Q.Q6_K, 210)):
+                w.add_tensor(f"blk.1.ffn_{role}_exps.weight",
+                             np.zeros((1,2,2,row_bytes), dtype=np.uint8), raw_dtype=kind)
+            w.add_tensor("blk.1.attn_q_a.weight", np.zeros((1,1,2,176), dtype=np.uint8),
+                         raw_dtype=Q.Q5_K)
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            w = GGUFWriter(second, "hy_v4_flash")
+            w.remove_key("general.architecture")
+            w.add_uint16("split.no", 1)
+            w.add_uint16("split.count", 2)
+            w.add_int32("split.tensors.count", 6)
+            w.add_tensor("per_layer_token_embd.weight", np.zeros((1,1,3,54), dtype=np.uint8),
+                         raw_dtype=Q.IQ4_NL)
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            out = root / "pack"
+            rc, log = run_pack(first, out)
+            self.assertEqual(rc, 0, log)
+            text = (out / "native_experts.txt").read_text()
+            row = text.splitlines()[1].split()
+            self.assertEqual(row[:5], ["0", "13", "14", "0", str(2 * (176 + 176 + 210))])
+            _, entries = iq_pack.read_index(out / "index.txt")
+            self.assertIn("blk.1.attn_q_a.weight", entries)
+            self.assertNotIn("per_layer_token_embd.weight", entries)
+            np.testing.assert_array_equal(np.fromfile(out / "engram_token_map.bin", dtype="<i4"), [0,1,2,3])
+            self.assertFalse((out / "experts.bin").exists())  # standard local path maps source GGUF
+            model = iq_pack.Model(first)
+            self.assertEqual(model.where["blk.1.ffn_gate_exps.weight"][1].shape, [256,2,2,1])
+            self.assertEqual(model.where["per_layer_token_embd.weight"][1].shape, [96,3,1,1])
+
     def test_four_shards_and_a_layer_split_per_role(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)

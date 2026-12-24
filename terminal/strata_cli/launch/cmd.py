@@ -151,7 +151,7 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--resident-experts", action=argparse.BooleanOptionalAction, default=None,
                    help="hy4-flash: split trunk experts across GPU and RAM (default: full host preload)")
     g.add_argument("--dfly-model", metavar="GGUF", help="hy4-flash external Q8_0 draft GGUF (selects Dfly)")
-    g.add_argument("--draft-tokens", type=int, metavar="N", help="hy4-flash: MTP guesses 1..7, Dfly 1..5 tokens per verify window (default depends on the card and model)")
+    g.add_argument("--draft-tokens", type=int, metavar="N", help="hy4-flash: MTP guesses 1..7, Dfly up to 7 tokens per verify window (default depends on the card and model)")
     g.add_argument("--data-dir", metavar="DIR", help="where downloaded model files are stored (default: Strata's data folder)")
     g.add_argument("--move-data", action="store_true",
                    help="with --data-dir: move the models you already have into the new folder. Without it nothing is moved: your models stay "

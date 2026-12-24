@@ -61,6 +61,7 @@ def _read_capabilities(exe: str) -> set[str]:
                 ("gguf", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
                 ("metal", b"STRATA_METAL_ARENA_GB"),
                 ("dfly5", b"dfly: --draft-max exceeds the GGUF block size minus the anchor"),
+                ("dfly7", b"HY4_FLASH_DFLY_SCHEMA_V2 k=7"),
                 ("dfly", b"--draft dfly requires F16 or Q8_0 KV"),
             ) if data.find(marker) >= 0}
     except (OSError, ValueError):
@@ -357,9 +358,20 @@ def defaults(s, computer, src: Path | None = None):
         s.dfly_model = str(path)
         if s.draft_tokens is None:
             s.draft_tokens = 3
-        if not 1 <= s.draft_tokens <= 5:
-            raise ValueError("hy4-flash Dfly --draft-tokens must be 1..5")
-        if s.draft_tokens > 3 and "dfly5" not in draft_caps:
+        schema = draft.metadata.get("hy_v4_next_dfly.schema_version", 1)
+        if schema not in (1, 2):
+            raise ValueError("hy4-flash Dfly requires schema version 1 or 2")
+        if schema == 2 and "dfly7" not in draft_caps:
+            raise ValueError("Rebuild the hy4-flash engine for DFly2.1 schema version 2")
+        max_draft = 7 if "dfly7" in draft_caps else 5
+        block = draft.metadata.get("hy_v4_next_dfly.block_size")
+        if block is not None:
+            if not isinstance(block, int) or block < 2:
+                raise ValueError("hy4-flash Dfly GGUF block_size must be at least 2")
+            max_draft = min(max_draft, block - 1)
+        if not 1 <= s.draft_tokens <= max_draft:
+            raise ValueError(f"hy4-flash Dfly --draft-tokens must be 1..{max_draft}")
+        if s.draft_tokens > 3 and not ({"dfly5", "dfly7"} & draft_caps):
             raise ValueError("Rebuild the hy4-flash Dfly engine to use more than 3 draft tokens")
     elif s.drafting == "dfly":
         raise ValueError("--drafting dfly requires --dfly-model GGUF")
