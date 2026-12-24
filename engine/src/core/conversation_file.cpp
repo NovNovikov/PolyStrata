@@ -704,7 +704,7 @@ void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
     o.vec(c.ids);
     o.u64(c.imgs.size());
     for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
-    o.vec(c.gdn); o.vec(c.ple); o.vec(c.tails); o.vec(c.dead); o.vec(c.block_pos);
+    o.vec(ckpt_gdn(c)); o.vec(ckpt_ple(c)); o.vec(ckpt_tails(c)); o.vec(ckpt_dead(c)); o.vec(ckpt_block_pos(c));
     o.u64(c.used);
 }
 
@@ -823,6 +823,7 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
     c.imgs.resize((size_t) n);
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
     const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
+    c.shared_payload.reset();
     return in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
@@ -1414,7 +1415,7 @@ bool session_checkpoint_stream_source(SessionStateSource& out, const Conversatio
                                       std::string& error) {
     (void) error;
     struct Range { const uint8_t* p; size_t n; };
-    const std::vector<uint8_t>* parts[5] = {&c.gdn, &c.ple, &c.tails, &c.dead, &c.block_pos};
+    const std::vector<uint8_t>* parts[5] = {&ckpt_gdn(c), &ckpt_ple(c), &ckpt_tails(c), &ckpt_dead(c), &ckpt_block_pos(c)};
     std::array<Range, 5> ranges;
     SessionStateSource s;
     for (size_t i = 0; i < 5; ++i) {
@@ -1749,8 +1750,8 @@ struct Peek {
 
     bool state(const SessionReadLimits& limits, const ConversationCheckpoint* point) {
         const std::array<size_t, 5> sizes = point ?
-            std::array<size_t, 5>{point->gdn.size(), point->ple.size(), point->tails.size(),
-                                  point->dead.size(), point->block_pos.size()} : std::array<size_t, 5>{};
+            std::array<size_t, 5>{ckpt_gdn(*point).size(), ckpt_ple(*point).size(), ckpt_tails(*point).size(),
+                                  ckpt_dead(*point).size(), ckpt_block_pos(*point).size()} : std::array<size_t, 5>{};
         uint64_t n = 0;
         for (size_t part = 0; part < sizes.size(); ++part)
             if (!count(n, 1, limits.max_state_bytes[part]) || (point && n != sizes[part]) || !skip(n))

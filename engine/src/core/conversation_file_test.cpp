@@ -529,6 +529,7 @@ int main() {
         SavedConversation original = sample();
         original.lora = false;
         original.live.pinned = original.checkpoints[0].pinned = true;
+        for (auto& c : original.checkpoints) c.imgs = original.live.imgs;
 #ifdef STRATA_WITH_LOOP
         original.loop_key = 123456;
 #endif
@@ -574,6 +575,40 @@ int main() {
 #ifdef STRATA_WITH_LOOP
         check(readback.loop_key == original.loop_key, "pin trailer coexists with Loop key");
 #endif
+        // A shared (COW) checkpoint's public vectors are empty: stream and held must
+        // use the immutable payload, without detaching it or silently omitting running state.
+        auto frozen = original;
+        ckpt_freeze_shared(frozen.live);
+        for (auto& c : frozen.checkpoints) ckpt_freeze_shared(c);
+        check(frozen.live.shared_payload && frozen.live.gdn.empty() &&
+              frozen.checkpoints[0].shared_payload && frozen.checkpoints[0].dead.empty(),
+              "fixture really uses shared checkpoint payloads");
+        auto shared_stream = stream;
+        shared_stream.live = stream_entry(frozen.live);
+        shared_stream.checkpoints.clear();
+        for (const auto& c : frozen.checkpoints) shared_stream.checkpoints.push_back(stream_entry(c));
+        const auto shared_path = dir / "shared-streamed-checkpoints.bin";
+        size_t shared_bytes = 0;
+        check(session_file_write_stream(shared_path.string(), shared_stream, sources, id, shared_bytes, error) &&
+              shared_bytes == n2 && slurp(shared_path) == slurp(p),
+              "COW streaming writes byte-identical complete payloads");
+        SavedConversation from_shared;
+        check(session_file_read(shared_path.string(), id, from_shared, shared_bytes, error) &&
+              same(original, from_shared) && !from_shared.lora,
+              "COW stream roundtrip restores all state vectors and pins");
+        auto shared_chain = frozen.checkpoints;
+        shared_chain.push_back(frozen.live);
+        auto deeper = frozen.live.ids;
+        deeper.push_back(9876);
+#ifdef STRATA_WITH_LOOP
+        const ConversationView held_view{deeper, frozen.live.imgs, shared_chain, frozen.cvec, frozen.loop_key, frozen.lora};
+#else
+        const ConversationView held_view{deeper, frozen.live.imgs, shared_chain, frozen.cvec, frozen.lora};
+#endif
+        size_t held_tokens = 0, held_bytes = 0;
+        check(session_file_held(shared_path.string(), id, held_view, {}, held_tokens, held_bytes) &&
+              held_tokens == original.live.ids.size() && held_bytes == shared_bytes,
+              "COW live chain holds the complete disk prefix and pins");
         // Damaged pin indices are rejected even before the payload checksum is read.
         auto malformed = slurp(p);
         uint64_t bad = original.checkpoints.size() + 1;

@@ -33,6 +33,21 @@
 
 namespace strata::program::conv_cache {
 
+// A text-only idle slot may be discarded in favor of main only when it is a
+// prefix of the same committed adapter state. An equal token prefix in another
+// adapter mode cannot supply its K/V.
+template<class ImageKey>
+inline bool main_holds_text_slot(const std::vector<int32_t>& slot_ids,
+                                 const std::vector<int32_t>& main_ids,
+                                 const std::vector<ImageKey>& main_images,
+                                 bool main_ok, bool same_cvec, bool same_lora) {
+    return main_ok && same_cvec && same_lora && !slot_ids.empty() &&
+           main_ids.size() >= slot_ids.size() && std::equal(slot_ids.begin(), slot_ids.end(), main_ids.begin()) &&
+           std::none_of(main_images.begin(), main_images.end(), [&](const ImageKey& k) {
+               return k.start < (int64_t)slot_ids.size();
+           });
+}
+
 // READY reports the total number of semantic slots, not the number of historic
 // marks. Reserve one physical slot for an independent pin=N; the last advertised
 // slot is the prompt end. A server without this capability keeps its legacy keys.
@@ -178,6 +193,18 @@ inline bool rewind_keep(const int32_t* live, int64_t live_n, const int64_t* prom
     for (int64_t i = 0; i < resume; ++i)
         if (live[i] != (int32_t) prompt[i]) return false;
     return true;
+}
+
+/// --conversation-cache-park-gain N: whether a conversation of `live_n` tokens has advanced too little past
+/// its already-parked prefix (`park_held`, from ConversationCache::parked_prefix_tokens) to warrant a new
+/// snapshot.  False when N <= 0, no parked prefix exists (`park_held == 0`), `live_n` grew by at least N
+/// tokens, or the slot holds a BYIELD partial read (`partial`) whose prefill work must not be discarded.
+inline bool park_gain_skip(int64_t live_n, size_t park_held, int64_t park_gain, bool partial = false) {
+    if (partial || park_gain <= 0 || park_held == 0) return false;
+    if (live_n <= 0) return true;
+    const uint64_t ln = (uint64_t) live_n;
+    const uint64_t ph = (uint64_t) park_held;
+    return ln <= ph || (ln - ph) < (uint64_t) park_gain;
 }
 
 /// --prompt-cache-spread: the item whose removal leaves the smallest gap for its distance from the newest, so the kept
