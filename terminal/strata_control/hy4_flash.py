@@ -272,11 +272,15 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
             elif preferred == 512 or spare < PREFILL_1024_EXTRA_GIB - 0.005:
                 small_host_draft = mtp and mtp_host_experts(s) and s.expert_vram < MIN_EXPERT_VRAM_GIB
                 env[chunk_key] = auto[chunk_key] = "256" if small_host_draft else "512"
+    dfly = bool(s.dfly_model) and "dfly" in caps
+    # Offload verification does not support PDL. Keep explicit environment/settings overrides.
+    if dfly:
+        default("STRATA_DF_PDL", False)
     cpu_key = "STRATA_HY4_FLASH_CPU_MISS_MAX"
-    if mtp and "window_cpu" not in caps and cpu_key not in s.extra and env.get(cpu_key, "0") != "0":
-        # An engine without CPU verify windows keeps MTP on the GPU rather than losing the window.
+    if (mtp or dfly) and "window_cpu" not in caps and cpu_key not in s.extra and env.get(cpu_key, "0") != "0":
+        # An engine without CPU verify windows keeps the misses on the GPU rather than losing the window.
         env[cpu_key] = auto[cpu_key] = "0"
-    compatible = ((mtp_shape_ok or (bool(s.dfly_model) and "dfly" in caps)) and (str(env.get(cpu_key, "0")) == "0" or "window_cpu" in caps)
+    compatible = ((mtp_shape_ok or dfly) and (str(env.get(cpu_key, "0")) == "0" or "window_cpu" in caps)
                   and on("STRATA_HY4_FLASH_ASYNC_MOE") and (s.dfly_model or s.resident_experts or on("STRATA_HY4_FLASH_PIN_EXPERT_MMAP"))
                   and not on("STRATA_DF_PDL") and
                   (not on("STRATA_HY4_FLASH_PREFILL_BORROW") or "window_borrow" in caps))

@@ -318,6 +318,24 @@ def test_dfly_selects_external_worker_and_budgets_its_weights(tmp_path):
         hy4_flash.defaults(s, computer())
 
 
+def test_dfly_launch_preserves_offload_window_without_cpu_verify_support(tmp_path):
+    exe = tmp_path / "strata.exe"
+    exe.write_bytes(GGUF_ENGINE + b"--draft dfly requires F16 or Q8_0 KV / HY4_FLASH_WINDOW_SUPPLY initialized")
+    s = S.LaunchSettings(family="hy4-flash", engine_path=str(exe), dfly_model="draft.gguf", mtp="off")
+    cfg = {"exe": str(exe), "backend": "cuda", "env": hy4_flash.serving_environment(True)}
+    hy4_flash.apply_runtime_defaults(cfg, s, computer())
+    assert cfg["env"]["STRATA_HY4_FLASH_ASYNC_MOE"] == "1"
+    assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "1"
+    assert cfg["env"]["STRATA_HY4_FLASH_CPU_MISS_MAX"] == "0"
+    assert cfg["env"]["STRATA_DF_PDL"] == "0"
+    # Explicit PDL is not silently overridden; the caller must choose the compatible window.
+    s.extra["STRATA_DF_PDL"] = "1"
+    cfg["env"]["STRATA_DF_PDL"] = "1"
+    hy4_flash.apply_runtime_defaults(cfg, s, computer())
+    assert cfg["env"]["STRATA_DF_PDL"] == "1"
+    assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "0"
+
+
 def test_dfly21_window_and_legacy_engine_cap(tmp_path):
     import types
     draft = tmp_path / "dfly21.gguf"

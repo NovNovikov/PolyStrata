@@ -688,15 +688,10 @@ int run_impl(int argc, char** argv) {
         return 2;
     }
 
-    // Check the pack against the GGUF before loading weights.
+    // Check the pack against the GGUF when --pack is given; otherwise run directly from the GGUF.
     const char* pack = flag_value(argc, argv, "--pack");
-    if (pack == nullptr) {
-        std::fprintf(stderr, "\nhy4_flash: --pack DIR is needed to load the weights (build one with "
-                             "tools/iq_pack.py)\n");
-        return 2;
-    }
     std::string err;
-    {
+    if (pack != nullptr && *pack != '\0') {
         Loaded loaded;
         if (!load_pack(pack, path, g, loaded, err)) {
             std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
@@ -715,6 +710,9 @@ int run_impl(int argc, char** argv) {
                     (long long) cpu::expert_layout().n_layers,
                     (long long) cpu::expert_layout().block_base);
 
+    } else {
+        pack = "";
+        std::printf("  pack           direct GGUF (no .strata pack)\n");
     } // The validated loader weights are not consumed by forward_prefill.
 
     // Run a forward pass when input tokens are supplied.
@@ -769,20 +767,32 @@ int run_impl(int argc, char** argv) {
 
     // Keep the latent KV cache across calls to continue the same sequence.
     int reserve = (int) tokens.size() + max_new;
-    if (serving) {
-        reserve = 4096;
-        if (const char* v = flag_value(argc, argv, "--context")) reserve = std::max(64, std::atoi(v));
+    if (serving) reserve = 4096;
+    if (const char* v = flag_value(argc, argv, "--context")) {
+        const int chosen = std::max(64, std::atoi(v));
+        reserve = serving ? chosen : std::max(reserve, chosen);
     }
     if (const char* e = std::getenv("HY4_FLASH_DIRECT_CONTEXT")) reserve = std::max(reserve, std::atoi(e));
+    int kv_fmt = kv_cache_format_default();
+    if (const char* kv_arg = flag_value(argc, argv, "--kv")) {
+        if (!kv_cache_parse_format(kv_arg, kv_fmt)) {
+            std::fprintf(stderr, "\nhy4_flash: --kv %s is not q8_0, q5_0, q4_0, nvfp4, f16 or f32\n", kv_arg);
+            return 2;
+        }
+    }
+    const bool elastic_kv = has_flag(argc, argv, "--elastic") || kv_cache_elastic_default();
     KvCache cache;
-    if (!kv_cache_init(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, err)) {
+    if (!kv_cache_init(cache, n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_fmt, err, elastic_kv)) {
         std::fprintf(stderr, "\nhy4_flash: %s\n", err.c_str());
         return 2;
     }
-    std::printf("  kv cache       %d positions x %d blocks x %d latent = %.1f MiB%s\n", reserve, n_blocks,
+    const int cfmt = kv_format(cache);
+    std::printf("  kv cache       %d positions x %d blocks x %d latent = %.1f MiB (%s%s)%s\n", reserve, n_blocks,
                 g.kv_lora_rank + g.rope_dim,
-                (double) kv_cache_bytes(n_blocks, g.kv_lora_rank, g.rope_dim, reserve, kv_format(cache)) / (1024.0 * 1024.0),
-                kv_format(cache) == kKvQ8 ? " (Q8_0 latent, F16 rope)" : kv_format(cache) == kKvF16 ? " (F16)" : " (F32)");
+                (double) kv_cache_bytes(n_blocks, g.kv_lora_rank, g.rope_dim, reserve, cfmt) / (1024.0 * 1024.0),
+                kv_format_name(cfmt),
+                (cfmt == kKvQ8 || cfmt == kKvQ5 || cfmt == kKvQ4 || cfmt == kKvNvfp4) ? " latent, F16 rope" : "",
+                cache.elastic ? " [elastic VMM]" : "");
 
 
     // Optionally log selected expert IDs per step and block.
@@ -958,6 +968,47 @@ int run_impl(int argc, char** argv) {
     // ---- `--dfly-check DRAFT.gguf`: the drafter on a real prefix (see `dfly_check` above). Opt-in; returns.
     if (const char* dp = flag_value(argc, argv, "--dfly-check"))
         return dfly_check(argc, argv, dp, path, g, pack, tokens, fo, dense, cache, reserve);
+
+    // ---- `--dfly DRAFT.gguf`: end-to-end speculative decoding via dfly_generate().
+    if (const char* dp = flag_value(argc, argv, "--dfly")) {
+        int k_max = DflyDrafter::kMaxK;
+        if (const char* v = flag_value(argc, argv, "--dfly-k")) k_max = std::atoi(v);
+        if (k_max < 1 || k_max > DflyDrafter::kMaxK) {
+            std::fprintf(stderr, "hy4_flash: --dfly-k must be 1..%d\n", DflyDrafter::kMaxK);
+            return 2;
+        }
+        DflyRuntime rt;
+        std::string err;
+        if (!dfly_runtime_init(rt, g, err)) {
+            std::fprintf(stderr, "hy4_flash: --dfly init failed: %s\n", err.c_str());
+            return 1;
+        }
+        DflyRequest req;
+        req.prompt = &tokens;
+        req.max_new = max_new;
+        req.k_max = k_max;
+        req.draft_path = dp;
+        req.sampler.temperature = 0.0f;  // greedy for exact baseline parity
+        req.tail_last_row_only = true;
+        std::vector<int32_t> produced;
+        DflyStats st;
+        const DflyFinish fin = dfly_generate(path, g, pack, fo, dense, cache, rt, req, produced, st, err);
+        if (!err.empty())
+            std::fprintf(stderr, "hy4_flash: --dfly finished=%s err=%s\n", dfly_finish_name(fin), err.c_str());
+        const double mean_acc = st.rounds > 0 ? double(st.accepted) / double(st.rounds) : 0.0;
+        const double tau = st.rounds > 0 ? double(st.round_outputs) / double(st.rounds) : 0.0;
+        const double tps = st.decode_ms > 0.0 ? (1000.0 * double(produced.size()) / st.decode_ms) : 0.0;
+        std::fprintf(stderr,
+                     "DFLY_STATS finish=%s produced=%zu rounds=%ld offered=%ld accepted=%ld drafted=%ld "
+                     "mean_accepted=%.3f tau=%.3f prefill_ms=%.2f decode_ms=%.2f propose_ms=%.2f verify_ms=%.2f "
+                     "tps=%.2f\n",
+                     dfly_finish_name(fin), produced.size(), st.rounds, st.offered, st.accepted, st.drafted,
+                     mean_acc, tau, st.prefill_ms, st.decode_ms, st.propose_ms, st.verify_ms, tps);
+        std::fprintf(stderr, "  generated     ");
+        for (int32_t tok : produced) std::fprintf(stderr, " %d", tok);
+        std::fprintf(stderr, "\n");
+        return (fin == DflyFinish::stop || fin == DflyFinish::length) ? 0 : 1;
+    }
 
     // Compare a W-token verify pass against teacher-forced single-token decode. Rewind
     // to the same indexer group boundary for each repetition and rotate widths to limit

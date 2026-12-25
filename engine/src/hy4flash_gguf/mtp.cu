@@ -312,7 +312,9 @@ struct Mtp::Impl {
                 weights_size += bytes;
             }
         std::string err;
-        if (!kv_cache_init(kv, 1, g.kv_lora_rank, g.rope_dim, context, err) ||
+        // Elastic VMM is for the target cache. The MTP graph writes using a device-side position,
+        // so its own single-block cache must already be backed for the whole context.
+        if (!kv_cache_init(kv, 1, g.kv_lora_rank, g.rope_dim, context, kv_cache_format_default(), err) ||
             !indexer_cache_init(idx, {1}, g.idx_key_dim, g.idx_kpool, context, err))
             throw std::runtime_error(err);
         idx.verify_capacity = capacity;

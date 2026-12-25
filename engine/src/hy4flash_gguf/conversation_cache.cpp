@@ -75,6 +75,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     int best = aligned(std::min(common, last));
     if (!slots_ || !budget_) return best;
 
+    const int live_reuse = best;
     auto donor = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
         const int n = aligned(shared_prefix(it->ids, prompt, last));
@@ -101,6 +102,16 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     for (const auto& region : regions) group_bytes += region.bytes_per_group;
     const size_t groups = capture / group;
     const size_t need = groups * group_bytes + size_t(capture) * sizeof(int32_t);
+    // A previous turn may have released these VMM pages. Map the destination before any
+    // restore copy, or fall back to the live prefix without disturbing the parked image.
+    if (donor != entries_.end() && s.cache->elastic) {
+        std::string err;
+        if (!kv_cache_ensure_mapped(*s.cache, best, err)) {
+            std::fprintf(stderr, "strata serve: conversation cache: cannot map %d restore tokens (%s); replaying\n",
+                         best, err.c_str());
+            return live_reuse;
+        }
+    }
     // Detach the incoming image so eviction cannot invalidate it. Charge its
     // bytes until the transfer finishes, including when there is only one slot.
     std::list<Image> incoming;

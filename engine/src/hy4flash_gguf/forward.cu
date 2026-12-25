@@ -679,7 +679,7 @@ struct ExpertSlices {
     uint64_t peer_promotions = 0;
     std::atomic<uint64_t> peer_compute_experts{0};
     std::size_t tier_capacity = 0;
-    static constexpr int kMaxPools = 4;
+    static constexpr int kMaxPools = 8;
     struct TierPool {
         std::size_t stride_r[3] = {0, 0, 0};   ///< bytes between one expert and the next, per role
         std::size_t plane[3] = {0, 0, 0};      ///< absolute byte offset of each role's plane in `tier`
@@ -3440,17 +3440,59 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
     return true;
 }
 
-static std::size_t clamp_expert_budget(std::size_t budget) {
+static std::size_t estimate_unloaded_dense_bytes(Gguf& gg, const Geometry& g, const DenseResidency* res) {
+    if (gg.dense_arena_ready()) return 0;
+    static const char* const kDenseSuffixes[] = {
+        "attn_gate.weight", "attn_k_b.weight", "attn_kv_a_mqa.weight", "attn_kv_a_norm.weight",
+        "attn_norm.weight", "attn_output.weight", "attn_q_a.weight", "attn_q_a_norm.weight",
+        "attn_q_b.weight", "attn_sinks.weight", "attn_v_b.weight",
+        "engram_gate.weight", "engram_hc_scale.weight", "engram_kv.weight", "engram_kv_b.weight",
+        "engram_lookup_norm.weight", "engram_pre_gamma.weight", "exp_probs_b.bias",
+        "ffn_down.weight", "ffn_down_shexp.weight", "ffn_gate.weight", "ffn_gate_inp.weight",
+        "ffn_gate_shexp.weight", "ffn_norm.weight", "ffn_routed_down.weight", "ffn_routed_up.weight",
+        "ffn_up.weight", "ffn_up_shexp.weight",
+        "hc_attn_base.weight", "hc_attn_fn.weight", "hc_attn_scale.weight",
+        "hc_ffn_base.weight", "hc_ffn_fn.weight", "hc_ffn_scale.weight",
+        "indexer.attn_k.weight", "indexer.attn_q_b.weight", "indexer.k_norm.weight", "indexer.proj.weight",
+        "indexer_compressor_ape.weight", "indexer_compressor_gate.weight",
+        "indexer_compressor_norm.weight", "indexer_compressor_value.weight",
+        "post_attention_norm.weight", "post_ffw_norm.weight"
+    };
+    static const char* const kRootNames[] = {
+        "output.weight", "output_hc_base.weight", "output_hc_fn.weight",
+        "output_hc_scale.weight", "output_norm.weight", "token_embd.weight"
+    };
+    std::size_t total = 0;
+    for (const char* name : kRootNames) {
+        if (const TensorInfo* t = gg.info(name)) total += (std::size_t) tensor_payload_bytes(*t);
+    }
+    const int n_blocks = (int) g.layers.size() - g.n_mtp_blocks;
+    for (int il = 0; il < n_blocks; ++il) {
+        const std::string p = blk(il);
+        for (const char* suf : kDenseSuffixes) {
+            if (const TensorInfo* t = gg.info(p + suf)) total += (std::size_t) tensor_payload_bytes(*t);
+        }
+    }
+    const std::size_t loaded = res ? res->bytes : 0;
+    return total > loaded ? (total - loaded) : 0;
+}
+
+static std::size_t clamp_expert_budget(std::size_t budget, Gguf& gg, const Geometry& g, const DenseResidency* res) {
     if (budget == 0) return 0;
     std::size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return budget;
-    constexpr std::size_t kHeadReserve = std::size_t(1536) << 20;
-    const std::size_t safe = free_b > kHeadReserve ? (free_b - kHeadReserve) : 0;
+    const std::size_t dense_need = estimate_unloaded_dense_bytes(gg, g, res);
+    constexpr std::size_t kRuntimeReserve = std::size_t(1536) << 20;
+    const std::size_t reserve = dense_need + kRuntimeReserve;
+    const std::size_t safe = free_b > reserve ? (free_b - reserve) : 0;
     if (budget > safe) {
-        std::fprintf(stderr, "hy4_flash: clamping expert tier reserve %.2f GiB -> %.2f GiB (free %.2f GiB, head reserve 1.50 GiB)\n",
+        std::fprintf(stderr,
+                     "hy4_flash: clamping expert tier reserve %.2f GiB -> %.2f GiB "
+                     "(free %.2f GiB, unloaded dense %.2f GiB, runtime reserve 1.50 GiB)\n",
                      double(budget) / double(1ull << 30),
                      double(safe) / double(1ull << 30),
-                     double(free_b) / double(1ull << 30));
+                     double(free_b) / double(1ull << 30),
+                     double(dense_need) / double(1ull << 30));
         return safe;
     }
     return budget;
@@ -3477,7 +3519,7 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
     }
     // Keyed by (block, expert) over the whole trunk, so a slot taken for block 7's expert 31 is not
     // confused with block 8's.
-    slices.open_tier(clamp_expert_budget(opt.expert_vram_bytes), n_blocks, experts, g.top_k, sizes);
+    slices.open_tier(clamp_expert_budget(opt.expert_vram_bytes, gg, g, opt.dense), n_blocks, experts, g.top_k, sizes);
     if (opt.on_expert_tier && slices.tier.p) opt.on_expert_tier(slices.n_slots, slices.tier_bytes());
 }
 
@@ -3903,8 +3945,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // The queries' absolute positions. For a prefill that is 0..nt-1; for decode it continues from the
     // cache, so RoPE and the causal mask see the real position instead of 0 again.
     const int base_pos = opt.cache != nullptr ? opt.cache->len : opt.first_pos;
+    if (opt.cache != nullptr && opt.cache->elastic) {
+        if (!kv_cache_ensure_mapped(*opt.cache, base_pos + nt, err)) return false;
+    }
     static const char* async_env=std::getenv("STRATA_HY4_FLASH_ASYNC_MOE");
-    const bool async_option=async_env && std::atoi(async_env)!=0;
+    const bool async_option = async_env ? (std::atoi(async_env) != 0) : (own::peer_device() >= 0);
     static const bool dfly_graph_option = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_GRAPH");
         if (v && std::atoi(v) == 0) return false;
@@ -4308,9 +4353,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
 
     // ---- the Engram token map, for the blocks that have a table
     std::vector<int32_t> own_tmap;
+    auto load_tmap = [&](std::vector<int32_t>& dst) {
+        return pack_dir.empty() ? engram_token_map_load_gguf(gguf_path, dst, err)
+                                : engram_token_map_load(pack_dir, dst, err);
+    };
     if (res != nullptr) {
-        if (res->token_map.empty() && !engram_token_map_load(pack_dir, res->token_map, err)) return false;
-    } else if (!engram_token_map_load(pack_dir, own_tmap, err)) {
+        if (res->token_map.empty() && !load_tmap(res->token_map)) return false;
+    } else if (!load_tmap(own_tmap)) {
         return false;
     }
     const std::vector<int32_t>& tmap = res != nullptr ? res->token_map : own_tmap;
@@ -5614,11 +5663,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 mw.fetch_user = &slices;
                 // Batch prompt experts in a staging ring. More slots reduce the number of MMQ rounds
                 // per layer at the cost of additional device memory.
-                static const int ring_slots = [] {
+                static const int ring_slots_env = [] {
                     const char* v = std::getenv("STRATA_HY4_FLASH_PREFILL_OFFLOAD_MMQ");
-                    const int n = v != nullptr ? std::atoi(v) : 0;
-                    return n > 0 ? n : 0;
+                    return v != nullptr ? std::atoi(v) : -1;
                 }();
+                const int ring_slots = ring_slots_env >= 0 ? ring_slots_env : (nt >= 256 ? 64 : 0);
                 if (ring_slots > 0 && nt > 1) {
                     std::string rerr;
                     if (slices.prefill_ring_open(ring_slots, n_expert, rerr)) {

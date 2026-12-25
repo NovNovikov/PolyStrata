@@ -4,8 +4,8 @@ import struct
 from pathlib import Path
 import numpy as np
 
-GGML_TYPE_F32 = 0
-GGML_TYPE_Q8_0 = 8
+TENSOR_TYPE_F32 = 0
+TENSOR_TYPE_Q8_0 = 8
 GGUF_T_UINT32 = 4
 GGUF_T_FLOAT32 = 6
 GGUF_T_BOOL = 7
@@ -137,15 +137,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Convert the Hy4.1 DFly2.1 BF16 tensor shard to a Q8_0 draft GGUF")
     parser.add_argument("--safetensors", required=True, type=Path, help="shard containing model.dfly_layers.* tensors")
     parser.add_argument("--target-gguf", required=True, type=Path, help="Hy4.1 target GGUF first shard (tokenizer and rope metadata)")
-    parser.add_argument("--out", required=True, type=Path, help="output draft GGUF")
+    parser.add_argument("--out", "--output", required=True, type=Path, help="output draft GGUF")
+    parser.add_argument("--mask-id", type=int, default=120009, help="DFly2.1 mask token ID (default: 120009)")
     args = parser.parse_args(argv)
     if args.out.resolve() in (args.safetensors.resolve(), args.target_gguf.resolve()):
         parser.error("--out must not overwrite an input file")
     meta = read_gguf_tokenizer_and_rope(args.target_gguf)
     tokens = meta["tokenizer.ggml.tokens"]
-    mask_id = 120009  # official dfly_mask_token_id from tencent/Hy4.1-flash config.json
-    if mask_id >= len(tokens):
-        parser.error("target tokenizer has no DFly2.1 mask token at 120009")
+    mask_id = args.mask_id
+    if not 0 <= mask_id < len(tokens):
+        parser.error(f"target tokenizer has no DFly2.1 mask token at {mask_id}")
     rope_base = float(meta.get("hy_v4_flash.rope.freq_base", 1000000.0))
     eps = float(meta.get("hy_v4_flash.attention.layer_norm_rms_epsilon", 1e-6))
     top_k = int(meta.get("hy_v4_flash.attention.indexer.top_k", 2048))
@@ -169,12 +170,12 @@ def main(argv=None):
         def add_f32(name: str, arr: np.ndarray, gguf_shape: list[int] | None = None):
             arr = np.ascontiguousarray(arr, dtype=np.float32)
             sh = gguf_shape if gguf_shape is not None else list(reversed(arr.shape))
-            tensors.append((name, sh, GGML_TYPE_F32, arr.tobytes()))
+            tensors.append((name, sh, TENSOR_TYPE_F32, arr.tobytes()))
 
         def add_q8(name: str, arr: np.ndarray, gguf_shape: list[int] | None = None):
             arr = np.ascontiguousarray(arr, dtype=np.float32)
             sh = gguf_shape if gguf_shape is not None else list(reversed(arr.shape))
-            tensors.append((name, sh, GGML_TYPE_Q8_0, quantize_q8_0(arr)))
+            tensors.append((name, sh, TENSOR_TYPE_Q8_0, quantize_q8_0(arr)))
 
         for i in range(5):
             p = f"model.dfly_layers.{i}."

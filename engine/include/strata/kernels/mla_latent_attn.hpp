@@ -29,7 +29,7 @@ namespace strata::kernels {
 
 // kF16x2 (AMD gfx11 / gfx12 WMMA kernel only): an fp32-class cache stored as two fp16 planes per row, hi = fp16(x) and lo = fp16((x - hi) * 2048), row = [hi[R + P] | lo[R + P]] halves,
 // k_pe interleaved after c_lat, lat_stride in halves (2 * (R + P) = 1152), dense visibility only (no kv_pos / selection / paging); R = 512, P = 64.
-enum class MlaCacheType : int { kF32 = 0, kF16 = 1, kQ8_0 = 2, kF16x2 = 3 };
+enum class MlaCacheType : int { kF32 = 0, kF16 = 1, kQ8_0 = 2, kF16x2 = 3, kQ5_0 = 4, kQ4_0 = 5, kNvfp4 = 6 };
 
 // Arithmetic of the two products.  kAuto picks the fastest accurate path of the device.
 //   kSimt     : fp32 FMA everywhere (any CUDA GPU, sm_61+).  The reference-quality path.
@@ -54,10 +54,10 @@ struct MlaLatentArgs {
     // ---- latent cache
     const void* lat = nullptr;            // c_lat rows (and k_pe after them when pe == nullptr)
     MlaCacheType type = MlaCacheType::kF32;
-    int64_t lat_stride = 0;               // elements between slot rows (Q8_0: int8 elements); 0 = R (+ P when pe is interleaved)
-    const void* lat_scales = nullptr;     // Q8_0 only: f16 scales [R/32] per row
-    int64_t scale_stride = 0;             // f16 elements between the scale rows (0 = R / 32)
-    const void* pe = nullptr;             // k_pe rows [slot][P], same type as lat (f16 for Q8_0); nullptr = interleaved after c_lat
+    int64_t lat_stride = 0;               // cache row stride; bytes for quantized formats, else elements. 0 = tightly packed payload
+    const void* lat_scales = nullptr;     // quantized only: f16 [R/32], or NVFP4 UE4M3 bytes [R/16]
+    int64_t scale_stride = 0;             // stride in 2-byte units, including NVFP4 scale byte pairs (0 = R / 32)
+    const void* pe = nullptr;             // k_pe rows [slot][P], same type as lat (f16 for quantized formats); nullptr = interleaved after c_lat
     int64_t pe_stride = 0;                // elements between k_pe rows (0 = P)
     const void* lat_old = nullptr;        // STUDY switch (fp32 caches, scalar and tensor-core kernels): slots j < n_kv(t) - recent are read from this second cache of the same layout (an older, coarser copy)
     int recent = 0;                       // with lat_old: how many of the newest slots of every query are read from `lat` (the exact copy)
