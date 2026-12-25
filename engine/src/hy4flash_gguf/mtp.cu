@@ -260,7 +260,8 @@ struct Mtp::Impl {
     void invalidate_graphs(){for(auto& row:draft_graph)for(auto& e:row)if(e){cudaGraphExecDestroy(e);e=nullptr;}draft_warm[0]=draft_warm[1]=false;
         for(auto& c:continuation)if(c.exec){cudaGraphExecDestroy(c.exec);c.exec=nullptr;}}
 
-    Impl(const std::string& path, const Geometry& geometry, int context) : g(geometry) {
+    Impl(const std::string& path, const Geometry& geometry, int context, [[maybe_unused]] bool resident_experts)
+        : g(geometry) {
         if (g.n_mtp_blocks != 1) throw std::runtime_error("hy4-flash MTP requires exactly one nextn layer");
         prefix = "blk." + std::to_string(g.trunk_blocks) + ".";
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create MTP stream");
@@ -296,7 +297,14 @@ struct Mtp::Impl {
                 buffer.reserve(bytes);
                 for (std::size_t off = 0; off < bytes;) {
                     const auto n = std::min(staging.size(), bytes - off);
-                    if (!source.read_at(source.data_start()+t->offset+off, staging.data(), n))
+                    const uint64_t from = source.data_start()+t->offset+off;
+                    const bool loaded =
+#ifdef _WIN32
+                        // Keep optional MTP expert uploads off the mapping in resident mode too.
+                        (resident_experts && role >= 0) ? source.pread_at(from, staging.data(), n) :
+#endif
+                        source.read_at(from, staging.data(), n);
+                    if (!loaded)
                         throw std::runtime_error("MTP weight read failed");
                     check(cudaMemcpy(static_cast<char*>(buffer.p)+off, staging.data(), n, cudaMemcpyHostToDevice), tensor.name.c_str());
                     off += n;
@@ -692,7 +700,8 @@ struct Mtp::Impl {
     }
 };
 
-Mtp::Mtp(const std::string& path,const Geometry& g,int context):impl_(new Impl(path,g,context)){}
+Mtp::Mtp(const std::string& path,const Geometry& g,int context,bool resident_experts)
+    :impl_(new Impl(path,g,context,resident_experts)){}
 Mtp::~Mtp()=default;
 void Mtp::bind(DenseResidency& target) {
     impl_->embedding=forward_weight(target,"token_embd.weight",impl_->embedding_type);

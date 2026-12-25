@@ -450,11 +450,34 @@ public:
     }
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
-    // On POSIX read into the owning pool without faulting the model mapping into RSS.
+    // Read into the owning pool without touching the model view. The OS may still cache file
+    // data, but the expert payload is not faulted into the process's mapped working set.
     bool pread_at(uint64_t offset, void* dst, std::size_t bytes) const {
         if (offset > size_ || bytes > size_ - offset) return false;
 #ifdef _WIN32
-        std::memcpy(dst, base_ + offset, bytes);
+        if (bytes == 0) return true;
+        if (!dst) return false;
+        // A private completion event and explicit offset for every concurrent caller. Wait before
+        // reusing OVERLAPPED or returning the caller's RAM/pinned staging buffer to its owner.
+        const std::unique_ptr<void, decltype(&::CloseHandle)> event(
+            ::CreateEventW(nullptr, TRUE, FALSE, nullptr), &::CloseHandle);
+        if (!event) return false;
+        auto* out = static_cast<uint8_t*>(dst);
+        while (bytes) {
+            const DWORD want = static_cast<DWORD>(std::min<std::size_t>(bytes, 64u << 20));
+            OVERLAPPED io{};
+            io.Offset = static_cast<DWORD>(offset);
+            io.OffsetHigh = static_cast<DWORD>(offset >> 32);
+            io.hEvent = event.get();
+            if (!::ReadFile(file_, out, want, nullptr, &io) && ::GetLastError() != ERROR_IO_PENDING)
+                return false;
+            DWORD got = 0;
+            if (!::GetOverlappedResult(file_, &io, &got, TRUE) || got == 0 || got > want)
+                return false;
+            out += got;
+            offset += got;
+            bytes -= got;
+        }
 #else
         auto* out = static_cast<uint8_t*>(dst);
         while (bytes) {
@@ -482,25 +505,18 @@ public:
 private:
     void open() {
 #ifdef _WIN32
-        HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
+        file_ = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+        if (file_ == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
         LARGE_INTEGER li{};
-        GetFileSizeEx(h, &li);
+        if (!GetFileSizeEx(file_, &li) || li.QuadPart <= 0 ||
+            static_cast<uint64_t>(li.QuadPart) > (std::numeric_limits<std::size_t>::max)())
+            throw std::runtime_error("invalid GGUF file size: " + path_);
         size_ = (uint64_t)li.QuadPart;
-        HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!m) {
-            CloseHandle(h);
-            throw std::runtime_error("CreateFileMapping failed");
-        }
-        base_ = (const uint8_t*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
-        if (!base_) {
-            CloseHandle(m);
-            CloseHandle(h);
-            throw std::runtime_error("MapViewOfFile failed");
-        }
-        map_ = m;
-        file_ = h;
+        map_ = CreateFileMappingA(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!map_) throw std::runtime_error("CreateFileMapping failed");
+        base_ = (const uint8_t*)MapViewOfFile(map_, FILE_MAP_READ, 0, 0, 0);
+        if (!base_) throw std::runtime_error("MapViewOfFile failed");
 #else
         int fd = ::open(path_.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("cannot open " + path_);
@@ -517,8 +533,8 @@ private:
     void close() {
 #ifdef _WIN32
         if (base_) UnmapViewOfFile(base_);
-        if (map_) CloseHandle((HANDLE)map_);
-        if (file_) CloseHandle((HANDLE)file_);
+        if (map_) CloseHandle(map_);
+        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
 #else
         if (base_) munmap((void*)base_, size_);
         if (fd_ >= 0) ::close(fd_);
@@ -648,8 +664,8 @@ private:
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32, listed_ = 0;
     uint32_t version_ = 0;
 #ifdef _WIN32
-    void* file_ = nullptr;
-    void* map_ = nullptr;
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+    HANDLE map_ = nullptr;
 #else
     int fd_ = -1;
 #endif

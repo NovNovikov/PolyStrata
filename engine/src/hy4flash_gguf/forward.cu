@@ -494,13 +494,13 @@ public:
         return b;
     }
 
-    /// Raw bytes at an offset, usable from several threads at once - which `read_at` is not, because the
-    /// seek and the read are two calls on one shared descriptor.
+    /// Positioned file read into a caller-owned buffer. Concurrent reads share no file position
+    /// and do not touch the GGUF's mapped view.
     bool pread_at(uint64_t file_offset, void* dst, std::size_t bytes) const {
         return meta_.pread_at(file_offset, dst, bytes);
     }
 
-    /// Raw bytes of a slice, for the Engram table's rows.
+    /// Copy bytes from the mapped view for callers that intentionally use it.
     bool read_at(uint64_t file_offset, void* dst, std::size_t bytes) {
         return meta_.read_at(file_offset, dst, bytes);
     }
@@ -1289,9 +1289,17 @@ struct ExpertSlices {
             const std::size_t total_bytes = a.stride[0] + a.stride[1] + a.stride[2];
             if (total_bytes == 0 || !a.file) return true;
             if (!peer.can_fit(total_bytes)) return false;
-            const uint8_t* g_src = static_cast<const uint8_t*>(a.file->at(a.base[0] + (uint64_t)id * a.stride[0], a.stride[0]));
-            const uint8_t* u_src = static_cast<const uint8_t*>(a.file->at(a.base[1] + (uint64_t)id * a.stride[1], a.stride[1]));
-            const uint8_t* d_src = static_cast<const uint8_t*>(a.file->at(a.base[2] + (uint64_t)id * a.stride[2], a.stride[2]));
+            const auto source = [&](int role) -> const void* {
+#ifdef _WIN32
+                // CUDA0 misses are already in the exclusive RAM complement. Warming the peer
+                // from the file view would fault a duplicate of those same pages into RAM.
+                if (exclusive) return ram_plane(static_cast<int>(pkey), role);
+#endif
+                return a.file->at(a.base[role] + (uint64_t)id * a.stride[role], a.stride[role]);
+            };
+            const void* g_src = source(0);
+            const void* u_src = source(1);
+            const void* d_src = source(2);
             if (!g_src || !u_src || !d_src) return true;
             peer_stage.resize(total_bytes);
             std::memcpy(peer_stage.data(), g_src, a.stride[0]);
@@ -2569,6 +2577,7 @@ struct ExpertSlices {
                             const std::size_t lo = n * (std::size_t) i / (std::size_t) parts;
                             const std::size_t hi = n * (std::size_t) (i + 1) / (std::size_t) parts;
                             if (hi <= lo) return;
+                            // An exclusive full GPU tier reads straight into the pinned ring too.
                             if (const void* src = exclusive ? nullptr : g.at(from + lo, hi - lo))
                                 std::memcpy(into + lo, src, hi - lo);
                             else if (!g.pread_at(from + lo, into + lo, hi - lo))
@@ -3633,6 +3642,8 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
     if (cudaHostAlloc((void**)&s.exchange, 2*s.slot_bytes, strata::hy4_flash::own::host_alloc_flags(cudaHostAllocDefault)) != cudaSuccess) {
         err = "expert exchange staging allocation failed"; return false;
     }
+    // Both destinations own these weights: read each plane directly into its final RAM slot or
+    // the existing bounded pinned GPU staging. Do not warm/map-copy the expert payload.
     size_t uploads = 0;
     std::vector<int> next(s.n_pools);
     for (int il = 0; il < blocks; ++il) {

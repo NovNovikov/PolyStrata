@@ -1774,7 +1774,7 @@ int run_impl(int argc, char** argv) {
             if (draft < 1 || draft > 7) {
                 std::fprintf(stderr, "hy4-flash --draft-tokens must be 1..7\n"); return 2;
             }
-            try { mtp = std::make_unique<Mtp>(gguf_path, g, reserve); }
+            try { mtp = std::make_unique<Mtp>(gguf_path, g, reserve, fo.resident_experts); }
             catch (const std::exception& e) { std::fprintf(stderr,"hy4-flash MTP: %s\n",e.what()); return 2; }
             ss.mtp = mtp.get(); ss.draft_tokens = draft;
         }

@@ -12,7 +12,7 @@ struct DenseResidency;
 // can stay in mapped host memory; latent KV, indexer and scratch stay on the GPU.
 class Mtp {
 public:
-    Mtp(const std::string& gguf, const Geometry& geometry, int context);
+    Mtp(const std::string& gguf, const Geometry& geometry, int context, bool resident_experts = false);
     ~Mtp();
     Mtp(const Mtp&) = delete;
     Mtp& operator=(const Mtp&) = delete;
