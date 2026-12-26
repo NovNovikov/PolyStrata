@@ -3525,9 +3525,11 @@ class StrataEngine:
         # Bind marks only to the exact prepared token sequence, never a
         # retry/reasoning pass or an arbitrary request property.
         plan = getattr(cancel, "_muse_checkpoint_plan", None)
+        pictures = tuple((sampling or {}).get("strata_hy4_images") or ())
         if (plan is not None and plan[0] is ids and not prefill_only and not embeddings
                 and muse_kind.semantic_capable(self) and (sampling or {}).get("cache_prompt") is not False
-                and not (sampling or {}).get("strata_hy4_images")):
+                and pictures == (plan[2] if len(plan) == 3 else ())
+                and (not pictures or muse_kind.semantic_vision_capable(self))):
             head += " mck=" + (",".join(map(str, plan[1])) if plan[1] else "read")
             cancel._muse_checkpoint_plan = None
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
@@ -7480,11 +7482,15 @@ class Service:
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
         if cancel is not None and getattr(self, "muse", False):
             cancel._muse_checkpoint_plan = None
-            if (not had_images and not gguf_images and len(ids) > 1 and muse_kind.semantic_capable(self.engine)
-                    and (req or {}).get("cache_prompt") is not False):
+            pictures = tuple(getattr(self.embeddings, "hy4", None) or ())
+            native_vision = bool(pictures and muse_kind.semantic_vision_capable(self.engine))
+            if (not gguf_images and (not had_images or native_vision) and len(ids) > 1
+                    and muse_kind.semantic_capable(self.engine) and (req or {}).get("cache_prompt") is not False):
                 marks = (() if (req or {}).get("strata_checkpoint") is False else
                          muse_kind.semantic_marks(self, messages, tools, kwargs, ids))
-                cancel._muse_checkpoint_plan = (ids, marks)
+                # Depths here are in wire/template tokens. The native engine
+                # remaps them after projecting and inserting its image rows.
+                cancel._muse_checkpoint_plan = (ids, marks, pictures) if native_vision else (ids, marks)
         if self.inkling:                       # the thinking level decides (a forced call skips the thinking)
             word, level = inkling_dialect.effort_of(kwargs)
             if isinstance(req, dict):

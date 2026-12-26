@@ -132,6 +132,10 @@ public:
     int image_size() const { return image_size_; }
     int patch_size() const { return patch_size_; }
     int merge_size() const { return merge_size_; }
+    std::string file_identity() const;
+
+    bool encode_image_bytes(const std::vector<uint8_t>& bytes, VisionImageResult& out,
+                            std::string& err, const std::function<bool()>& should_cancel) const;
 
     // Encode a PNG/JPEG/BMP image file into [n_tokens, proj_dim] float32 embeddings.
     // Optional `should_cancel` callback is polled periodically; if it returns true, encoding
@@ -145,6 +149,9 @@ public:
                                   const std::function<bool()>& should_cancel = nullptr) const;
 
 private:
+    bool encode_image(const std::string& image_path, const std::vector<uint8_t>* bytes,
+                      VisionImageResult& out, VisionTrace* trace, std::string& err,
+                      const std::function<bool()>& should_cancel) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
     bool loaded_ = false;

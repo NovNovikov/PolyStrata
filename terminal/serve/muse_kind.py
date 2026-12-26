@@ -110,12 +110,18 @@ def semantic_capable(engine) -> bool:
             and str((getattr(engine, "info", None) or {}).get("muse_checkpoints")) == "1")
 
 
+def semantic_vision_capable(engine) -> bool:
+    info = getattr(engine, "info", None) or {}
+    return (semantic_capable(engine) and str(info.get("muse_vision_checkpoints")) == "1"
+            and str(info.get("images")) == "1")
+
+
 def semantic_marks(service, messages, tools, kwargs, ids):
     """Match the Poly Qwen milestone policy: prompt tail, L (latest completed
     assistant), S (leading instructions), then current/preceding fifth-turn
     milestones F1/F2 in retention priority, not token order."""
     from os import environ
-    from serve.frontend import _text_of, continuation_of
+    from serve.frontend import _has_image, _text_of, continuation_of
 
     if len(ids) < 2:
         return ()
@@ -129,7 +135,8 @@ def semantic_marks(service, messages, tools, kwargs, ids):
         if m.get("role") == "assistant"
         and not (i == len(messages) - 1 and continuation_of(messages))
         and (i == len(messages) - 1 or environ.get("STRATA_KEEP_EMPTY_TURNS") == "1"
-             or _text_of(m.get("content")).strip() or m.get("content_blocks") or m.get("tool_calls"))
+             or _text_of(m.get("content")).strip() or _has_image(m.get("content"))
+             or m.get("content_blocks") or m.get("tool_calls"))
     ]
     n = len(assistants)
     pivot = n - n % 5

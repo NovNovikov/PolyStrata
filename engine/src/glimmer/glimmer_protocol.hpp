@@ -1,5 +1,6 @@
 #pragma once
 #include <functional>
+#include "glimmer_image_identity.hpp"
 // engine/src/glimmer/glimmer_protocol.hpp - Pure host wire protocol helpers for Muse-Glimmer:
 // DONE/PP formatting, image placeholder checks, strict scalar/command parsers, single-pass
 // percent-decoding, <|patch|> segment planning, CLI option arity, and BatchSlotScheduler.
@@ -458,8 +459,14 @@ struct PatchSegment {
     std::size_t image_index = 0;
 };
 
+struct PatchPlacement {
+    std::size_t wire_index = 0;
+    int extra_boundaries = 0;
+};
+
 struct PatchPlan {
     std::vector<PatchSegment> segments;
+    std::vector<PatchPlacement> placements;
     std::vector<int32_t> text_history;
     std::size_t placeholder_count = 0;
     bool used_prepend_fallback = false;
@@ -498,6 +505,7 @@ inline bool plan_patch_segments(const std::vector<int32_t>& ids,
     if (out.placeholder_count == 0u) {
         // Single-image fallback when caller omits <|patch|>.
         out.used_prepend_fallback = true;
+        out.placements.push_back({0u, 2});
         out.segments.push_back(PatchSegment{PatchSegmentKind::TextTokens, {img_start_id}, 0u});
         out.segments.push_back(PatchSegment{PatchSegmentKind::Image, {}, 0u});
         std::vector<int32_t> tail;
@@ -512,21 +520,68 @@ inline bool plan_patch_segments(const std::vector<int32_t>& ids,
     std::size_t img_idx = 0;
     for (std::size_t i = 0; i < ids.size(); ++i) {
         if (is_placeholder(ids[i])) {
-            if (cur_text.empty() || cur_text.back() != img_start_id) {
-                cur_text.push_back(img_start_id);
-            }
+            const bool add_start = cur_text.empty() || cur_text.back() != img_start_id;
+            const bool add_end = i + 1u >= ids.size() || ids[i + 1u] != img_end_id;
+            out.placements.push_back({i, int(add_start) + int(add_end)});
+            if (add_start) cur_text.push_back(img_start_id);
             out.segments.push_back(PatchSegment{PatchSegmentKind::TextTokens, std::move(cur_text), 0u});
             cur_text.clear();
             out.segments.push_back(PatchSegment{PatchSegmentKind::Image, {}, img_idx++});
-            if (i + 1u >= ids.size() || ids[i + 1u] != img_end_id) {
-                cur_text.push_back(img_end_id);
-            }
+            if (add_end) cur_text.push_back(img_end_id);
         } else {
             cur_text.push_back(ids[i]);
         }
     }
     if (!cur_text.empty()) {
         out.segments.push_back(PatchSegment{PatchSegmentKind::TextTokens, std::move(cur_text), 0u});
+    }
+    return true;
+}
+
+struct ExpandedPatchPlan {
+    std::vector<int32_t> ids;
+    std::vector<int> image_starts;
+    std::vector<int> marks;
+};
+
+// Map exact wire/template depths through the native expansion, using the
+// actual projector row counts, not a Python estimate. Synthetic markers are
+// part of the corresponding placeholder. The P mark always leaves the last
+// expanded text token (often the synthesized end marker) for logits.
+inline bool expand_patch_plan(const PatchPlan& plan, const std::vector<int>& rows,
+                              std::size_t wire_size, const std::vector<int>& wire_marks,
+                              int budget, ExpandedPatchPlan& out) {
+    out = {};
+    if (budget <= 0 || rows.size() != plan.placements.size()) return false;
+    for (const auto& seg : plan.segments) {
+        const auto room = static_cast<std::size_t>(budget) - out.ids.size();
+        if (seg.kind == PatchSegmentKind::TextTokens) {
+            if (seg.tokens.size() > room) return false;
+            out.ids.insert(out.ids.end(), seg.tokens.begin(), seg.tokens.end());
+        } else {
+            if (seg.image_index != out.image_starts.size() || seg.image_index >= rows.size()) return false;
+            const int n = rows[seg.image_index];
+            if (n <= 0 || static_cast<std::size_t>(n) > room) return false;
+            out.image_starts.push_back(static_cast<int>(out.ids.size()));
+            out.ids.insert(out.ids.end(), static_cast<std::size_t>(n), checkpoint::kProjectedImageRow);
+        }
+    }
+    if (out.ids.empty() || out.ids.back() < 0 || out.image_starts.size() != rows.size()) return false;
+    for (int d : wire_marks) {
+        if (d <= 0 || static_cast<std::size_t>(d) >= wire_size) return false;
+        int64_t depth = d;
+        if (static_cast<std::size_t>(d) == wire_size - 1) {
+            depth = static_cast<int64_t>(out.ids.size()) - 1;
+        } else {
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                if (plan.placements[i].wire_index >= static_cast<std::size_t>(d)) break;
+                depth += static_cast<int64_t>(rows[i]) + plan.placements[i].extra_boundaries
+                    - (plan.used_prepend_fallback ? 0 : 1);
+            }
+        }
+        if (depth <= 0 || depth >= static_cast<int64_t>(out.ids.size())) return false;
+        if (std::find(out.marks.begin(), out.marks.end(), depth) == out.marks.end())
+            out.marks.push_back(static_cast<int>(depth));
     }
     return true;
 }

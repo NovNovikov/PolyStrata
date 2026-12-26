@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include "glimmer_runtime_flags.hpp"
+#include "glimmer_image_identity.hpp"
 #include <cstdlib>
 #include <charconv>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <limits>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -38,6 +40,29 @@ constexpr size_t kBlock = 4u << 20;
 constexpr size_t kMaxIdentity = 8192;
 constexpr uint64_t kMaxFile = uint64_t{1} << 42;
 constexpr int kMaxMarks = 5; // compatible with the Qwen semantic mark envelope
+
+// This limit bounds checkpoint preparation, not accepted inference images.
+// Read from one opened file and do not allocate for an oversized source.
+constexpr std::streamoff kMaxSemanticImageBytes = std::streamoff{64} * 1024 * 1024;
+inline bool read_semantic_image_bytes(const fs::path& file, std::vector<uint8_t>& bytes,
+                                      std::string& err) {
+    bytes.clear();
+    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    const auto size = in.tellg();
+    if (size <= 0 || size > kMaxSemanticImageBytes) {
+        err = "semantic image input must be a readable file of at most 64 MiB";
+        return false;
+    }
+    in.seekg(0);
+    bytes.resize(static_cast<size_t>(size));
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), size)
+        || in.peek() != std::char_traits<char>::eof()) {
+        bytes.clear();
+        err = "image file changed or could not be read";
+        return false;
+    }
+    return true;
+}
 
 // An inexpensive, non-cryptographic integrity check. Model identity and
 // prefix matching use exact bytes, not this hash or the filename alone.
@@ -92,6 +117,27 @@ struct NumericalIdentity {
             "STRATA_WDDM_BUDGET"}) record(key);
     }
 };
+
+// Keep pre-image prefixes in the same namespace as text. Only fully
+// consumed images are bound to a checkpoint. Rows inside an image are not
+// valid resume points, even when their placeholder token IDs match.
+inline std::string image_prefix_identity(const std::string& base, const std::string& projector,
+                                         const std::vector<ImageSpan>& images, int depth) {
+    if (base.empty() || images.empty() || depth <= images.front().begin) return base;
+    if (projector.empty()) return {};
+    NumericalIdentity extra;
+    extra.string("muse-semantic-vision-v1");
+    extra.string(base);
+    extra.string(projector);
+    for (const auto& im : images) {
+        if (depth <= im.begin) break;
+        if (depth < im.end) return {};
+        extra.numbers(im.begin, im.end);
+        extra.bytes.append(reinterpret_cast<const char*>(im.digest.data()), im.digest.size());
+    }
+    if (extra.bytes.size() > kMaxIdentity) return {};
+    return std::move(extra.bytes);
+}
 
 // Read the complete loaded executable once at opt-in startup. A change to
 // any separately built CUDA / CPU translation unit, even on an incremental
@@ -213,10 +259,17 @@ public:
     bool ok() const noexcept { return ok_; }
 
     std::vector<Entry> candidates(const std::string& identity, const std::vector<int32_t>& ids, int live) const {
+        return candidates_by_prefix(ids, live, [&](int) -> const std::string& { return identity; });
+    }
+
+    template<class IdentityAt>
+    std::vector<Entry> candidates_by_prefix(const std::vector<int32_t>& ids, int live,
+                                            const IdentityAt& identity_at) const {
         std::vector<Entry> hits;
         for (const auto& entry : entries_) {
-            if (entry.depth > live && static_cast<size_t>(entry.depth) < ids.size() &&
-                entry.path.filename() == name_for(identity, ids.data(), entry.depth)) {
+            if (entry.depth <= live || static_cast<size_t>(entry.depth) >= ids.size()) continue;
+            const auto& identity = identity_at(entry.depth);
+            if (!identity.empty() && entry.path.filename() == name_for(identity, ids.data(), entry.depth)) {
                 hits.push_back(entry);
             }
         }

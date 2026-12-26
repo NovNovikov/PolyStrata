@@ -18,6 +18,25 @@ struct TempDir {
     ~TempDir() { std::error_code ec; fs::remove_all(dir, ec); }
 };
 
+void bounded_image_input() {
+    TempDir tmp;
+    fs::create_directories(tmp.dir);
+    const auto small = tmp.dir / "small.png";
+    const auto large = tmp.dir / "large.png";
+    { std::ofstream out(small, std::ios::binary); out.write("abcd", 4); }
+    // Sparse file: check the real preflight reader without allocating 64 MiB.
+    { std::ofstream out(large, std::ios::binary); out.seekp(kMaxSemanticImageBytes); out.put('x'); }
+    std::vector<uint8_t> bytes;
+    std::string err;
+    assert(!read_semantic_image_bytes(large, bytes, err));
+    assert(bytes.empty() && bytes.capacity() == 0);
+    assert(err.find("64 MiB") != std::string::npos);
+    assert(read_semantic_image_bytes(small, bytes, err));
+    assert(bytes == (std::vector<uint8_t>{'a', 'b', 'c', 'd'}));
+    assert(!read_semantic_image_bytes(tmp.dir / "missing", bytes, err));
+    assert(bytes.empty());
+}
+
 void ring_math() {
     // Includes non-powers of two and modulo wrap. No inaccessible row is read.
     for (const int ring : {0, 7, 2080, 3072}) {
@@ -45,6 +64,79 @@ void wire() {
     for (const auto* bad : {"mck=0", "mck=-1", "mck=5", "mck=5,1", "mck=1,1", "mck=1,",
                            "mck=read mck=2", "mck=1,2,3,4,5,6", "mck=2x"}) {
         assert(!parse_gen_command(std::string("GEN 8 ") + bad + " 1,2,3,4,5", g, err));
+    }
+}
+
+void visual_wire_and_store() {
+    // Includes explicit markers, two differently sized images requiring a
+    // synthetic boundary, and a final placeholder with synthesized end.
+    const std::vector<int32_t> wire_ids{11, kImageStartTokenId, kPatchTokenId, kImageEndTokenId,
+                                         12, kImageTokenId, 13, kPatchTokenId};
+    PatchPlan plan;
+    std::string err;
+    assert(plan_patch_segments(wire_ids, {"one", "two", "three"}, plan, err));
+    ExpandedPatchPlan expanded;
+    assert(expand_patch_plan(plan, {3, 5, 2}, wire_ids.size(), {7, 2, 3, 6}, 19, expanded));
+    assert(expanded.ids == (std::vector<int32_t>{11, kImageStartTokenId, -1, -1, -1,
+        kImageEndTokenId, 12, kImageStartTokenId, -1, -1, -1, -1, -1, kImageEndTokenId,
+        13, kImageStartTokenId, -1, -1, kImageEndTokenId}));
+    assert(expanded.image_starts == (std::vector<int>{2, 8, 16}));
+    assert(expanded.marks == (std::vector<int>{18, 2, 5, 14}));
+    const auto ids = expanded.ids;
+    assert(!expand_patch_plan(plan, {3, 5, 2}, wire_ids.size(), {7}, 18, expanded));
+    assert(!expand_patch_plan(plan, {3, 0, 2}, wire_ids.size(), {7}, 64, expanded));
+    assert(plan_patch_segments({1, 2, 3, 4}, {"single"}, plan, err));
+    assert(expand_patch_plan(plan, {6}, 4, {3, 1}, 32, expanded));
+    assert(expanded.image_starts == (std::vector<int>{1}));
+    assert(expanded.marks == (std::vector<int>{11, 9}));
+
+    Sha256 sha;
+    sha.update("a", 1);
+    sha.update("bc", 2);
+    const auto a = sha.final();
+    assert(a == (std::array<uint8_t, 32>{0xba,0x78,0x16,0xbf,0x8f,0x01,0xcf,0xea,
+        0x41,0x41,0x40,0xde,0x5d,0xae,0x22,0x23,0xb0,0x03,0x61,0xa3,0x96,0x17,0x7a,0x9c,
+        0xb4,0x10,0xff,0x61,0xf2,0x00,0x15,0xad}));
+    auto b = a;
+    b[0] ^= 1;
+    std::vector<ImageSpan> full{{2,5,a},{8,13,b},{16,18,a}}, changed = full;
+    changed[1].digest = a;
+    assert(matching_image_prefix(18, full, changed) == 8);
+    assert(matching_image_prefix(18, changed, full) == 8);
+    assert(matching_image_prefix(9, full, full) == 8);
+    assert(matching_image_prefix(13, full, full) == 13);
+    assert(matching_image_prefix(11, full, {}) == 2);
+    const auto identity = [&](int d) { return image_prefix_identity("model", "projector", full, d); };
+    const auto replaced = [&](int d) { return image_prefix_identity("model", "projector", changed, d); };
+    assert(identity(2) == "model" && identity(3).empty() && identity(5) != "model");
+    assert(identity(7) == replaced(7) && identity(14) != replaced(14));
+    assert(identity(14) != image_prefix_identity("model", "other", full, 14));
+    assert(image_prefix_identity("model", "", full, 14).empty());
+    TempDir tmp;
+    const auto fill = [](uint64_t, uint8_t* out, size_t n) { std::memset(out, 42, n); return true; };
+    const auto check = [](uint64_t, uint8_t* data, size_t n) {
+        return std::all_of(data, data + n, [](uint8_t v) { return v == 42; });
+    };
+    {
+        Store store(tmp.dir, 1u << 20, 3);
+        assert(store.save(identity(2), ids.data(), 2, 32, {}, fill, {}));
+        assert(store.save(identity(7), ids.data(), 7, 32, {}, fill, {}));
+        assert(store.save(identity(18), ids.data(), 18, 32, {}, fill, {}));
+        assert(!store.save(identity(4), ids.data(), 4, 32, {}, fill, {}));
+    }
+    {
+        Store store(tmp.dir, 1u << 20, 3);
+        const auto all = store.candidates_by_prefix(ids, 0, identity);
+        assert(all.size() == 3 && all[0].depth == 18);
+        assert(store.restore(all[0], identity(18), ids.data(), 32, check, {}));
+        assert(!store.restore(all[0], replaced(18), ids.data(), 32, check, {}));
+        const auto hits = store.candidates_by_prefix(ids, 0, replaced);
+        assert(hits.size() == 2 && hits[0].depth == 7 && hits[1].depth == 2);
+        // A text request may reuse the text-only prefix, never image rows.
+        auto text = ids;
+        for (auto& id : text) if (id < 0) id = 1;
+        const auto plain = store.candidates("model", text, 0);
+        assert(plain.size() == 1 && plain[0].depth == 2);
     }
 }
 
@@ -190,7 +282,9 @@ void store_test() {
 
 int main() {
     ring_math();
+    bounded_image_input();
     numerical_identity_test();
     wire();
+    visual_wire_and_store();
     store_test();
 }

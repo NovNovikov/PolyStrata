@@ -1502,6 +1502,7 @@ struct GlimmerEngine::Impl {
 
     // Solo prompt prefix cache state
     std::vector<int32_t> cached_prompt;
+    std::vector<checkpoint::ImageSpan> cached_images;
     bool kv_corrupted = false;
     int kv_valid_end = 0;
     int cur_pos0 = 0;
@@ -1511,6 +1512,7 @@ struct GlimmerEngine::Impl {
 
     std::filesystem::path checkpoint_dir;
     std::string checkpoint_identity;
+    std::string checkpoint_projector_identity;
     uint64_t checkpoint_bytes = 0;
     int checkpoint_count = 0;
 
@@ -1681,6 +1683,7 @@ struct GlimmerEngine::Impl {
 
     void invalidate_cache() {
         cached_prompt.clear();
+        cached_images.clear();
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
@@ -3048,7 +3051,19 @@ struct GlimmerEngine::Impl {
                     checkpoint_identity.size() <= checkpoint::kMaxIdentity;
             }
             if (rt_info.semantic_checkpoints) {
-                std::fprintf(stderr, "[glimmer] semantic checkpoints enabled for CUDA solo text (%d files, %.0f MiB); images bypass disk\n",
+                if (vision && vision->loaded()) {
+                    checkpoint::NumericalIdentity projector;
+                    const auto file = vision->file_identity();
+                    if (!file.empty()) {
+                        projector.string(file);
+                        projector.numbers(vision->proj_dim(), vision->image_size(), vision->patch_size(),
+                                          vision->merge_size(), vision->use_gpu(), vision->gpu_mode());
+                        checkpoint_projector_identity = std::move(projector.bytes);
+                        rt_info.semantic_vision_checkpoints = true;
+                    }
+                }
+                std::fprintf(stderr, "[glimmer] semantic checkpoints enabled for CUDA solo %s (%d files, %.0f MiB)\n",
+                             rt_info.semantic_vision_checkpoints ? "text+vision" : "text",
                              checkpoint_count, static_cast<double>(checkpoint_bytes) / (1024.0 * 1024.0));
             } else {
                 std::fprintf(stderr, "[glimmer] semantic checkpoints disabled: need CUDA solo slots, nonzero limits and identifiable GGUFs/executable/runtime\n");
@@ -6815,6 +6830,7 @@ struct GlimmerEngine::Impl {
         }
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         cached_prompt.clear();
+        cached_images.clear();
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
@@ -8287,6 +8303,52 @@ void GlimmerEngine::invalidate_cache() {
     impl_->invalidate_cache();
 }
 
+bool GlimmerEngine::prepare_semantic_image(const std::string& path, SemanticImageInput& image,
+                                           std::string& err,
+                                           const std::function<bool()>& should_cancel) const {
+    image = {};
+    if (!impl_->vision || !impl_->vision->loaded()) {
+        err = "no_mmproj";
+        return false;
+    }
+    const auto file = std::filesystem::path(std::u8string(path.begin(), path.end()));
+    std::vector<uint8_t> bytes;
+    if (!checkpoint::read_semantic_image_bytes(file, bytes, err)) return false;
+    if (should_cancel && should_cancel()) { err = "cancelled"; return false; }
+    VisionImageResult encoded;
+    if (!impl_->vision->encode_image_bytes(bytes, encoded, err, should_cancel)) return false;
+    if (encoded.proj_dim != impl_->model.cfg.n_embd || encoded.n_tokens <= 0 ||
+        encoded.emb.size() != static_cast<size_t>(encoded.n_tokens) * encoded.proj_dim) {
+        err = "invalid projected image geometry";
+        return false;
+    }
+    // Raw image identity alone is insufficient: the legacy BF16 cache or a
+    // CPU fallback can deliver different rows from this same picture.
+    checkpoint::NumericalIdentity layout;
+    layout.numbers(bytes.size(), encoded.n_tokens, encoded.nx, encoded.ny, encoded.proj_dim);
+    checkpoint::Sha256 digest;
+    digest.update(layout.bytes.data(), layout.bytes.size());
+    const auto add = [&](const uint8_t* p, size_t n) {
+        while (n > 0) {
+            if (should_cancel && should_cancel()) return false;
+            const size_t width = std::min(n, checkpoint::kBlock);
+            digest.update(p, width);
+            p += width;
+            n -= width;
+        }
+        return true;
+    };
+    if (!add(bytes.data(), bytes.size()) ||
+        !add(reinterpret_cast<const uint8_t*>(encoded.emb.data()), encoded.emb.size() * sizeof(float))) {
+        err = "cancelled";
+        return false;
+    }
+    image.span.end = encoded.n_tokens;
+    image.span.digest = digest.final();
+    image.rows = std::move(encoded.emb);
+    return true;
+}
+
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
                                             int& out_tokens, std::string& err,
                                             const std::function<bool(int done, int total)>& on_chunk,
@@ -8366,6 +8428,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
+    impl_->cached_images.clear();
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -8421,6 +8484,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
+    impl_->cached_images.clear();
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -8609,7 +8673,8 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
     int pos0_override,
     const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
     const std::vector<int32_t>* penalty_prompt_override,
-    const std::vector<int>* marks, const std::function<bool()>& checkpoint_poll) {
+    const std::vector<int>* marks, const std::function<bool()>& checkpoint_poll,
+    const std::vector<SemanticImageInput>* pictures) {
 
     const double t_start = now_sec();
     const auto& cfg = impl_->model.cfg;
@@ -8617,6 +8682,27 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
     const int start_pos = (pos0_override >= 0) ? pos0_override : 0;
     if (n_prompt <= 0 || start_pos + n_prompt + max_tokens > impl_->max_ctx) {
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
+    }
+    std::vector<checkpoint::ImageSpan> image_spans;
+    if (pictures && !pictures->empty()) {
+        if (pos0_override >= 0 || impl_->paged_batch_active)
+            throw std::invalid_argument("semantic image prefill requires a solo prompt at position 0");
+        int prev = 0;
+        for (const auto& im : *pictures) {
+            if (im.span.begin < prev || im.span.end <= im.span.begin || im.span.end >= n_prompt ||
+                im.rows.size() != static_cast<size_t>(im.span.end - im.span.begin) * cfg.n_embd)
+                throw std::invalid_argument("invalid semantic image span");
+            image_spans.push_back(im.span);
+            prev = im.span.end;
+        }
+        size_t j = 0;
+        for (int p = 0; p < n_prompt; ++p) {
+            if (j < image_spans.size() && p == image_spans[j].end) ++j;
+            const bool projected = j < image_spans.size() && p >= image_spans[j].begin;
+            if (projected ? prompt_ids[p] != checkpoint::kProjectedImageRow
+                          : (prompt_ids[p] < 0 || prompt_ids[p] >= cfg.vocab_size))
+                throw std::invalid_argument("unexpected token in expanded semantic image prompt");
+        }
     }
     if (opts.penalties_active()) {
         Impl::validate_penalties(opts);
@@ -8649,6 +8735,7 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
         while (cached < lim && impl_->cached_prompt[static_cast<size_t>(cached)] == prompt_ids[static_cast<size_t>(cached)]) {
             ++cached;
         }
+        cached = checkpoint::matching_image_prefix(cached, image_spans, impl_->cached_images);
         if (cached > 0 && impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0) {
             const int64_t earliest_target = std::max<int64_t>(
                 0, static_cast<int64_t>(cached) + 1 - impl_->target_sw_win);
@@ -8671,7 +8758,12 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
         disk_cancel = checkpoint_poll && !checkpoint_poll();
         return !disk_cancel;
     };
-    if (marks && reuse_prefix && pos0_override < 0 && impl_->rt_info.semantic_checkpoints) {
+    const auto identity_at = [&](int depth) {
+        return checkpoint::image_prefix_identity(impl_->checkpoint_identity, impl_->checkpoint_projector_identity,
+                                                  image_spans, depth);
+    };
+    if (marks && reuse_prefix && pos0_override < 0 && impl_->rt_info.semantic_checkpoints &&
+        (image_spans.empty() || impl_->rt_info.semantic_vision_checkpoints)) {
         try {
             disk = std::make_unique<checkpoint::Store>(impl_->checkpoint_dir, impl_->checkpoint_bytes,
                                                         static_cast<size_t>(impl_->checkpoint_count));
@@ -8680,8 +8772,8 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
                 disk.reset();
             }
             if (disk) {
-                const auto& identity = impl_->checkpoint_identity;
-                for (const auto& entry : disk->candidates(identity, prompt_ids, 0)) {
+                for (const auto& entry : disk->candidates_by_prefix(prompt_ids, cached, identity_at)) {
+                    const auto identity = identity_at(entry.depth);
                     if (entry.depth <= cached || !disk_poll()) break;
                     const auto spans = impl_->checkpoint_spans(entry.depth);
                     auto transfer = impl_->checkpoint_transfer(spans, true);
@@ -8699,6 +8791,11 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
                         }, disk_poll);
                     if (restored) {
                         impl_->cached_prompt.assign(prompt_ids.begin(), prompt_ids.begin() + entry.depth);
+                        impl_->cached_images.clear();
+                        for (const auto& im : image_spans) {
+                            if (im.end > entry.depth) break;
+                            impl_->cached_images.push_back(im);
+                        }
                         impl_->kv_valid_end = cached = entry.depth;
                         impl_->target_swa_oldest = impl_->checkpoint_swa_begin(cached);
                         impl_->draft_kv_oldest = impl_->checkpoint_draft_begin(cached);
@@ -8720,6 +8817,8 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
                     if (depth <= 0 || depth >= n_prompt || capture_at.size() >= checkpoint::kMaxMarks ||
                         std::find(capture_at.begin(), capture_at.end(), depth) != capture_at.end()) continue;
                     if (capture_at.size() == static_cast<size_t>(impl_->checkpoint_count)) break;
+                    const auto identity = identity_at(depth);
+                    if (identity.empty()) continue;
                     const uint64_t size = impl_->checkpoint_payload(impl_->checkpoint_spans(depth)) +
                         identity.size() + sizeof(int32_t) * static_cast<uint64_t>(depth) + 5 * sizeof(uint64_t);
                     if (size > impl_->checkpoint_bytes - reserved) continue;
@@ -8744,7 +8843,8 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
     const auto capture = [&](int depth) {
         if (!disk || !impl_->rt_info.semantic_checkpoints || !disk_poll()) return;
         try {
-            const auto& identity = impl_->checkpoint_identity;
+            const auto identity = identity_at(depth);
+            if (identity.empty()) return;
             const auto name = checkpoint::name_for(identity, prompt_ids.data(), depth);
             if (disk->has(name)) {
                 protect.push_back(name);
@@ -8811,9 +8911,22 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
     }
     bool prefill_argmax_ready = false;
     int32_t prefill_argmax_tok = 0;
+    size_t picture = 0;
     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt;) {
         int chunk = std::min(chunk_cap, n_prompt - off);
         if (next_mark < capture_at.size()) chunk = std::min(chunk, capture_at[next_mark] - off);
+        while (picture < image_spans.size() && image_spans[picture].end <= off) ++picture;
+        const float* image_rows = nullptr;
+        if (picture < image_spans.size()) {
+            const auto& im = image_spans[picture];
+            if (off < im.begin) {
+                chunk = std::min(chunk, im.begin - off);
+            } else {
+                chunk = std::min(chunk, im.end - off);
+                image_rows = (*pictures)[picture].rows.data() +
+                    static_cast<size_t>(off - im.begin) * cfg.n_embd;
+            }
+        }
         const bool is_last = (off + chunk == n_prompt);
         const bool mark_taps = disk && next_mark < capture_at.size() &&
             pos + chunk > impl_->checkpoint_draft_begin(capture_at[next_mark]);
@@ -8825,7 +8938,10 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
         const LogitMode lm = is_last ? (greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw)
                                      : LogitMode::None;
         const double tp0 = prof ? now_sec() : 0.0;
-        impl_->forward_target(prompt_ids.data() + off, chunk, pos, lm, need_taps);
+        if (image_rows)
+            impl_->forward_target_embeddings(image_rows, chunk, pos, lm, need_taps);
+        else
+            impl_->forward_target(prompt_ids.data() + off, chunk, pos, lm, need_taps);
         if (prof) {
             cudaSetDevice(impl_->model.num_gpus - 1);
             cudaStreamSynchronize(impl_->ws[impl_->model.num_gpus - 1].stream);
@@ -8925,9 +9041,12 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
     if (on_delta && !on_delta({tok})) {
         if (pos0_override < 0 && !impl_->paged_batch_active) {
             impl_->cached_prompt = prompt_ids;
+            impl_->cached_images = image_spans;
+            if (pictures) impl_->kv_valid_end = n_prompt;
         } else {
             impl_->release_solo_paged_slot0();
             impl_->cached_prompt.clear();
+            impl_->cached_images.clear();
             impl_->target_swa_oldest = 0;
             impl_->draft_kv_oldest = 0;
             impl_->draft_kv_valid_from = 0;
@@ -8950,7 +9069,14 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
     // Decoupled Suffix Lookahead: runs cleanly standalone (NO DFlash-2 required) AND chained ahead of DFlash-2!
     const bool suffix_active = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec);
     if (suffix_active) {
-        impl_->suffix.reset(prompt_ids, tok);
+        if (image_spans.empty()) {
+            impl_->suffix.reset(prompt_ids, tok);
+        } else {
+            // The legacy image path builds the suffix index from the last
+            // text segment only. Never feed projected-row placeholders to it.
+            const std::vector<int32_t> tail(prompt_ids.begin() + image_spans.back().end, prompt_ids.end());
+            impl_->suffix.reset(tail, tok);
+        }
     }
 
     auto emit_one_width1 = [&](bool capture_taps) -> bool {
@@ -9418,10 +9544,12 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
     if (pos0_override < 0 && !impl_->paged_batch_active) {
         impl_->cached_prompt = prompt_ids;
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+        impl_->cached_images = image_spans;
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else {
         impl_->release_solo_paged_slot0();
         impl_->cached_prompt.clear();
+        impl_->cached_images.clear();
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;

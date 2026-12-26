@@ -1392,6 +1392,27 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
     return true;
 }
 
+std::string GlimmerVision::file_identity() const {
+    return loaded_ ? impl_->reader.file_identity() : std::string{};
+}
+
+bool GlimmerVision::encode_image_bytes(const std::vector<uint8_t>& bytes, VisionImageResult& out,
+                                       std::string& err, const std::function<bool()>& should_cancel) const {
+    if (bytes.empty() || bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        err = "invalid image byte length";
+        return false;
+    }
+    // Validate the same buffer that will be decoded; never hash one open
+    // of a mutable path and generate the KV from another open.
+    int w = 0, h = 0, channels = 0;
+    if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels)
+        || w <= 0 || h <= 0 || w > 8192 || h > 8192 || int64_t(w) * h > 16000000) {
+        err = "invalid image or image dimensions exceed the Muse limits";
+        return false;
+    }
+    return encode_image({}, &bytes, out, nullptr, err, should_cancel);
+}
+
 bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err,
                                       const std::function<bool()>& should_cancel) const {
     return encode_image_file_traced(image_path, out, nullptr, err, should_cancel);
@@ -1400,6 +1421,12 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
 bool GlimmerVision::encode_image_file_traced(const std::string& image_path, VisionImageResult& out,
                                              VisionTrace* trace, std::string& err,
                                              const std::function<bool()>& should_cancel) const {
+    return encode_image(image_path, nullptr, out, trace, err, should_cancel);
+}
+
+bool GlimmerVision::encode_image(const std::string& image_path, const std::vector<uint8_t>* bytes,
+                                 VisionImageResult& out, VisionTrace* trace, std::string& err,
+                                 const std::function<bool()>& should_cancel) const {
     if (!loaded_) { err = "vision encoder not loaded"; return false; }
 
     const auto t_start = std::chrono::steady_clock::now();
@@ -1415,8 +1442,10 @@ bool GlimmerVision::encode_image_file_traced(const std::string& image_path, Visi
     }
     const bool use_gpu_fast = (mode != VisionGpuMode::Off);
     int img_w = 0, img_h = 0, img_c = 0;
-    unsigned char* raw = stbi_load(image_path.c_str(), &img_w, &img_h, &img_c, 3);
-    if (!raw) { err = "failed to decode image: " + image_path; return false; }
+    unsigned char* raw = bytes
+        ? stbi_load_from_memory(bytes->data(), static_cast<int>(bytes->size()), &img_w, &img_h, &img_c, 3)
+        : stbi_load(image_path.c_str(), &img_w, &img_h, &img_c, 3);
+    if (!raw) { err = bytes ? "failed to decode image bytes" : "failed to decode image: " + image_path; return false; }
 
     struct RawFreeGuard {
         unsigned char* p = nullptr;

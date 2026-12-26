@@ -1,8 +1,8 @@
 # Muse / Strata-Glimmer: semantic disk checkpoints
 
-This is the CUDA, single-slot, text path in `strata-glimmer`. The usual live
-KV reuse stays enabled. Opt in via the Muse run config (relative paths are
-relative to the engine working directory):
+This is the CUDA, single-slot path in `strata-glimmer`, for text and
+native `--mmproj` images. The usual live KV reuse stays enabled. Opt in via
+the Muse run config (relative paths are relative to the engine working directory):
 
 ```json
 "muse_checkpoints": {
@@ -28,8 +28,10 @@ subdirectory after stopping the server to clear it. It is not the existing
   block) previous five-assistant milestones. It also reserves **P**, the
   current prompt except its last token. The rank under a small quota is
   P/L/S/F1/F2, with duplicate or non-exact template prefixes omitted.
-- The server renders exact token boundaries; the native engine captures once
-  they are available **before** the reply can overwrite SWA. If the last
+- The server renders exact token boundaries; the native engine expands each
+  image placeholder using the projector's actual row count, then captures
+  the resulting depths **before** the reply can overwrite SWA. A checkpoint
+  never splits an image's projected rows. If the last
   user message is edited after a long reply, L before that user turn is the
   best applicable milestone. A swipe can reuse P. A changed older assistant
   may fall back to F1/F2 or S. No conversation identifier is required.
@@ -44,6 +46,19 @@ subdirectory after stopping the server to clear it. It is not the existing
   Disk writes are synchronous at a prefill boundary, so creating new snapshots
   can increase time to first token. A temporary file may briefly use
   additional disk space before atomic publication and quota reclaim.
+- A picture-bearing prefix binds the loaded mmproj, each picture's SHA-256
+  over its normalized source bytes and exact F32 projector output, and its
+  ordered position/extent. Different filenames with identical bytes can
+  match; replacing, adding, removing or reordering pictures cannot match past
+  the first changed picture. Pre-image snapshots can be shared with a text
+  prompt. The model still runs the image encoder before disk lookup, but does
+  not re-prefill matching image rows through the language model. This
+  opt-in path does not use lossy BF16 entries in the image embedding cache;
+  if the encoder's effective precision changes its output, it is a safe miss.
+  A source image over 64 MiB, more than 512 MiB of projected F32 rows in
+  one request, or input that cannot be prepared with exact identity falls
+  back to the original streaming image path, without semantic checkpoints.
+  These bounds do not limit ordinary image inference.
 - A different model/drafter shard identity, build, KV format or layout never
   shares an exact snapshot. Identity is conservative: it includes the complete
   executable's content fingerprint (including incremental relinks), CUDA and
@@ -58,27 +73,35 @@ subdirectory after stopping the server to clear it. It is not the existing
   I/O, not authenticated storage for files obtained from others.
 - `"cache_prompt": false` disables reuse and skips disk for that request.
   `"strata_checkpoint": false` can reuse a saved match but creates no new
-  snapshot. Old binaries, paged batching, vision/embedding or explicit
-  position paths, and HIP/Metal/SYCL do not use semantic disk I/O. Their
+  snapshot. Old binaries, paged batching, external pre-projected embeddings
+  (GENI/IMG), explicit-position commands and HIP/Metal/SYCL do not use
+  semantic disk I/O. Their
   normal inference stays unchanged. Manual `/slots/{id}?action=save|restore`
   is not the Muse interface and returns 501 rather than sending an unsupported
   command. Qwen and Hy4.1 paths are unchanged.
 
 The engine advertises `INFO ... muse_checkpoints=1` only for an enabled
-configuration. Its log contains `semantic checkpoint saved N tokens` and
+configuration, and `muse_vision_checkpoints=1` if it can bind the loaded
+mmproj. Its log contains `semantic checkpoint saved N tokens` and
 `semantic checkpoint restored N tokens`; the normal RESUME and OpenAI
-`usage.prompt_tokens_details.cached_tokens` report the actual depth.
+`usage.prompt_tokens_details.cached_tokens` report the actual expanded
+depth, including image rows. The file format and quotas are unchanged. As
+with any new executable, the binary fingerprint invalidates snapshots from
+the previous build; old files are reclaimed by the normal quota policy.
 
 ## Verification
 
 - `glimmer_checkpoint_test` tests modulo ring ranges, wire framing, atomic
   store/restore, exact-prefix validation, model/format separation, two quota
-  types, effective numerical identity/environment/build mismatch, cancellation
-  and corrupt-tail rejection, without a GPU.
+  types, effective numerical identity/environment/build mismatch, cancellation,
+  corrupt-tail rejection, multiline picture expansion and exact picture
+  sequence/projector mismatch, without a GPU.
 - `terminal/serve/test_muse_checkpoints.py` drives the real HTTP handler
   with a deterministic synthetic line backend. It verifies the actual
   requested boundaries, an edit after a >2K-token generated reply, restart,
   swipe, append, continue, branching, empty conv_id, cache-off and old engines.
+  Image cases drive `image_url` through the same HTTP handler and check
+  restarts, reused depths, changed ordering/content, and text↔image fallback.
 - For real numeric validation test separate runs of the native executable
   with the same GGUF, precision and greedy sampling, with and without a
   paired DFlash drafter. Check cold token output against a restart/rollback
@@ -93,3 +116,13 @@ Do not pass live cache directories, `--serve`, `--parallel` or `--mmproj`.
 Run the module once plain and once with the model's real DFlash arguments.
 The gate runs one engine at a time with temporary cache and fails if a cold
 or SWA-evicted edit does not restore L or changes greedy output token IDs.
+
+
+For the additional vision gate, set `POLY_MUSE_VISION_CHECKPOINT_NATIVE_ARGV`
+to the same kind of absolute argv **including** the matching `--mmproj`.
+Do not supply image-cache arguments. The test makes two tiny PNGs, requires
+an exact image-bearing restore after eviction and after process restart,
+checks that a changed image uses only the preceding text checkpoint, and
+compares generated token IDs with cache disabled. Repeat with and without the
+actual DFlash drafter. An SM89 compile/link and synthetic passes do not verify
+native Windows/RTX 4090 numeric parity.
