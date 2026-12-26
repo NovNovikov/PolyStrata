@@ -15,6 +15,10 @@
 #include "glimmer_attn70.cuh"
 #include "glimmer_bitplane_head.cuh"
 #include "glimmer_cond_loop.cuh"
+#ifndef GLIMMER_VERSION
+#define GLIMMER_VERSION "local"
+#endif
+#include "glimmer_checkpoint.hpp"
 #include "glimmer_cpu_ffn.hpp"
 #include "glimmer_cpu_selector.hpp"
 #include "glimmer_dp4a_pp.cuh"
@@ -1505,6 +1509,122 @@ struct GlimmerEngine::Impl {
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
 
+    std::filesystem::path checkpoint_dir;
+    std::string checkpoint_identity;
+    uint64_t checkpoint_bytes = 0;
+    int checkpoint_count = 0;
+
+    struct KvFileSpan {
+        uint8_t* device;
+        uint8_t* host;  // CUDA mapped-host layers use their CPU mapping
+        size_t bytes;
+        int dev;
+    };
+
+    // The global layers need the complete prefix. Local layers and the
+    // drafter need only initialized rows reachable from this exact depth.
+    int checkpoint_swa_begin(int depth) const {
+        return target_swa_ring_cap > 0 ? std::max(0, depth + 1 - target_sw_win) : 0;
+    }
+    int checkpoint_draft_begin(int depth) const {
+        return draft_sw_win > 0 ? std::max(0, depth + 1 - draft_sw_win) : 0;
+    }
+    bool checkpoint_can_capture(int depth) const {
+        return checkpoint_swa_begin(depth) >= target_swa_oldest &&
+            (!model.df_cfg.enabled || checkpoint_draft_begin(depth) >=
+                std::max(draft_kv_oldest, draft_kv_valid_from));
+    }
+
+    std::vector<KvFileSpan> checkpoint_spans(int depth) {
+        const auto& cfg = model.cfg;
+        std::vector<KvFileSpan> spans;
+        spans.reserve(static_cast<size_t>(cfg.n_layers + model.df_cfg.n_layers) * 4);
+        const auto append = [&](void* base, int dev, int begin, int ring, size_t row) {
+            if (!base) throw std::logic_error("Muse checkpoint: unallocated KV plane");
+            void* host = nullptr;
+            for (const auto& buf : ws[dev].host_kv_bufs) {
+                if (buf->dev_ptr == base) { host = buf->host_ptr; break; }
+            }
+            for (const auto r : checkpoint::ring_ranges(begin, depth, ring)) {
+                if (r.rows == 0) continue;
+                const auto offset = static_cast<size_t>(r.physical) * row;
+                spans.push_back({static_cast<uint8_t*>(base) + offset,
+                    host ? static_cast<uint8_t*>(host) + offset : nullptr,
+                    static_cast<size_t>(r.rows) * row, dev});
+            }
+        };
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const bool local = cfg.sw_pattern[l] != 0;
+            const auto mode = local ? swa_kv_mode : global_kv_mode;
+            const auto row = kv_row_bytes_for_mode(mode, cfg.n_kv, cfg.head_dim);
+            const int dev = model.layers[l].device;
+            auto& w = ws[dev];
+            const int begin = local ? checkpoint_swa_begin(depth) : 0;
+            const int ring = local ? target_swa_ring_cap : 0;
+            const bool half = mode == KvMode::Fp16;
+            append(half ? static_cast<void*>(w.cache_k[l]) : static_cast<void*>(w.cache_k8[l]),
+                   dev, begin, ring, row);
+            append(half ? static_cast<void*>(w.cache_v[l]) : static_cast<void*>(w.cache_v8[l]),
+                   dev, begin, ring, row);
+        }
+        if (model.df_cfg.enabled) {
+            const auto& df = model.df_cfg;
+            const auto row = static_cast<size_t>(df.n_kv) * df.head_dim * sizeof(__half);
+            const int dev = model.draft_device;
+            auto& w = ws[dev];
+            for (int l = 0; l < df.n_layers; ++l) {
+                append(w.df_cache_k[l], dev, checkpoint_draft_begin(depth), draft_kv_ring_cap, row);
+                append(w.df_cache_v[l], dev, checkpoint_draft_begin(depth), draft_kv_ring_cap, row);
+            }
+        }
+        return spans;
+    }
+
+    static uint64_t checkpoint_payload(const std::vector<KvFileSpan>& spans) {
+        uint64_t bytes = 0;
+        for (const auto& span : spans) bytes += span.bytes;
+        return bytes;
+    }
+
+    void sync_checkpoint_streams() {
+        for (int dev = 0; dev < model.num_gpus; ++dev) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[dev].stream));
+        }
+    }
+
+    // Disk I/O is bounded to 4 MiB chunks; never duplicate the full session
+    // in host RAM. Transfers are finished before reusing the staging buffer.
+    checkpoint::Transfer checkpoint_transfer(const std::vector<KvFileSpan>& spans, bool upload) {
+        return [this, &spans, upload, index = size_t{0}, cursor = size_t{0}, total = uint64_t{0}]
+               (uint64_t at, uint8_t* ptr, size_t count) mutable {
+            if (at != total) return false;
+            while (count && index < spans.size()) {
+                const auto& span = spans[index];
+                const size_t n = std::min(count, span.bytes - cursor);
+                if (span.host) {
+                    if (upload) std::memcpy(span.host + cursor, ptr, n);
+                    else std::memcpy(ptr, span.host + cursor, n);
+                } else {
+                    auto& w = ws[span.dev];
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(span.dev));
+                    if (upload) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(span.device + cursor, ptr, n, cudaMemcpyHostToDevice, w.stream));
+                    } else {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ptr, span.device + cursor, n, cudaMemcpyDeviceToHost, w.stream));
+                    }
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                }
+                count -= n;
+                ptr += n;
+                total += n;
+                cursor += n;
+                if (cursor == span.bytes) { ++index; cursor = 0; }
+            }
+            return count == 0;
+        };
+    }
+
     // Dual-GPU synchronization & staging
     PinnedBuf<float> h_stage_res;
     bool p2p_ok = false;
@@ -1951,6 +2071,8 @@ struct GlimmerEngine::Impl {
 
         // Host-RAM DFlash-2 selector & CPU FFN load options.
         GlimmerLoadOptions load_opts{};
+        load_opts.keep_file_identity = !opts.checkpoint_dir.empty() && opts.gpus >= 1 &&
+            opts.parallel_slots == 1 && opts.checkpoint_bytes > 0 && opts.checkpoint_count > 0;
         if (opts.host_selector == 1) {
             load_opts.host_selector = selector_bf16_ok;
         } else if (opts.host_selector == 0) {
@@ -2915,7 +3037,94 @@ struct GlimmerEngine::Impl {
 
         // 12b. Ada sm_89 init-time solo CUDA Graph pre-capture (zero first-request capture tax!).
         prewarm_solo_graphs_ada();
+        if (!opts.checkpoint_dir.empty()) {
+            if (load_opts.keep_file_identity && !paged_batch_active && !model.target_file_identity.empty() &&
+                (!model.df_cfg.enabled || !model.draft_file_identity.empty())) {
+                checkpoint_identity = numerical_checkpoint_identity();
+                checkpoint_dir = std::filesystem::path(std::u8string(opts.checkpoint_dir.begin(), opts.checkpoint_dir.end())) / "strata-muse-v1";
+                checkpoint_bytes = opts.checkpoint_bytes;
+                checkpoint_count = opts.checkpoint_count;
+                rt_info.semantic_checkpoints = !checkpoint_identity.empty() &&
+                    checkpoint_identity.size() <= checkpoint::kMaxIdentity;
+            }
+            if (rt_info.semantic_checkpoints) {
+                std::fprintf(stderr, "[glimmer] semantic checkpoints enabled for CUDA solo text (%d files, %.0f MiB); images bypass disk\n",
+                             checkpoint_count, static_cast<double>(checkpoint_bytes) / (1024.0 * 1024.0));
+            } else {
+                std::fprintf(stderr, "[glimmer] semantic checkpoints disabled: need CUDA solo slots, nonzero limits and identifiable GGUFs/executable/runtime\n");
+            }
+        }
         volta_table_guard.active = false;
+    }
+
+    std::string numerical_checkpoint_identity() const {
+        checkpoint::NumericalIdentity id;
+        const auto executable = checkpoint::executable_identity();
+        int driver = 0, runtime = 0;
+        if (executable.empty() || cudaDriverGetVersion(&driver) != cudaSuccess ||
+            cudaRuntimeGetVersion(&runtime) != cudaSuccess) return {};
+        id.string("strata-muse-cuda-2");
+        id.string(executable);
+        id.string(model.target_file_identity);
+        id.string(model.draft_file_identity);
+        id.string(rt_info.arch_class);
+        id.string(rt_info.global_kv_name);
+        id.string(rt_info.swa_kv_name);
+        id.environment([](const char* name) { return std::getenv(name); });
+        // Effective numerical paths, not requested CLI/autotuning inputs.
+        id.effective_prefill(kMaxChunk, use_fast_exp2, flags.sm86_int8_prefill);
+        id.numbers(driver, runtime, cublasLtGetVersion(), max_ctx, target_sw_win,
+            target_swa_alloc_cap, target_swa_ring_cap, draft_sw_win, draft_kv_alloc_cap,
+            draft_kv_ring_cap, model.num_gpus, model.split_layer, model.draft_device,
+            model.selector_on_host, use_kv_split, kv_splits_t1,
+            kv_splits_t16, disable_tc16, use_q4k_group_repack, use_kvq_tc_split,
+            use_batch_sync_consolidate, volta_pack_q4k, volta_tiles70, volta_target_blocks,
+            volta_tiles70_warps, use_fp8_prefill, use_sm86_fast_prefill,
+            use_nvfp4_prefill, use_suffix, use_ze_spec, draft_offer_k, tc16_bm_mode,
+            enable_kv_flash_fp32, enable_sm61_dp4a, kv_resident_layers, tap_pinned,
+            elastic, use_bitplane_head, can_gpu_embed(), prof_ops, prof_rounds,
+            flags.fuse_q8_epi, flags.pf_q8tile, strata::glimmer::pdl::is_enabled(),
+            condloop::available(), cond_loop_tried, cond_loop.ready(), cpu_ffn_detect_simd(),
+            host_ffn_pool ? host_ffn_pool->num_workers() : 0);
+        // Same broad arch class can have different GPU kernels and reduction
+        // dimensions. Include the device UUID, properties and library mode.
+        for (int d = 0; d < model.num_gpus; ++d) {
+            const auto& w = ws[d];
+            cudaDeviceProp prop{};
+            int blas_version = 0;
+            cublasMath_t math_mode{};
+            if (cudaGetDeviceProperties(&prop, d) != cudaSuccess ||
+                cublasGetVersion(w.cublas, &blas_version) != CUBLAS_STATUS_SUCCESS ||
+                cublasGetMathMode(w.cublas, &math_mode) != CUBLAS_STATUS_SUCCESS) return {};
+            id.string(prop.name);
+            id.string(std::string(prop.uuid.bytes, sizeof(prop.uuid.bytes)));
+            id.numbers(w.sm_major, w.sm_minor, w.sm_count, w.is_uma, prop.totalGlobalMem,
+                blas_version, math_mode, w.tile_deq_pool_bytes, w.tile_deq_panel_bytes,
+                w.volta_prefill70_ok, w.volta_split70_ok, w.volta_tables_init, w.has_hybrid_ffn);
+        }
+        // Capture every actual target/draft matrix representation; free VRAM
+        // may change automatic lossless repack even for identical options.
+        // Values are small enums/booleans (one byte each, not raw pointers).
+        std::string layout;
+        auto matrix = [&](const GpuMatrix& m) {
+            for (const int v : {m.repack_mode, m.packed ? 1 : 0, m.tiles_kind, m.sm86_tiled_kind,
+                                m.nvfp4_prepacked ? 1 : 0, m.d_repack ? 1 : 0})
+                layout.push_back(static_cast<char>(v));
+        };
+        for (int l = 0; l < model.cfg.n_layers; ++l) {
+            const auto& w = model.layers[l];
+            layout.push_back(static_cast<char>(model.cfg.sw_pattern[l]));
+            layout.push_back(static_cast<char>(w.host_ffn.n_cpu_groups));
+            for (const auto* m : {&w.wq, &w.wk, &w.wv, &w.wkv, &w.wgate, &w.wo,
+                                  &w.wffn_gate, &w.wffn_up, &w.wffn_down}) matrix(*m);
+        }
+        for (const auto& w : model.df_layers)
+            for (const auto* m : {&w.wq, &w.wk, &w.wv, &w.wo, &w.wffn_gate, &w.wffn_up,
+                                  &w.wffn_down, &w.attn_conv_proj, &w.ffn_conv_proj}) matrix(*m);
+        for (const auto* m : {&model.output_weight, &model.output_weight_draft, &model.df_fc,
+                              &model.df_sel_hidden, &model.df_sel_pred, &model.df_sel_succ}) matrix(*m);
+        id.string(layout);
+        return std::move(id.bytes);
     }
 
     ~Impl() {
@@ -3288,6 +3497,13 @@ struct GlimmerEngine::Impl {
             repacked_entries.erase(repacked_entries.begin() + i);
         }
         if (evicted > 0) {
+            // A live prefix may mix pre/post-eviction arithmetic. Do not
+            // publish or import persistent snapshots under either identity
+            // after this dynamic path change. Ordinary live reuse is unchanged.
+            if (rt_info.semantic_checkpoints) {
+                rt_info.semantic_checkpoints = false;
+                std::fprintf(stderr, "[glimmer] semantic checkpoint disk I/O disabled for this process after numerical layout change\n");
+            }
             rt_info.vram_bytes[dev] = model.vram_bytes[dev] + ws[dev].alloc_bytes;
             std::fprintf(stderr, "[glimmer] iq_repack evicted %d shadow matrices (%.1f MiB freed on dev %d for KV growth)\n",
                          evicted, static_cast<double>(freed) / (1024.0 * 1024.0), dev);
@@ -8382,6 +8598,18 @@ std::vector<int32_t> GlimmerEngine::generate(
     int pos0_override,
     const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
     const std::vector<int32_t>* penalty_prompt_override) {
+    return generate_semantic(prompt_ids, max_tokens, opts, reuse_prefix, stats, on_delta,
+                             pos0_override, on_prefill, penalty_prompt_override, nullptr, {});
+}
+
+std::vector<int32_t> GlimmerEngine::generate_semantic(
+    const std::vector<int32_t>& prompt_ids, int max_tokens,
+    const SampleOptions& opts, bool reuse_prefix,
+    RunStats& stats, const std::function<bool(const std::vector<int32_t>&)>& on_delta,
+    int pos0_override,
+    const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
+    const std::vector<int32_t>* penalty_prompt_override,
+    const std::vector<int>* marks, const std::function<bool()>& checkpoint_poll) {
 
     const double t_start = now_sec();
     const auto& cfg = impl_->model.cfg;
@@ -8434,6 +8662,120 @@ std::vector<int32_t> GlimmerEngine::generate(
             if (earliest_df < df_floor) cached = 0;
         }
     }
+    const double t_disk0 = now_sec();
+    std::unique_ptr<checkpoint::Store> disk;
+    std::vector<int> capture_at;
+    std::vector<std::string> protect;
+    bool disk_cancel = false;
+    const auto disk_poll = [&]() {
+        disk_cancel = checkpoint_poll && !checkpoint_poll();
+        return !disk_cancel;
+    };
+    if (marks && reuse_prefix && pos0_override < 0 && impl_->rt_info.semantic_checkpoints) {
+        try {
+            disk = std::make_unique<checkpoint::Store>(impl_->checkpoint_dir, impl_->checkpoint_bytes,
+                                                        static_cast<size_t>(impl_->checkpoint_count));
+            if (!disk->ok()) {
+                std::fprintf(stderr, "[glimmer] semantic checkpoint store unavailable (path, quota or busy); using live KV/prefill\n");
+                disk.reset();
+            }
+            if (disk) {
+                const auto& identity = impl_->checkpoint_identity;
+                for (const auto& entry : disk->candidates(identity, prompt_ids, 0)) {
+                    if (entry.depth <= cached || !disk_poll()) break;
+                    const auto spans = impl_->checkpoint_spans(entry.depth);
+                    auto transfer = impl_->checkpoint_transfer(spans, true);
+                    bool dirty = false;
+                    const bool restored = disk->restore(entry, identity, prompt_ids.data(),
+                        impl_->checkpoint_payload(spans),
+                        [&](uint64_t off, uint8_t* ptr, size_t n) {
+                            if (!dirty) {
+                                impl_->sync_checkpoint_streams();
+                                impl_->invalidate_cache();
+                                cached = 0;
+                                dirty = true;
+                            }
+                            return transfer(off, ptr, n);
+                        }, disk_poll);
+                    if (restored) {
+                        impl_->cached_prompt.assign(prompt_ids.begin(), prompt_ids.begin() + entry.depth);
+                        impl_->kv_valid_end = cached = entry.depth;
+                        impl_->target_swa_oldest = impl_->checkpoint_swa_begin(cached);
+                        impl_->draft_kv_oldest = impl_->checkpoint_draft_begin(cached);
+                        impl_->draft_kv_valid_from = impl_->draft_kv_oldest;
+                        impl_->kv_corrupted = false;
+                        if (!marks->empty()) disk->touched(entry);
+                        std::fprintf(stderr, "[glimmer] semantic checkpoint restored %d tokens (%llu bytes)\n",
+                                     cached, static_cast<unsigned long long>(entry.bytes));
+                        break;
+                    }
+                    if (disk_cancel) break;
+                    std::fprintf(stderr, "[glimmer] semantic checkpoint %d rejected; safe prefix fallback\n", entry.depth);
+                    disk->forget(entry);
+                }
+                // Reserve bytes/count in semantic priority (P/L/S/F1/F2).
+                // Materialize the chosen points in increasing prefill order.
+                uint64_t reserved = 0;
+                for (const int depth : *marks) {
+                    if (depth <= 0 || depth >= n_prompt || capture_at.size() >= checkpoint::kMaxMarks ||
+                        std::find(capture_at.begin(), capture_at.end(), depth) != capture_at.end()) continue;
+                    if (capture_at.size() == static_cast<size_t>(impl_->checkpoint_count)) break;
+                    const uint64_t size = impl_->checkpoint_payload(impl_->checkpoint_spans(depth)) +
+                        identity.size() + sizeof(int32_t) * static_cast<uint64_t>(depth) + 5 * sizeof(uint64_t);
+                    if (size > impl_->checkpoint_bytes - reserved) continue;
+                    reserved += size;
+                    capture_at.push_back(depth);
+                }
+                std::sort(capture_at.begin(), capture_at.end());
+            }
+        } catch (const CudaError&) {
+            throw; // a device failure can't be safely repaired by file fallback
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[glimmer] semantic checkpoint lookup disabled for this request: %s\n", e.what());
+            disk.reset();
+            capture_at.clear();
+        }
+    }
+    if (disk_cancel) {
+        stats = {};
+        stats.prompt_tokens = n_prompt;
+        return {};
+    }
+    const auto capture = [&](int depth) {
+        if (!disk || !impl_->rt_info.semantic_checkpoints || !disk_poll()) return;
+        try {
+            const auto& identity = impl_->checkpoint_identity;
+            const auto name = checkpoint::name_for(identity, prompt_ids.data(), depth);
+            if (disk->has(name)) {
+                protect.push_back(name);
+                return;
+            }
+            if (!impl_->checkpoint_can_capture(depth)) return; // already evicted or untapped
+            const auto spans = impl_->checkpoint_spans(depth);
+            impl_->sync_checkpoint_streams();
+            if (disk->save(identity, prompt_ids.data(), depth, impl_->checkpoint_payload(spans), protect,
+                           impl_->checkpoint_transfer(spans, false), disk_poll)) {
+                protect.push_back(name);
+                std::fprintf(stderr, "[glimmer] semantic checkpoint saved %d tokens\n", depth);
+            } else if (!disk_cancel) {
+                std::fprintf(stderr, "[glimmer] semantic checkpoint skipped %d tokens (quota or I/O)\n", depth);
+            }
+        } catch (const CudaError&) {
+            throw;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[glimmer] semantic checkpoint skipped %d tokens: %s\n", depth, e.what());
+        }
+    };
+    // Finish old marks out of the still-live ring without shortening a
+    // healthy append. A missed old boundary does not justify replaying all.
+    size_t next_mark = 0;
+    while (next_mark < capture_at.size() && capture_at[next_mark] <= cached) capture(capture_at[next_mark++]);
+    if (disk_cancel) {
+        stats = {};
+        stats.prompt_tokens = n_prompt;
+        return {};
+    }
+    const double disk_lookup_s = marks ? now_sec() - t_disk0 : 0.0;
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -8469,10 +8811,13 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
     bool prefill_argmax_ready = false;
     int32_t prefill_argmax_tok = 0;
-    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
-        const int chunk = std::min(chunk_cap, n_prompt - off);
+    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt;) {
+        int chunk = std::min(chunk_cap, n_prompt - off);
+        if (next_mark < capture_at.size()) chunk = std::min(chunk, capture_at[next_mark] - off);
         const bool is_last = (off + chunk == n_prompt);
-        const bool need_taps = use_dflash && (pos + chunk > tap_start_pos);
+        const bool mark_taps = disk && next_mark < capture_at.size() &&
+            pos + chunk > impl_->checkpoint_draft_begin(capture_at[next_mark]);
+        const bool need_taps = use_dflash && (pos + chunk > tap_start_pos || mark_taps);
         if (use_dflash && !need_taps) {
             impl_->draft_kv_valid_from = std::max(
                 impl_->draft_kv_valid_from, static_cast<int64_t>(pos) + chunk);
@@ -8495,6 +8840,15 @@ std::vector<int32_t> GlimmerEngine::generate(
         prof_pp_target_s += (tp1 - tp0);
         prof_pp_taps_s += (tp2 - tp1);
         pos += chunk;
+        off += chunk;
+        if (next_mark < capture_at.size() && off == capture_at[next_mark]) {
+            capture(capture_at[next_mark++]);
+            if (disk_cancel) {
+                stats.pp_s = now_sec() - t_setup_done + disk_lookup_s;
+                stats.wall_s = now_sec() - t_start;
+                return {};
+            }
+        }
         if (on_prefill) {
             const int td = impl_->model.num_gpus - 1;
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
@@ -8514,8 +8868,8 @@ std::vector<int32_t> GlimmerEngine::generate(
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
             }
             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
-            if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
-                stats.pp_s = now_sec() - t_setup_done;
+            if (!on_prefill(off, n_prompt, elapsed_ms)) {
+                stats.pp_s = now_sec() - t_setup_done + disk_lookup_s;
                 stats.wall_s = now_sec() - t_start;
                 return {};
             }
@@ -8555,8 +8909,9 @@ std::vector<int32_t> GlimmerEngine::generate(
     }
     if (pen_on) pen_hist.push_back(tok);
 
+    disk.reset();
     const double t_pp_done = now_sec();
-    stats.pp_s = t_pp_done - t_setup_done;
+    stats.pp_s = t_pp_done - t_setup_done + disk_lookup_s;
     if (prof) {
         std::fprintf(stderr, "[PROFILE] pp_target=%.2fms pp_taps=%.2fms pp_total=%.2fms\n",
                      prof_pp_target_s * 1000.0, prof_pp_taps_s * 1000.0, stats.pp_s * 1000.0);

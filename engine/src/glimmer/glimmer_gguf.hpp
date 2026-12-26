@@ -326,6 +326,33 @@ public:
 #endif
     }
 
+    // Identity of the opened shard, including replacement/in-place write detection.
+    // Avoid re-reading many gigabytes of weights to enable a local cache.
+    std::string file_identity() const {
+#ifdef _WIN32
+        BY_HANDLE_FILE_INFORMATION stat{};
+        FILE_BASIC_INFO basic{};
+        if (!GetFileInformationByHandle(file_, &stat) ||
+            !GetFileInformationByHandleEx(file_, FileBasicInfo, &basic, sizeof(basic))) return {};
+        return std::to_string(stat.dwVolumeSerialNumber) + ":" +
+            std::to_string(stat.nFileIndexHigh) + ":" + std::to_string(stat.nFileIndexLow) + ":" +
+            std::to_string(size_) + ":" + std::to_string(basic.LastWriteTime.QuadPart) + ":" +
+            std::to_string(basic.ChangeTime.QuadPart);
+#else
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) return {};
+#if defined(__APPLE__)
+        const auto mtime = st.st_mtimespec, ctime = st.st_ctimespec;
+#else
+        const auto mtime = st.st_mtim, ctime = st.st_ctim;
+#endif
+        return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" +
+            std::to_string(size_) + ":" + std::to_string(mtime.tv_sec) + ":" +
+            std::to_string(mtime.tv_nsec) + ":" + std::to_string(ctime.tv_sec) + ":" +
+            std::to_string(ctime.tv_nsec);
+#endif
+    }
+
     const uint8_t* data() const noexcept { return data_; }
     uint64_t size() const noexcept { return size_; }
     bool is_mapped() const noexcept { return mapped_; }
@@ -505,6 +532,7 @@ public:
     uint32_t version() const noexcept { return version_; }
     uint64_t data_start() const noexcept { return data_start_; }
     uint64_t file_size() const noexcept { return file_.size(); }
+    std::string file_identity() const { return file_.file_identity(); }
     const std::map<std::string, GgufMetaValue>& meta() const noexcept { return meta_; }
     const std::vector<GgufTensorInfo>& tensors() const noexcept { return tensors_; }
     bool is_mapped() const noexcept { return file_.is_mapped(); }
@@ -698,6 +726,16 @@ public:
             r.shards_.push_back(std::move(sh));
         }
         return r;
+    }
+
+    std::string file_identity() const {
+        std::string result;
+        for (const auto& shard : shards_) {
+            const auto one = shard->file_identity();
+            if (one.empty()) return {};
+            result += one + ";";
+        }
+        return result;
     }
 
     size_t shard_count() const noexcept { return shards_.size(); }

@@ -340,7 +340,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 muse_checkpoints=%d\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -348,7 +348,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
-                engine.has_mmproj() ? 1 : 0);
+                engine.has_mmproj() ? 1 : 0,
+                ri.semantic_checkpoints ? 1 : 0);
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
@@ -792,9 +793,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 prep_ms = req_elapsed_ms();
             }
             bool emitted_resume = false;
-            engine.generate(gen_ids, r.max_new, to_sample_options(r.smp),
-                r.images.empty() && r.cache_prompt, stats,
-                [&](const std::vector<int32_t>& delta) -> bool {
+            const auto delta_callback = [&](const std::vector<int32_t>& delta) -> bool {
                     if (control()) return false;
                     if (!emitted_resume && stats.cached_tokens > 0) {
                         std::printf("RESUME %d\n", stats.cached_tokens);
@@ -809,8 +808,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     }
                     std::fflush(stdout);
                     return !control();
-                }, gen_pos0,
-                [&](int done, int total, double /*elapsed_ms*/) -> bool {
+                };
+            const auto prefill_callback = [&](int done, int total, double /*elapsed_ms*/) -> bool {
                     if (control()) return false;
                     if (!emitted_resume && stats.cached_tokens > 0) {
                         std::printf("RESUME %d\n", stats.cached_tokens);
@@ -818,7 +817,33 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     }
                     emit_pp_line(prior_pp_done + done, prior_pp_done + total, stats.cached_tokens);
                     return !control();
-                }, pen_prompt_ptr);
+                };
+            const auto sampling = to_sample_options(r.smp);
+            const bool reuse = r.images.empty() && r.cache_prompt;
+#ifdef STRATA_GLIMMER_CUDA_CHECKPOINTS
+            if (r.semantic_cache && ri.semantic_checkpoints && reuse && gen_pos0 < 0) {
+                auto last_beat = std::chrono::steady_clock::now();
+                engine.generate_semantic(gen_ids, r.max_new, sampling, reuse, stats,
+                    delta_callback, gen_pos0, prefill_callback, pen_prompt_ptr, &r.checkpoint_marks,
+                    [&]() {
+                        if (control()) return false;
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - last_beat >= std::chrono::seconds(2)) {
+                            std::printf("CKPTIO\n");
+                            std::fflush(stdout);
+                            last_beat = now;
+                        }
+                        return true;
+                    });
+            } else
+#endif
+            {
+                if (r.semantic_cache && r.cache_prompt) {
+                    std::fprintf(stderr, "[glimmer] semantic checkpoint bypassed: unsupported backend, slots, image or explicit pos0\n");
+                }
+                engine.generate(gen_ids, r.max_new, sampling, reuse, stats,
+                    delta_callback, gen_pos0, prefill_callback, pen_prompt_ptr);
+            }
 
             if (!cancelled) img_inv_guard.disarm();
 
@@ -1344,6 +1369,7 @@ void print_usage() {
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
+              << "                 [--muse-checkpoint-dir DIR] [--muse-checkpoint-mib N] [--muse-checkpoint-count N] (CUDA solo text)\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1410,6 +1436,21 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
+            } else if (a == "--muse-checkpoint-dir" && i + 1 < argc) {
+                opts.checkpoint_dir = argv[++i];
+            } else if (a == "--muse-checkpoint-mib" && i + 1 < argc) {
+                uint64_t n = 0;
+                if (!parse_strict_u64(argv[++i], n) || n > (uint64_t{1} << 22)) {
+                    std::cerr << "--muse-checkpoint-mib must be an integer in 0..4194304\n";
+                    return 2;
+                }
+                opts.checkpoint_bytes = n << 20;
+            } else if (a == "--muse-checkpoint-count" && i + 1 < argc) {
+                if (!parse_strict_int(argv[++i], opts.checkpoint_count) ||
+                    opts.checkpoint_count < 0 || opts.checkpoint_count > 1024) {
+                    std::cerr << "--muse-checkpoint-count must be an integer in 0..1024\n";
+                    return 2;
+                }
             } else if (a == "--gpus" && i + 1 < argc) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {
@@ -1565,6 +1606,11 @@ int main(int argc, char** argv) {
             }
         }
 
+#ifndef STRATA_GLIMMER_CUDA_CHECKPOINTS
+        if (!opts.checkpoint_dir.empty()) {
+            std::fprintf(stderr, "[glimmer] semantic checkpoints need the native CUDA backend; disabled\n");
+        }
+#endif
         GlimmerEngine engine(opts);
         for (int d = 0; d < opts.gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",

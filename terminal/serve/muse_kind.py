@@ -84,7 +84,68 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         args = strip_vision_flags(args)
     # #10827: strip --prompt-cache-spread from saved configs (strata-glimmer rejects it as an unknown flag in --serve mode).
     args = [a for a in args if a != "--prompt-cache-spread"]
+    cache = cfg.get("muse_checkpoints")
+    if cache is not None:
+        if not isinstance(cache, dict) or set(cache) - {"directory", "max_mib", "max_files"}:
+            raise ValueError("muse_checkpoints: expected directory, optional max_mib and max_files")
+        directory = cache.get("directory")
+        if not isinstance(directory, str) or not directory.strip() or "\0" in directory:
+            raise ValueError("muse_checkpoints.directory must be a nonempty path")
+        extra = ["--muse-checkpoint-dir", directory]
+        for field, opt, limit in (("max_mib", "--muse-checkpoint-mib", 1 << 22),
+                                  ("max_files", "--muse-checkpoint-count", 1024)):
+            if field in cache:
+                val = cache[field]
+                if type(val) is not int or not 0 <= val <= limit:
+                    raise ValueError(f"muse_checkpoints.{field} must be an integer in 0..{limit}")
+                extra += [opt, str(val)]
+        # Explicit engine arguments take precedence over the config block.
+        args = [v for i in range(0, len(extra), 2)
+                if extra[i] not in args for v in extra[i:i + 2]] + args
     return args
+
+
+def semantic_capable(engine) -> bool:
+    return (getattr(engine, "muse_engine", False) is True and not getattr(engine, "batch", 0)
+            and str((getattr(engine, "info", None) or {}).get("muse_checkpoints")) == "1")
+
+
+def semantic_marks(service, messages, tools, kwargs, ids):
+    """Match the Poly Qwen milestone policy: prompt tail, L (latest completed
+    assistant), S (leading instructions), then current/preceding fifth-turn
+    milestones F1/F2 in retention priority, not token order."""
+    from os import environ
+    from serve.frontend import _text_of, continuation_of
+
+    if len(ids) < 2:
+        return ()
+    root = 0
+    for message in messages:
+        if message.get("role") not in ("system", "developer"):
+            break
+        root += 1
+    assistants = [
+        i for i, m in enumerate(messages)
+        if m.get("role") == "assistant"
+        and not (i == len(messages) - 1 and continuation_of(messages))
+        and (i == len(messages) - 1 or environ.get("STRATA_KEEP_EMPTY_TURNS") == "1"
+             or _text_of(m.get("content")).strip() or m.get("content_blocks") or m.get("tool_calls"))
+    ]
+    n = len(assistants)
+    pivot = n - n % 5
+    counts = ([assistants[-1] + 1] if n else []) + ([root] if root else [])
+    if pivot:
+        counts.append(assistants[pivot - 1] + 1)
+        if pivot > 5 and n % 5 < 3:
+            counts.append(assistants[pivot - 6] + 1)
+    depths = [len(ids) - 1]  # prefill a final token after restore to regenerate logits
+    for count in dict.fromkeys(counts):
+        if count < len(messages):
+            at = service.resolve_prefix({"messages": count}, messages, tools, kwargs, ids,
+                                        exact=True).get("tokens")
+            if at and at not in depths:
+                depths.append(at)
+    return tuple(depths)
 
 
 def model_path(cfg: dict) -> Path | None:

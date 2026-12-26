@@ -145,6 +145,7 @@ struct HostEmbedding {
 };
 
 struct GlimmerLoadOptions {
+    bool keep_file_identity = false;
     bool host_selector = false;     // keep DFlash-2 pred/succ tables in pinned host RAM
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
@@ -186,6 +187,8 @@ inline void convert_to_f32(uint32_t qtype, const uint8_t* src, float* dst, int64
 
 class GlimmerModelData {
 public:
+    std::string target_file_identity;
+    std::string draft_file_identity;
     GlimmerConfig cfg;
     DFlashConfig df_cfg;
     HostEmbedding tok_embd;
@@ -700,6 +703,7 @@ public:
         num_gpus = gpus;
 
         auto gm = GgufReader::open(target_gguf);
+        if (opts.keep_file_identity) target_file_identity = gm.file_identity();
         const std::string arch = gm.get_str("general.architecture");
         if (arch != "muse-glimmer") {
             throw std::runtime_error("Expected GGUF general.architecture='muse-glimmer'");
@@ -824,7 +828,7 @@ public:
                 output_weight_draft.owns_mem = false;
             }
             load_draft(draft_gguf, chosen_draft_dev, opts.host_selector, max_pack_elems,
-                       opts.pack_q4k_sm70, opts.tiles70_sm70);
+                       opts.pack_q4k_sm70, opts.tiles70_sm70, opts.keep_file_identity);
         }
     }
 
@@ -863,8 +867,10 @@ public:
     }
 
     void load_draft(const std::string& path, int dev, bool host_selector = false,
-                    size_t max_pack_elems = 0, bool pack_q4k_on = true, bool tiles70_on = true) {
+                    size_t max_pack_elems = 0, bool pack_q4k_on = true, bool tiles70_on = true,
+                    bool keep_file_identity = false) {
         auto dm = GgufReader::open(path);
+        if (keep_file_identity) draft_file_identity = dm.file_identity();
         const std::string arch = dm.get_str("general.architecture");
         if (arch != "dflash") {
             throw std::runtime_error("Expected draft GGUF general.architecture='dflash'");

@@ -87,6 +87,9 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+    std::string checkpoint_dir;           // Opt-in semantic checkpoints for CUDA solo text
+    uint64_t checkpoint_bytes = uint64_t{32} << 30;
+    int checkpoint_count = 32;
 };
 
 struct BatchSlotStep {
@@ -113,6 +116,7 @@ struct EngineRuntimeInfo {
     bool suffix_enabled = false;
     bool fp8_prefill_active = false;
     bool paged_batch_active = false;
+    bool semantic_checkpoints = false;
     size_t vram_bytes[2] = {0, 0};
     size_t host_ffn_bytes = 0;
 };
@@ -165,6 +169,18 @@ public:
                                   int pos0_override = -1,
                                   const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill = nullptr,
                                   const std::vector<int32_t>* penalty_prompt_override = nullptr);
+
+    // CUDA solo text only, negotiated by INFO muse_checkpoints=1. Marks
+    // are exact prefix depths, strictly below prompt length. A null pointer
+    // means don't touch disk; empty means restore-only (one-shot request).
+    std::vector<int32_t> generate_semantic(const std::vector<int32_t>& prompt_ids, int max_tokens,
+                                  const SampleOptions& opts, bool reuse_prefix, RunStats& stats,
+                                  const std::function<bool(const std::vector<int32_t>&)>& on_delta,
+                                  int pos0_override,
+                                  const std::function<bool(int, int, double)>& on_prefill,
+                                  const std::vector<int32_t>* penalty_prompt_override,
+                                  const std::vector<int>* marks,
+                                  const std::function<bool()>& checkpoint_poll);
 
     // Golden-36 teacher-forcing evaluator matching engine/tests/ling32/golden_compare.py exact binary contract:
     // Feeds prompt_ids, then cont_ids[0..tf_count-1] one decode step at a time, recording top_k sorted token IDs,

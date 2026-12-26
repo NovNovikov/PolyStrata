@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 // engine/src/glimmer/glimmer_protocol.hpp - Pure host wire protocol helpers for Muse-Glimmer:
 // DONE/PP formatting, image placeholder checks, strict scalar/command parsers, single-pass
 // percent-decoding, <|patch|> segment planning, CLI option arity, and BatchSlotScheduler.
@@ -205,6 +206,8 @@ struct GenCommand {
     WireSampleOptions smp;
     bool ignore_eos = false;
     bool cache_prompt = true;
+    bool semantic_cache = false;
+    std::vector<int> checkpoint_marks;
     std::vector<std::string> images;
     std::vector<int32_t> ids;
 };
@@ -296,6 +299,23 @@ inline bool parse_gen_command(const std::string& line, GenCommand& r, std::strin
             r.ignore_eos = (v == "1");
         } else if (k == "cache_prompt") {
             r.cache_prompt = (v != "0");
+        } else if (k == "mck") {
+            if (r.semantic_cache) { err = "duplicate mck"; return false; }
+            r.semantic_cache = true;
+            if (v != "read") {
+                std::vector<int32_t> marks;
+                if (!parse_strict_csv_ids(v, marks, err) || marks.size() > 5u || marks.empty()) {
+                    err = "mck expects read or up to five distinct positive depths (priority order)";
+                    return false;
+                }
+                for (const int depth : marks) {
+                    if (depth < 1 || std::find(r.checkpoint_marks.begin(), r.checkpoint_marks.end(), depth) != r.checkpoint_marks.end()) {
+                        err = "mck depths must be distinct and positive";
+                        return false;
+                    }
+                    r.checkpoint_marks.push_back(depth);
+                }
+            }
         } else if (k == "pos0") {
             if (!parse_strict_int(v, r.pos0_override) || r.pos0_override < 0) {
                 err = "invalid pos0";
@@ -317,6 +337,11 @@ inline bool parse_gen_command(const std::string& line, GenCommand& r, std::strin
     }
     if (!parse_strict_csv_ids(f.back(), r.ids, err)) {
         err = "GEN: " + err;
+        return false;
+    }
+    if (std::any_of(r.checkpoint_marks.begin(), r.checkpoint_marks.end(),
+                    [&](int depth) { return static_cast<size_t>(depth) >= r.ids.size(); })) {
+        err = "mck depth must leave the last prompt token to compute logits";
         return false;
     }
     if (r.smp.pen_from >= 0 && static_cast<std::size_t>(r.smp.pen_from) > r.ids.size()) {
@@ -514,6 +539,7 @@ inline int cli_option_arity(const std::string& a) noexcept {
         a == "--mmproj" || a == "--mmproj-ram" || a == "--image-cache-mib" ||
         a == "--image-cache-dir" || a == "--image-cache-disk-mib" ||
         a == "--image-cache-disk-days" || a == "--vision-mode" || a == "--kv-spill-dir" ||
+        a == "--muse-checkpoint-dir" || a == "--muse-checkpoint-mib" || a == "--muse-checkpoint-count" ||
         a == "--gpus" || a == "--gpu" || a == "--capacity" || a == "--ctx" ||
         a == "--max-context" || a == "--split-layer" || a == "--kv" || a == "--kv-swa" ||
         a == "--elastic" || a == "--kv-init" || a == "--parallel" || a == "--batch" ||
