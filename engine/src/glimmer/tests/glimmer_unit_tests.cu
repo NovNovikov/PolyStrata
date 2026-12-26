@@ -465,6 +465,16 @@ struct TempDir {
     }
 };
 
+// Rank-one synthetic factors, independent CPU merged reference.
+static float synth_lora_a(int i) { return float(i%7-3)*0.012f; }
+static float synth_lora_b(int o) { return float(o%11-5)*0.025f; }
+static std::vector<uint8_t> synth_lora_factor(int n,bool a) {
+    std::vector<float> vals(n);
+    for(int i=0;i<n;++i) vals[i]=a?synth_lora_a(i):synth_lora_b(i);
+    std::vector<uint8_t> raw(vals.size()*4);
+    std::memcpy(raw.data(),vals.data(),raw.size());
+    return raw;
+}
 struct SynthTargetSpec {
     int n_layers = 4;
     int n_embd = 256;
@@ -480,6 +490,8 @@ struct SynthTargetSpec {
     bool rank3_embd = false;
     bool rank4_unit_embd = false;
     bool include_pattern = true;
+    bool lora_f32 = false;
+    bool lora_merged = false;
     uint64_t seed = 0x12345678ULL;
 };
 
@@ -531,6 +543,19 @@ static void write_synthetic_target_gguf(const std::filesystem::path& path, const
     const auto one_d = make_vec_bytes_f32(s.head_dim, 1.0f);
     const int q_dim = s.n_head * s.head_dim;
     const int kv_dim = s.n_kv * s.head_dim;
+    auto matrix = [&](uint32_t t,int in,int out,float scale) {
+        auto bytes=make_matrix_bytes(t,in,out,rng,scale);
+        if(s.lora_merged) {
+            CHECK_EQ(t,0u,"merged oracle must use float32 base");
+            for(int o=0;o<out;++o)for(int i=0;i<in;++i) {
+                size_t offset=(size_t(o)*in+i)*4;
+                float v;std::memcpy(&v,bytes.data()+offset,4);
+                v+=synth_lora_a(i)*synth_lora_b(o);
+                std::memcpy(bytes.data()+offset,&v,4);
+            }
+        }
+        return bytes;
+    };
 
     for (int l = 0; l < s.n_layers; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
@@ -542,25 +567,25 @@ static void write_synthetic_target_gguf(const std::filesystem::path& path, const
         gw.add_tensor(p + "attn_k_norm.weight", {static_cast<uint64_t>(s.head_dim)}, 0, one_d);
 
         gw.add_tensor(p + "attn_q.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(q_dim)},
-                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, q_dim, rng, 0.08f));
+                      s.mat_type, matrix(s.mat_type, s.n_embd, q_dim, 0.08f));
         gw.add_tensor(p + "attn_k.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(kv_dim)},
-                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, kv_dim, rng, 0.08f));
+                      s.mat_type, matrix(s.mat_type, s.n_embd, kv_dim, 0.08f));
         gw.add_tensor(p + "attn_v.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(kv_dim)},
-                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, kv_dim, rng, 0.08f));
+                      s.mat_type, matrix(s.mat_type, s.n_embd, kv_dim, 0.08f));
         gw.add_tensor(p + "attn_gate.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(q_dim)},
-                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, q_dim, rng, 0.08f));
+                      s.mat_type, matrix(s.mat_type, s.n_embd, q_dim, 0.08f));
         gw.add_tensor(p + "attn_output.weight", {static_cast<uint64_t>(q_dim), static_cast<uint64_t>(s.n_embd)},
-                      s.mat_type, make_matrix_bytes(s.mat_type, q_dim, s.n_embd, rng, 0.06f));
+                      s.mat_type, matrix(s.mat_type, q_dim, s.n_embd, 0.06f));
         gw.add_tensor(p + "ffn_gate.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(s.n_ff)},
-                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, s.n_ff, rng, 0.08f));
+                      s.mat_type, matrix(s.mat_type, s.n_embd, s.n_ff, 0.08f));
         gw.add_tensor(p + "ffn_up.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(s.n_ff)},
-                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_embd, s.n_ff, rng, 0.08f));
+                      s.mat_type, matrix(s.mat_type, s.n_embd, s.n_ff, 0.08f));
         gw.add_tensor(p + "ffn_down.weight", {static_cast<uint64_t>(s.n_ff), static_cast<uint64_t>(s.n_embd)},
-                      s.mat_type, make_matrix_bytes(s.mat_type, s.n_ff, s.n_embd, rng, 0.06f));
+                      s.mat_type, matrix(s.mat_type, s.n_ff, s.n_embd, 0.06f));
     }
     gw.add_tensor("output_norm.weight", {static_cast<uint64_t>(s.n_embd)}, 0, one_h);
     gw.add_tensor("output.weight", {static_cast<uint64_t>(s.n_embd), static_cast<uint64_t>(s.vocab)},
-                  1, make_matrix_bytes(1, s.n_embd, s.vocab, rng, 0.15f));
+                  s.lora_f32?0:1, matrix(s.lora_f32?0:1,s.n_embd,s.vocab,0.15f));
     gw.write_to(path);
 }
 
@@ -4766,6 +4791,83 @@ static void test_sm86_tiled_kernels(const cudaDeviceProp& prop) {
 
 } // namespace
 
+static void test_muse_lora_runtime(const TempDir& tmp) {
+    SynthTargetSpec spec; spec.mat_type=0; spec.lora_f32=true;
+    const auto base=tmp.path/"lora-base.gguf", merged=tmp.path/"lora-merged.gguf", adapter=tmp.path/"lora.gguf";
+    write_synthetic_target_gguf(base,spec);
+    spec.lora_merged=true;
+    write_synthetic_target_gguf(merged,spec);
+    GgufWriter gw;
+    gw.add_str("general.architecture","muse-glimmer");
+    gw.add_str("general.type","adapter");gw.add_str("adapter.type","lora");
+    gw.add_f32("adapter.lora.alpha",1.0f);
+    auto pair=[&](const std::string& n,int i,int o) {
+        gw.add_tensor(n+".lora_a",{uint64_t(i),1},0,synth_lora_factor(i,true));
+        gw.add_tensor(n+".lora_b",{1,uint64_t(o)},0,synth_lora_factor(o,false));
+    };
+    for(int l=0;l<spec.n_layers;++l) {
+        auto p="blk."+std::to_string(l)+".";
+        const int H=spec.n_embd,Q=spec.n_head*spec.head_dim,K=spec.n_kv*spec.head_dim,I=spec.n_ff;
+        pair(p+"attn_q.weight",H,Q);pair(p+"attn_k.weight",H,K);pair(p+"attn_v.weight",H,K);
+        pair(p+"attn_gate.weight",H,Q);pair(p+"attn_output.weight",Q,H);
+        pair(p+"ffn_gate.weight",H,I);pair(p+"ffn_up.weight",H,I);pair(p+"ffn_down.weight",I,H);
+    }
+    pair("output.weight",spec.n_embd,spec.vocab);gw.write_to(adapter);
+    GlimmerEngineOptions opts;opts.target_gguf=base.string();opts.max_context=256;
+    opts.cpu_ffn_groups=0;opts.prefill_chunk=64;opts.kv_mode=KvMode::Fp16;opts.swa_kv_mode=KvMode::Fp16;
+    opts.suffix_mode=0;
+    std::vector<int32_t> prompt(40),cont(5,7);
+    for(size_t i=0;i<prompt.size();++i)prompt[i]=(int(i)*7+3)%250;
+    auto logits=[&](GlimmerEngine& e) {
+        std::vector<int32_t> ids;std::vector<float> vals,lse;
+        CHECK_TRUE(e.eval_teacher_forced(prompt,cont,int(cont.size()),spec.vocab,ids,vals,lse),"LoRA teacher forcing");
+        std::vector<float> ordered(vals.size());
+        for(size_t i=0;i<vals.size();++i)ordered[(i/spec.vocab)*spec.vocab+ids[i]]=vals[i];
+        return ordered;
+    };
+    std::vector<float> stock,oracle,zero;
+    {GlimmerEngine engine(opts);stock=logits(engine);}
+    auto z=opts;z.lora_files={{adapter.string(),0.0f}};
+    {GlimmerEngine engine(z);zero=logits(engine);}
+    CHECK_TRUE(stock==zero,"zero-scale LoRA must be bit-identical");
+    auto m=opts;m.target_gguf=merged.string();
+    {GlimmerEngine engine(m);oracle=logits(engine);}
+    opts.lora_files={{adapter.string(),1.0f}};
+    std::vector<float> adapted;
+    {
+        GlimmerEngine engine(opts);
+        adapted=logits(engine);
+        // Unadapted and zero-scale instances must never see this owner's
+        // global donor tables; a second concurrent nonzero owner is refused.
+        { GlimmerEngine base_engine(z); CHECK_TRUE(stock==logits(base_engine),"zero scale contaminated by live LoRA"); }
+        auto no=opts;no.lora_files.clear();
+        { GlimmerEngine base_engine(no); CHECK_TRUE(stock==logits(base_engine),"unadapted engine contaminated by live LoRA"); }
+        bool rejected=false;
+        try { GlimmerEngine duplicate(opts); } catch(const std::exception&) {rejected=true;}
+        CHECK_TRUE(rejected,"two concurrent LoRA owners must not silently share tables");
+        CHECK_TRUE(adapted==logits(engine),"rejected second owner corrupted first LoRA");
+    }
+    CHECK_TRUE(!strata::kernels::lora().loaded,"teardown retained global LoRA state");
+    {
+        auto half=opts;half.lora_files[0].second=0.5f;
+        GlimmerEngine engine(half);
+        auto other=logits(engine);
+        CHECK_TRUE(other!=adapted,"sequential new scale retained old adapter");
+    }
+    {
+        GlimmerEngine engine(opts);
+        CHECK_TRUE(adapted==logits(engine),"reloading same adapter gave stale new state");
+    }
+    float maxerr=0,delta=0;
+    for(size_t i=0;i<oracle.size();++i) {
+        maxerr=std::max(maxerr,std::abs(oracle[i]-adapted[i]));
+        delta=std::max(delta,std::abs(stock[i]-adapted[i]));
+    }
+    CHECK_TRUE(delta>1e-4f,"LoRA test did not alter model");
+    CHECK_TRUE(maxerr<0.03f,"runtime LoRA diverged from CPU-merged F32 logits");
+    std::printf("[glimmer_lora] merged-reference max error %.7f, base delta %.7f\n",maxerr,delta);
+}
+
 int main(int argc, char** argv) {
     std::string filter;
     for (int i = 1; i < argc; ++i) {
@@ -4818,6 +4920,7 @@ int main(int argc, char** argv) {
         run_if("test_kvq_tc_split_s1_parity", [&]() { test_kvq_tc_split_s1_parity(prop); });
         run_if("test_batch_sync_consolidate_parity", [&]() { test_batch_sync_consolidate_parity(); });
         run_if("test_sm86_tiled_kernels", [&]() { test_sm86_tiled_kernels(prop); });
+        run_if("test_muse_lora_runtime", [&]() { test_muse_lora_runtime(tmp); });
 
         if (!filter.empty() && ran == 0) {
             std::fprintf(stderr, "[glimmer_unit_tests] no tests matched --filter '%s'\n", filter.c_str());

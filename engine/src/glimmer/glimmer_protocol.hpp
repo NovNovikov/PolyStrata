@@ -207,6 +207,7 @@ struct GenCommand {
     WireSampleOptions smp;
     bool ignore_eos = false;
     bool cache_prompt = true;
+    bool lora_enabled = true;
     bool semantic_cache = false;
     std::vector<int> checkpoint_marks;
     std::vector<std::string> images;
@@ -317,6 +318,9 @@ inline bool parse_gen_command(const std::string& line, GenCommand& r, std::strin
                     r.checkpoint_marks.push_back(depth);
                 }
             }
+        } else if (k == "lora") {
+            if (v != "0" && v != "1") { err="invalid lora flag"; return false; }
+            r.lora_enabled=v=="1";
         } else if (k == "pos0") {
             if (!parse_strict_int(v, r.pos0_override) || r.pos0_override < 0) {
                 err = "invalid pos0";
@@ -591,6 +595,7 @@ inline bool expand_patch_plan(const PatchPlan& plan, const std::vector<int>& row
 inline int cli_option_arity(const std::string& a) noexcept {
     if (a == "--export-tokenizer") return 2;
     if (a == "--info" || a == "--model" || a == "--native" || a == "--draft" ||
+        a == "--lora" || a == "--lora-scaled" || a == "--lora-scale" ||
         a == "--mmproj" || a == "--mmproj-ram" || a == "--image-cache-mib" ||
         a == "--image-cache-dir" || a == "--image-cache-disk-mib" ||
         a == "--image-cache-disk-days" || a == "--vision-mode" || a == "--kv-spill-dir" ||

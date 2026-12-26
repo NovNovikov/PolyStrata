@@ -19,6 +19,7 @@
 #define GLIMMER_VERSION "local"
 #endif
 #include "glimmer_checkpoint.hpp"
+#include "glimmer_lora.hpp"
 #include "glimmer_cpu_ffn.hpp"
 #include "glimmer_cpu_selector.hpp"
 #include "glimmer_dp4a_pp.cuh"
@@ -1513,6 +1514,26 @@ struct GlimmerEngine::Impl {
     std::filesystem::path checkpoint_dir;
     std::string checkpoint_identity;
     std::string checkpoint_projector_identity;
+    std::string lora_identity;
+    uint64_t lora_bytes = 0;
+    // The CUDA donor holds tables globally. An exclusive, exception-safe
+    // lease prevents two live adapted engines sharing those tables, and
+    // releases them on explicit teardown or a failed engine constructor.
+    struct LoraLease {
+        muse_lora::AtomicOwner owner;
+        bool active = false;
+        void acquire(const std::vector<strata::kernels::LoraLayerHost>& layers) {
+            if (!owner.acquire())
+                throw std::runtime_error("Muse supports one live nonzero LoRA engine per process");
+            std::string err;
+            if (!strata::kernels::lora_upload(layers,err)) {
+                owner.release();
+                throw std::runtime_error("Muse LoRA: "+err);
+            }
+            active=true;
+        }
+        ~LoraLease() { if(active) strata::kernels::lora_unload(); }
+    } lora_lease;
     uint64_t checkpoint_bytes = 0;
     int checkpoint_count = 0;
 
@@ -1909,6 +1930,8 @@ struct GlimmerEngine::Impl {
         if (opts.gpus != 1 && opts.gpus != 2) {
             throw std::runtime_error("strata-glimmer supports --gpus 1 or 2");
         }
+        if (!opts.lora_files.empty() && (opts.gpus != 1 || !opts.kv_spill_dir.empty()))
+            throw std::runtime_error("Muse LoRA requires --gpus 1 and no legacy --kv-spill-dir (use semantic checkpoints instead)");
         if (parallel_slots > 1 && opts.gpus > 1) {
             throw std::runtime_error("Multi-request continuous batching (--parallel > 1) requires --gpus 1");
         }
@@ -2004,6 +2027,16 @@ struct GlimmerEngine::Impl {
 
         bool selector_bf16_ok = false;
         prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
+        muse_lora::Adapter adapter;
+        if (!opts.lora_files.empty()) {
+            adapter = muse_lora::load(GgufReader::open(opts.target_gguf,false),opts.lora_files);
+            preq.allow_bitplane_head = !adapter.covers(adapter.layers.size()-1);
+            // Reserve tables and a bounded 512-token scratch tile before planning,
+            // not after allocating weights and KV. The donor uses <=33 split planes.
+            const uint64_t scratch = uint64_t(33)*512*adapter.rank_max*sizeof(float);
+            preq.head_and_norms_bytes += adapter.bytes + scratch;
+            preq.total_active_bytes += adapter.bytes + scratch;
+        }
         const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
         kv_resident_layers = std::clamp(plan.kv_resident_layers, 0, kGlimmerGlobalLayers);
 
@@ -2092,6 +2125,21 @@ struct GlimmerEngine::Impl {
             }
         }
 
+        for (int l=0; l<kGlimmerLayers; ++l)
+            if (adapter.ffn(l) && load_opts.cpu_ffn_groups[l] > 0)
+                throw std::runtime_error("Muse LoRA FFN targets require GPU-resident FFN on layer "+std::to_string(l)+
+                                         "; lower context or choose --cpu-ffn 0 if VRAM permits");
+        if (adapter.sites) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            lora_lease.acquire(adapter.layers);
+            lora_bytes = strata::kernels::lora_device_bytes(adapter.layers);
+        }
+        lora_identity = std::move(adapter.identity);
+        rt_info.lora_files = adapter.count;
+        if (adapter.count)
+            std::fprintf(stderr,"[glimmer] loaded %d GGUF LoRA adapter(s), %d nonzero projection sites, %.1f MiB GPU tables\n",
+                         adapter.count,adapter.sites,double(lora_bytes)/(1024.0*1024.0));
+        adapter.layers.clear();
         const int split_override = (opts.split_layer > 0)
                                        ? opts.split_layer
                                        : ((opts.gpus == 2) ? plan.split_layer : 0);
@@ -2658,7 +2706,7 @@ struct GlimmerEngine::Impl {
                 size_t free_b = 0, total_b = 0;
                 GLIMMER_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
                 if (vram_cap_override_bytes > 0) {
-                    const uint64_t used_so_far = model.vram_bytes[d] + w.alloc_bytes;
+                    const uint64_t used_so_far = model.vram_bytes[d] + w.alloc_bytes + lora_bytes;
                     const uint64_t sim_free = (vram_cap_override_bytes > used_so_far)
                                                   ? (vram_cap_override_bytes - used_so_far)
                                                   : 0ull;
@@ -2670,7 +2718,7 @@ struct GlimmerEngine::Impl {
                 uint64_t reserve_b = std::min<uint64_t>(
                     plan.vram_safety_reserve_bytes,
                     (free_b > 256ull * kMiB) ? (free_b - 256ull * kMiB) : 0ull);
-                if (plan.enable_bitplane_head &&
+                if (plan.enable_bitplane_head && !lora_covers(muse_lora::head(cfg.n_layers)) &&
                     model.output_weight.d_ptr != nullptr &&
                     bphead::available(w.sm_major, w.sm_minor) &&
                     bphead::supports_qtype(model.output_weight.qtype) &&
@@ -2906,7 +2954,7 @@ struct GlimmerEngine::Impl {
         // 10b. Universal exact 2-stage bit-plane LM head (built after weights + KV + draft so headroom is exact).
         {
             const int lm_dev = model.num_gpus - 1;
-            if (plan.enable_bitplane_head &&
+            if (plan.enable_bitplane_head && !lora_covers(muse_lora::head(cfg.n_layers)) &&
                 model.output_weight.d_ptr != nullptr &&
                 !model.output_weight.packed &&
                 bphead::available(ws[lm_dev].sm_major, ws[lm_dev].sm_minor) &&
@@ -2947,7 +2995,7 @@ struct GlimmerEngine::Impl {
         rt_info.paged_batch_active = paged_batch_active;
         rt_info.host_ffn_bytes = host_ffn_bytes;
         for (int d = 0; d < model.num_gpus; ++d) {
-            rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
+            rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes + lora_bytes;
         }
         std::fprintf(stderr,
                      "[glimmer] ready: arch=%s kv_global=%s(res=%d/%d,host_mib=%.1f) kv_swa=%s ctx=%d parallel=%d chunk=%d swa_ring=%d "
@@ -3082,6 +3130,7 @@ struct GlimmerEngine::Impl {
         id.string(executable);
         id.string(model.target_file_identity);
         id.string(model.draft_file_identity);
+        id.string(lora_identity);
         id.string(rt_info.arch_class);
         id.string(rt_info.global_kv_name);
         id.string(rt_info.swa_kv_name);
@@ -3483,7 +3532,7 @@ struct GlimmerEngine::Impl {
         }
         repacked_entries.clear();
         for (int d = 0; d < model.num_gpus; ++d) {
-            rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
+            rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes + lora_bytes;
         }
         cudaSetDevice(0);
     }
@@ -3519,7 +3568,7 @@ struct GlimmerEngine::Impl {
                 rt_info.semantic_checkpoints = false;
                 std::fprintf(stderr, "[glimmer] semantic checkpoint disk I/O disabled for this process after numerical layout change\n");
             }
-            rt_info.vram_bytes[dev] = model.vram_bytes[dev] + ws[dev].alloc_bytes;
+            rt_info.vram_bytes[dev] = model.vram_bytes[dev] + ws[dev].alloc_bytes + lora_bytes;
             std::fprintf(stderr, "[glimmer] iq_repack evicted %d shadow matrices (%.1f MiB freed on dev %d for KV growth)\n",
                          evicted, static_cast<double>(freed) / (1024.0 * 1024.0), dev);
             cudaSetDevice(0);
@@ -4559,9 +4608,51 @@ struct GlimmerEngine::Impl {
 
     // ---- Shared FFN Layer Helper (Hybrid CPU+GPU Overlap, Fused T=1..3 SwiGLU, TC16, and Prefill) ----
 
+    bool lora_covers(size_t slot) const {
+        return lora_lease.active && strata::kernels::lora().covers(int64_t(slot));
+    }
+    void lora_delta(DeviceWorkspace& w,size_t slot,const float* x,int in,float* y,int out,int T) {
+        if (!lora_covers(slot)) return;
+        // The Qwen donor kernel is capture-safe for <=64 tokens; eager
+        // prefill is bounded to 512 rows to constrain its split scratch.
+        for(int i=0;i<T;i+=512)
+            strata::kernels::lora_apply(int64_t(slot),x+size_t(i)*in,in,
+                std::min(T-i,512),y+size_t(i)*out,out,w.stream);
+    }
+    void lora_qkvg(DeviceWorkspace& w,int l,int T,float* k,float* v,int stride,bool kv_only) {
+        if (!lora_lease.active) return;
+        const int H=model.cfg.n_embd, q=model.cfg.n_head*model.cfg.head_dim;
+        const auto site=[&](muse_lora::Site s) { return muse_lora::slot(l,s); };
+        if (!kv_only) {
+            lora_delta(w,site(muse_lora::Q),w.x_norm,H,w.q,q,T);
+            lora_delta(w,site(muse_lora::Gate),w.x_norm,H,w.attn_gate,q,T);
+        }
+        lora_delta(w,site(muse_lora::K),w.x_norm,H,k,stride,T);
+        lora_delta(w,site(muse_lora::V),w.x_norm,H,v,stride,T);
+    }
+
     void run_gpu_ffn_slice(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                            int T, int ff_dim, bool is_batched_decode) {
         const int H = model.cfg.n_embd;
+        const auto gate=muse_lora::slot(l,muse_lora::FfnGate);
+        const auto up=muse_lora::slot(l,muse_lora::FfnUp);
+        const auto down=muse_lora::slot(l,muse_lora::FfnDown);
+        if (lora_covers(gate)||lora_covers(up)||lora_covers(down)) {
+            // Fused SwiGLU paths don't expose unquantized gate/up and the
+            // activated down input. Keep the existing per-matrix quant kernels,
+            // but materialize both factors before the nonlinearity.
+            prof_op_cat=3;
+            project(w,lw.wffn_gate,w.x_norm,w.ffn_g,T,w.q8_1_valid,is_batched_decode);
+            project(w,lw.wffn_up,w.x_norm,w.ffn_u,T,true,is_batched_decode);
+            lora_delta(w,gate,w.x_norm,H,w.ffn_g,ff_dim,T);
+            lora_delta(w,up,w.x_norm,H,w.ffn_u,ff_dim,T);
+            kernels::k_swiglu_inplace<<<(((T*ff_dim+3)>>2)+255)/256,256,0,w.stream>>>(w.ffn_g,w.ffn_u,T*ff_dim);
+            prof_op_cat=4;
+            project(w,lw.wffn_down,w.ffn_act,w.branch,T,false,is_batched_decode);
+            lora_delta(w,down,w.ffn_act,ff_dim,w.branch,H,T);
+            prof_op_cat=-1;
+            return;
+        }
         const bool prepacked_gu = (T >= 1 && T <= 3 &&
                                    lw.wffn_gate.nvfp4_prepacked && lw.wffn_up.nvfp4_prepacked);
         if (prepacked_gu && w.ffn_q8_1 != nullptr &&
@@ -5754,7 +5845,7 @@ struct GlimmerEngine::Impl {
 
         // Universal exact 2-stage bit-plane greedy argmax (100.000% identical to softcapped argmax since
         // tanh(x * scale / cap) * cap is strictly increasing for scale > 0).
-        if (use_bitplane_head && cfg.logit_scale > 0.0f &&
+        if (use_bitplane_head && !lora_covers(muse_lora::head(cfg.n_layers)) && cfg.logit_scale > 0.0f &&
             (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax)) {
             int32_t* out_ids = is_batched_decode ? w.d_batch_argmax : w.argmax_ids;
             const void* q8_ptr = ((all_rows || T == 1) && w.q8_1_valid) ? w.q8_1 : nullptr;
@@ -5779,6 +5870,7 @@ struct GlimmerEngine::Impl {
         const bool reuse_lm_q8 = (all_rows || T == 1) && w.q8_1_valid;
         prof_op_cat = 5;
         project(w, model.output_weight, logit_x, w.logits, logit_rows, reuse_lm_q8, is_batched_decode);
+        lora_delta(w,muse_lora::head(cfg.n_layers),logit_x,H,w.logits,cfg.vocab_size,logit_rows);
         prof_op_cat = -1;
 
         if (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax) {
@@ -5799,7 +5891,7 @@ struct GlimmerEngine::Impl {
         const bool all_rows = (logit_mode == LogitMode::AllRaw || logit_mode == LogitMode::AllGreedyArgmax);
         if (!all_rows && T > 1) return false;
         const int logit_rows = all_rows ? T : 1;
-        if (use_bitplane_head && model.cfg.logit_scale > 0.0f &&
+        if (use_bitplane_head && !lora_covers(muse_lora::head(model.cfg.n_layers)) && model.cfg.logit_scale > 0.0f &&
             (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax)) {
             return (logit_rows <= bphead::kMaxT) && ((model.cfg.n_embd & 31) == 0);
         }
@@ -5896,6 +5988,7 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wk, w.x_norm, w.k, T, reuse_in_q8);
                     project(w, lw.wv, w.x_norm, w.v, T, true);
                 }
+                lora_qkvg(w,l,T,w.k,kv_stacked?w.k+kv_dim:w.v,kv_stacked?2*kv_dim:kv_dim,true);
                 write_solo_kv_only(w, l, lw, T, use_rope, kv_cap, lkv, lfmt, kv_stacked);
                 break;
             }
@@ -6099,9 +6192,10 @@ struct GlimmerEngine::Impl {
 
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
+            lora_qkvg(w,l,T,w.k,kv_stacked?w.k+kv_dim:w.v,kv_stacked?2*kv_dim:kv_dim,false);
             run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale);
 
-            const bool fuse_q8_epi = flags.fuse_q8_epi;
+            const bool fuse_q8_epi = flags.fuse_q8_epi && !lora_covers(muse_lora::slot(l,muse_lora::O));
             const bool can_fuse_wo_nvfp4 = fuse_q8_epi && ((q_dim & 31) == 0) &&
                                            will_use_nvfp4_lt(w, lw.wo, T, false);
             const bool can_fuse_wo = !can_fuse_wo_nvfp4 && fuse_q8_epi && ((q_dim & 31) == 0) &&
@@ -6135,6 +6229,7 @@ struct GlimmerEngine::Impl {
 
             prof_op_cat = 2;
             project(w, lw.wo, w.attn_out, w.branch, T, reuse_wo);
+            lora_delta(w,muse_lora::slot(l,muse_lora::O),w.attn_out,q_dim,w.branch,H,T);
 
             // Post-attention norm (post_norm_eps = 1e-8f) + FFN pre-norm (rms_eps = 1e-5f) + fused Q8_1!
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, T, false);
@@ -6407,7 +6502,7 @@ struct GlimmerEngine::Impl {
             const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
             if (now > prev) {
                 w.alloc_bytes += (now - prev);
-                rt_info.vram_bytes[d] = model.vram_bytes[d] + w.alloc_bytes;
+                rt_info.vram_bytes[d] = model.vram_bytes[d] + w.alloc_bytes + lora_bytes;
                 grew_dev[d] = true;
             }
             if (!ok) {
@@ -6714,7 +6809,7 @@ struct GlimmerEngine::Impl {
             if (!w.df_ids) {
                 w.df_ids = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
                 w.df_accept = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
-                rt_info.vram_bytes[td] = model.vram_bytes[td] + w.alloc_bytes;
+                rt_info.vram_bytes[td] = model.vram_bytes[td] + w.alloc_bytes + lora_bytes;
             }
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_ids, h_draft_ids,
                                                static_cast<size_t>(count) * sizeof(int32_t),
@@ -7110,11 +7205,12 @@ struct GlimmerEngine::Impl {
         // else full LM head projection + fused logit epilogue topk16.
         const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) &&
                                  !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
-        if (!(use_bitplane_head && model.draft_device == (model.num_gpus - 1) &&
+        if (!(use_bitplane_head && !lora_covers(muse_lora::head(cfg.n_layers)) && model.draft_device == (model.num_gpus - 1) &&
               bp_head.draft_topk16_fast(w.df_norm, reuse_lm_q8 ? w.q8_1 : nullptr, 15,
                                         dc.logit_scale, dc.logit_softcap,
                                         w.df_cands, w.df_cand_cnt, w.stream))) {
             project(w, model.output_weight_draft, w.df_norm, w.logits, 15, reuse_lm_q8);
+            lora_delta(w,muse_lora::head(cfg.n_layers),w.df_norm,H,w.logits,cfg.vocab_size,15);
             kernels::launch_logits_epilogue_topk16(
                 w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
                 15, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
@@ -7348,7 +7444,7 @@ struct GlimmerEngine::Impl {
 
             if (last_layer && !compute_logits && !is_tap_layer) {
                 const bool reuse_in_q8 = w.q8_1_valid;
-                const float* kv_buf = w.k;
+                float* kv_buf = w.k;
                 if (kv_stacked) {
                     project(w, lw.wkv, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode);
                 } else {
@@ -7358,6 +7454,7 @@ struct GlimmerEngine::Impl {
                                            256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                     kv_buf = w.attn_out;
                 }
+                lora_qkvg(w,l,B,kv_buf,kv_buf+kv_dim,2*kv_dim,true);
                 kernels::launch_qk_norm_rope_kv_stacked_paged(
                     lfmt, nullptr, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                     ck, cv, d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
@@ -7368,7 +7465,7 @@ struct GlimmerEngine::Impl {
 
             // Q, K+V, Gate projections.
             const bool reuse_in_q8 = w.q8_1_valid;
-            const float* kv_buf = w.k;
+            float* kv_buf = w.k;
             if (allow_tc16(w) && B >= 4 && B <= 64 &&
                 lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
                 ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
@@ -7512,6 +7609,7 @@ struct GlimmerEngine::Impl {
                 kv_buf = w.attn_out;
             }
 
+            lora_qkvg(w,l,B,kv_buf,kv_buf+kv_dim,2*kv_dim,false);
             // QK-norm + RoPE + paged/per-slot-ring KV write.
             kernels::launch_qk_norm_rope_kv_stacked_paged(
                 lfmt, w.q, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
@@ -7551,6 +7649,7 @@ struct GlimmerEngine::Impl {
 
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
             project(w, lw.wo, w.attn_out, w.branch, B, false, is_batched_decode);
+            lora_delta(w,muse_lora::slot(l,muse_lora::O),w.attn_out,cfg.n_head*cfg.head_dim,w.branch,H,B);
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, B, is_batched_decode);
             if (ffn_in_q8) {
                 kernels::launch_residual_rmsnorm_q8_1(
@@ -8293,7 +8392,7 @@ const GlimmerConfig& GlimmerEngine::config() const { return impl_->model.cfg; }
 const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->model.df_cfg; }
 const EngineRuntimeInfo& GlimmerEngine::runtime_info() const { return impl_->rt_info; }
 size_t GlimmerEngine::device_bytes(int dev) const {
-    return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes;
+    return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes + impl_->lora_bytes;
 }
 int GlimmerEngine::batch_slots() const { return impl_->parallel_slots; }
 bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }

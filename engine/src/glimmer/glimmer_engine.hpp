@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace strata::glimmer {
 
@@ -88,6 +89,7 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+    std::vector<std::pair<std::string,float>> lora_files; // startup-only GGUF adapters
     std::string checkpoint_dir;            // Opt-in semantic checkpoints for CUDA solo
     uint64_t checkpoint_bytes = uint64_t{32} << 30;
     int checkpoint_count = 32;
@@ -117,6 +119,7 @@ struct EngineRuntimeInfo {
     bool suffix_enabled = false;
     bool fp8_prefill_active = false;
     bool paged_batch_active = false;
+    int lora_files = 0;
     bool semantic_checkpoints = false;
     bool semantic_vision_checkpoints = false;
     size_t vram_bytes[2] = {0, 0};

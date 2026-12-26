@@ -76,9 +76,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     """The arguments of a Muse Glimmer start: the config's and the options the person set by hand over them, and nothing else."""
     from strata_control import user_args
     args = list(cfg["args"])
-    mine = user_args.capture(cfg)
+    mine = user_args.capture(cfg, ordered_lora=True)
     if mine:
-        args = user_args.merge(args, mine)
+        args = user_args.merge(args, mine, ordered_lora=True)
     if cfg.get("ui_vision_enabled") is False:
         from serve.server_parts.http_api import strip_vision_flags
         args = strip_vision_flags(args)
@@ -172,6 +172,9 @@ def refuse(engine, req: dict) -> None:
         raise ValueError(REFUSED["logprobs"])
     if req.get("logit_bias"):
         raise ValueError(REFUSED["logit_bias"])
+    if req.get("lora") is False and str((getattr(engine, "info", None) or {}).get("lora", 0)) not in ("0", "", "None"):
+        raise ValueError("Muse LoRA adapters are fixed at startup; restart without --lora to disable")
+
 
 
 def end_ids(tokenizer) -> set[int]:

@@ -415,6 +415,7 @@ else()
     glimmer_engine.cu
     nc_kquant_kernels.cu
     glimmer_vision_cuda.cu
+    "${_glimmer_engine_root}/src/kernels/cuda/lora.cu"
     ${_glimmer_volta_srcs}
   )
 endif()
@@ -489,6 +490,7 @@ set_target_properties(strata-glimmer PROPERTIES
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   add_executable(glimmer_unit_tests
     tests/glimmer_unit_tests.cu
+    "${_glimmer_engine_root}/src/kernels/cuda/lora.cu"
     glimmer_vision.cpp
     glimmer_vision_cuda.cu
     nc_kquant_kernels.cu
@@ -532,4 +534,12 @@ if(STRATA_BUILD_TESTS)
     strata_utf8_manifest(glimmer_checkpoint_test)
   endif()
   add_test(NAME glimmer_checkpoint_test COMMAND glimmer_checkpoint_test)
+  add_executable(glimmer_lora_host_test tests/glimmer_lora_host_test.cpp)
+  target_include_directories(glimmer_lora_host_test PRIVATE ${_glimmer_includes})
+  target_compile_features(glimmer_lora_host_test PRIVATE cxx_std_20)
+  target_link_libraries(glimmer_lora_host_test PRIVATE Threads::Threads)
+  if(COMMAND strata_utf8_manifest)
+    strata_utf8_manifest(glimmer_lora_host_test)
+  endif()
+  add_test(NAME glimmer_lora_host_test COMMAND glimmer_lora_host_test)
 endif()

@@ -87,6 +87,12 @@ const Lora& lora();
 bool lora_upload(const std::vector<LoraLayerHost>& slots, std::string& err);
 bool lora_upload(const std::vector<LoraLayerHost>& slots, int64_t n_layers, std::string& err);
 
+/// Release an exclusively owned, startup-only CUDA adapter after its engine
+/// has destroyed all captured graphs. Existing Qwen process-lifetime callers
+/// do not use this. No concurrent lora_apply or lora_upload is permitted.
+void lora_unload() noexcept;
+
+
 /// A slot whose B is `src`'s rows `rows` (A the same): the MTP draft head, which reads a subset of output.weight's rows,
 /// gets the head's adapter on the same rows.  No-op (true) when `src` is not covered.  Before any graph that applies
 /// `dst` is captured; again with the same rows is a no-op.

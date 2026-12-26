@@ -26,6 +26,7 @@ from strata_control import tune_knobs, user_args
 
 CALIBRATED_KEY = "calibrated"
 EXPLICIT_KEY = "launch_set"
+MUSE_LORA_CLEAR_KEY = "muse_lora_cleared" # remembered manual suppression of the installed stack
 DERIVED_KEY = "args_derived"       # "args" as the launch wrote them: a difference found next time is a hand edit
 
 
@@ -52,16 +53,43 @@ def _calibration_fits(rec: Any, cfg: Mapping[str, Any]) -> bool:
             and bool(rec.get("images")) == ("--vision" in args))
 
 
-def _hand_edits(prev: Mapping[str, Any] | None) -> list[str]:
+def _hand_edits(prev: Mapping[str, Any] | None, ordered_lora: bool = False) -> list[str]:
     """The person's options in the previous launch config: its ``user_args`` and the changes made to its ``args`` since the launch wrote
     them; the flags that launch was given on its command line are not the person's standing choice. A config from before ``args_derived``
     has nothing to compare with, so only its explicit ``user_args`` count (none: they come from the installed config anyway)."""
     if not isinstance(prev, Mapping) or not isinstance(prev.get(DERIVED_KEY), list):
         return []
-    mine = user_args.capture({"args": prev.get("args"), user_args.USER_KEY: prev.get(user_args.USER_KEY),
-                              user_args.WRITTEN_KEY: prev.get(user_args.WRITTEN_KEY)})
+    source = {"args": prev.get("args"), user_args.USER_KEY: prev.get(user_args.USER_KEY),
+              user_args.WRITTEN_KEY: prev.get(user_args.WRITTEN_KEY)}
+    if ordered_lora and not isinstance(source[user_args.WRITTEN_KEY], list):
+        source[user_args.WRITTEN_KEY] = prev.get(DERIVED_KEY)
+    mine = user_args.capture(source, ordered_lora=ordered_lora)
     given = {str(f) for f in prev.get(EXPLICIT_KEY) or []}
+    if ordered_lora and given & user_args.MUSE_LORA_FLAGS:
+        given.update(user_args.MUSE_LORA_FLAGS)
     return user_args.flat([g for g in user_args.groups(mine) if user_args.flag_of(g) not in given])
+
+
+def _lora_stack(argv: Any) -> list[str]:
+    return user_args.flat([g for g in user_args.groups(argv)
+                           if user_args.flag_of(g) in user_args.MUSE_LORA_FLAGS])
+
+
+def _without_lora(argv: Any) -> list[str]:
+    return user_args.flat([g for g in user_args.groups(argv)
+                           if user_args.flag_of(g) not in user_args.MUSE_LORA_FLAGS])
+
+
+def _validate_lora_stack(argv: Any) -> None:
+    seen = False
+    for g in user_args.groups(_lora_stack(argv)):
+        if len(g) != 2:
+            raise ValueError(f"{g[0]} requires one value")
+        if g[0] == "--lora-scale" and not seen:
+            raise ValueError("--lora-scale requires a preceding adapter in the same stack")
+        if g[0] != "--lora-scale":
+            seen = True
+
 
 
 def _put(mine: list[str], flag: str, value: Any, bool_flags: frozenset[str]) -> list[str]:
@@ -89,13 +117,48 @@ def layer(cfg: dict, explicit: Mapping[str, Any] | None = None, prev: Mapping[st
     if rec:
         args = tune_knobs.apply_to_argv(args, {k: v for k, v in rec["settings"].items()})
         cfg[CALIBRATED_KEY] = rec
-    # 2. the person's standing options: the installed config's, then the previous launch's hand edits (the newer wins)
-    mine = user_args.merge(user_args.flat(user_args.groups(cfg.get(user_args.USER_KEY))), _hand_edits(prev))
-    # 1. this command line
-    for flag, value in explicit.items():
+    # 2. standing options, then previous hand edits. For Muse the three
+    # LoRA flags are one ordered setting, not individually replaceable knobs.
+    ordered_lora = user_args.is_muse_lora_config(cfg)
+    installed = user_args.flat(user_args.groups(cfg.get(user_args.USER_KEY)))
+    prev_edits = _hand_edits(prev, ordered_lora)
+    if ordered_lora:
+        installed_stack = _lora_stack(user_args.capture(cfg, ordered_lora=True))
+        installed = _without_lora(installed) + installed_stack
+        before = (prev or {}).get(user_args.WRITTEN_KEY)
+        if not isinstance(before, list):
+            before = (prev or {}).get(DERIVED_KEY)
+        manual_clear = bool(_lora_stack(before)) and not _lora_stack((prev or {}).get("args"))
+        remembered_clear = (prev or {}).get(MUSE_LORA_CLEAR_KEY)
+        clear = manual_clear or (isinstance(remembered_clear, list) and remembered_clear == installed_stack
+                                 and not _lora_stack(prev_edits))
+        if clear:
+            installed = _without_lora(installed)
+            prev_edits = _without_lora(prev_edits)
+            args = _without_lora(args)
+            cfg[MUSE_LORA_CLEAR_KEY] = installed_stack
+        else:
+            cfg.pop(MUSE_LORA_CLEAR_KEY, None)
+    mine = user_args.merge(installed, prev_edits, ordered_lora=ordered_lora)
+    # 1. this command line: any explicit Muse LoRA flag replaces the whole
+    # stack, including an explicit off. A scale with no adapter fails closed.
+    engine_explicit = explicit
+    if ordered_lora and user_args.MUSE_LORA_FLAGS & explicit.keys():
+        args = _without_lora(args)
+        mine = _without_lora(mine)
+        lora_explicit = []
+        for flag, value in explicit.items():
+            if flag in user_args.MUSE_LORA_FLAGS and value is not None and value is not False:
+                lora_explicit += [flag, *user_args.value_tokens(flag, value)]
+        _validate_lora_stack(lora_explicit)
+        mine += lora_explicit
+        engine_explicit = {k:v for k,v in explicit.items() if k not in user_args.MUSE_LORA_FLAGS}
+    for flag, value in engine_explicit.items():
         mine = _put(mine, flag, value, bool_flags)
-    args = tune_knobs.apply_to_argv(args, explicit, bool_flags) if explicit else args
-    cfg["args"] = user_args.merge(args, mine)
+    args = tune_knobs.apply_to_argv(args, engine_explicit, bool_flags) if engine_explicit else args
+    cfg["args"] = user_args.merge(args, mine, ordered_lora=ordered_lora)
+    if ordered_lora:
+        _validate_lora_stack(cfg["args"])
     if mine:
         cfg[user_args.USER_KEY] = mine
     else:

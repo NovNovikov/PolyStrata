@@ -35,6 +35,23 @@ USER_KEPT_FLAGS = frozenset({"--control-vector", "--control-vector-scaled", "--c
 #: entries, never as one ``4,44``, and removed with all of their values (#3504)
 MULTI_VALUE_FLAGS = {"--control-vector-layer-range": 2, "--loop-cd-think-ids": 2}
 
+# Muse adapters are an ordered stack. --lora-scale is positional, unlike
+# ordinary setting flags. Keep the entire sequence as one logical setting
+# across capture/rebuild; scope this explicitly to Muse configs.
+MUSE_LORA_FLAGS = frozenset({"--lora", "--lora-scaled", "--lora-scale"})
+_MUSE_LORA_STACK = "--@muse-lora-stack"
+
+
+def is_muse_lora_config(cfg: dict) -> bool:
+    from serve.muse_kind import is_muse
+    return is_muse(cfg)
+
+
+def _key(group: list[str], ordered_lora: bool) -> str:
+    flag = flag_of(group)
+    return _MUSE_LORA_STACK if ordered_lora and flag in MUSE_LORA_FLAGS else flag
+
+
 
 def value_tokens(flag: str, value: Any) -> list[str]:
     """The argv entries that follow ``flag`` for ``value``: one, or the several a multi-value option takes (``4 44``, ``4,44``,
@@ -66,11 +83,11 @@ def flag_of(group: list[str]) -> str:
     return group[0] if group and group[0].startswith("--") else ""
 
 
-def merge(args: Any, user: Any) -> list[str]:
+def merge(args: Any, user: Any, *, ordered_lora: bool = False) -> list[str]:
     """``args`` with the person's options on top: every group of ``args`` whose option the person set is replaced."""
     ug = groups(user)
-    mine = {flag_of(g) for g in ug if flag_of(g)}
-    kept = [g for g in groups(args) if flag_of(g) not in mine]
+    mine = {_key(g, ordered_lora) for g in ug if flag_of(g)}
+    kept = [g for g in groups(args) if _key(g, ordered_lora) not in mine]
     return flat(kept + ug)
 
 
@@ -79,25 +96,33 @@ def apply(cfg: dict) -> list[str]:
     ug = groups(cfg.get(USER_KEY))
     if not ug or not isinstance(cfg.get("args"), list):
         return []
-    cfg["args"] = merge(cfg["args"], flat(ug))
+    cfg["args"] = merge(cfg["args"], flat(ug), ordered_lora=is_muse_lora_config(cfg))
     return [flag_of(g) for g in ug if flag_of(g)]
 
 
-def _by_flag(gs: list[list[str]]) -> dict[str, list[list[str]]]:
+def _by_flag(gs: list[list[str]], ordered_lora: bool = False) -> dict[str, list[list[str]]]:
     d: dict[str, list[list[str]]] = {}
     for g in gs:
-        d.setdefault(flag_of(g), []).append(g)
+        d.setdefault(_key(g, ordered_lora), []).append(g)
     return d
 
 
-def capture(cfg: dict, skip=frozenset()) -> list[str]:
+def capture(cfg: dict, skip=frozenset(), *, ordered_lora: bool | None = None) -> list[str]:
     """The person's options of a config: its ``user_args``, with the options of ``args`` that differ from ``args_written``
     (added or changed by hand since the last write) on top.  Without ``args_written`` only ``user_args`` is returned.
     ``skip``: options the caller chooses itself (setup's context, KV type, pictures, draft layer), never taken from ``args``."""
-    mine = _by_flag(groups(cfg.get(USER_KEY)))
+    if ordered_lora is None:
+        ordered_lora = is_muse_lora_config(cfg)
+    mine = _by_flag(groups(cfg.get(USER_KEY)), ordered_lora)
     written = cfg.get(WRITTEN_KEY)
+    if ordered_lora and _MUSE_LORA_STACK not in mine:
+        # Legacy configs lack args_written. Even otherwise-generated Muse
+        # stacks are explicit user choices and must survive Settings/setup.
+        current = _by_flag(groups(cfg.get("args")), True).get(_MUSE_LORA_STACK)
+        if current:
+            mine[_MUSE_LORA_STACK] = current
     if isinstance(written, list) and isinstance(cfg.get("args"), list):
-        cur, was = _by_flag(groups(cfg["args"])), _by_flag(groups(written))
+        cur, was = _by_flag(groups(cfg["args"]), ordered_lora), _by_flag(groups(written), ordered_lora)
         for flag, gs in cur.items():
             if flag and flag not in skip and was.get(flag) != gs:
                 mine[flag] = gs                       # added, or its value changed, by hand

@@ -390,6 +390,27 @@ bool lora_upload(const std::vector<LoraLayerHost>& layers, int64_t n_layers, std
     return true;
 }
 
+void lora_unload() noexcept {
+    const int old_device = cur_device();
+    std::lock_guard<std::mutex> lock(g_scratch_mu);
+    for (int d=0; d<kDevices; ++d) {
+        auto& table=g_dev[d];
+        if (!table.ready()) continue;
+        if (cudaSetDevice(d)==cudaSuccess) {
+            (void)cudaDeviceSynchronize();
+            free_tables(table);
+        } else {
+            // Device/context lost. Its allocations cannot be reclaimed here;
+            // clear stale addresses so a future owner cannot reuse them.
+            table=DevTables{};
+        }
+    }
+    (void)cudaSetDevice(old_device);
+    g_host.clear();
+    g_lora=Lora{};
+    g_on_host=false;
+}
+
 bool lora_add_rows(LoraTarget dst, LoraTarget src, const std::vector<int32_t>& rows, std::string& err) {
     if (!g_lora.covers(src)) return true;
     const int64_t ds = g_lora.slot(dst), ss = g_lora.slot(src);

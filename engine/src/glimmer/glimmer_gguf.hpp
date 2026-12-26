@@ -474,6 +474,7 @@ struct GgufTensorInfo {
     std::vector<uint64_t> dims;
     int qtype = 0;
     uint64_t offset = 0;
+    uint32_t original_rank = 0; // before compatibility trimming of trailing singleton dimensions
 };
 
 inline std::vector<std::string> resolve_gguf_shards(const std::string& path) {
@@ -679,6 +680,7 @@ private:
                 throw std::runtime_error("Unsupported tensor rank " + std::to_string(nd) +
                                          " for " + ti.name);
             }
+            ti.original_rank = nd;
             ti.dims.resize(nd);
             for (uint32_t d = 0; d < nd; ++d) {
                 ti.dims[d] = cur.rd<uint64_t>();

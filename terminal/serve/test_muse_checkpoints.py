@@ -91,7 +91,8 @@ import urllib.parse
 log, directory, cap, vision_cap = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5]
 directory.mkdir(exist_ok=True)
 print("INFO arch=muse-glimmer batch_slots=1 prefix_cache=1 images=1 muse_checkpoints=" + cap
-      + " muse_vision_checkpoints=" + vision_cap, flush=True)
+      + " muse_vision_checkpoints=" + vision_cap
+      + " lora=" + str(sys.argv.count("--lora") + sys.argv.count("--lora-scaled")), flush=True)
 print("READY 16384 stop", flush=True)
 
 window = 64
@@ -202,6 +203,100 @@ def rendered_prefix(messages):
 
 
 class MuseLaunchTest(unittest.TestCase):
+    def test_ordered_lora_stack_applies_config_and_manual_edits(self):
+        stack=["--lora","A.gguf","--lora-scale","0.5",
+               "--lora-scaled","B.gguf:-0.25","--lora","C.gguf"]
+        base=["--model","m.gguf"]
+        cfg={"args":base+stack,"args_written":base,"user_args":["--lora","old.gguf"]}
+        self.assertEqual(muse_kind.engine_args(cfg),base+stack)
+        cfg={"args":base,"user_args":stack}
+        self.assertEqual(muse_kind.engine_args(cfg),base+stack)
+        cfg={"args":base,"args_written":base+stack,"user_args":stack}
+        self.assertEqual(muse_kind.engine_args(cfg),base)
+
+    def test_settings_and_setup_keep_mixed_lora_sequence(self):
+        from serve import runconfig, server
+        from strata_control import user_args
+        import setup
+        stack=["--lora","A.gguf","--lora-scale","0.5",
+               "--lora-scaled","B.gguf:-0.25","--lora","C.gguf"]
+        base=["--model","m.gguf"]
+        def only_lora(args):
+            return user_args.flat([g for g in user_args.groups(args)
+                                   if user_args.flag_of(g) in user_args.MUSE_LORA_FLAGS])
+        for old in (
+            {"arch":"muse-glimmer","args":base+stack},   # legacy
+            {"arch":"muse-glimmer","args":base+stack,"args_written":base}, # hand edit
+            {"arch":"muse-glimmer","args":base+stack,"args_written":base+stack,"user_args":stack},
+        ):
+            with self.subTest(old=old):
+                cfg,_=runconfig.apply(old,{"vram_reserve_mib":1000})
+                self.assertEqual(only_lora(cfg["user_args"]),stack)
+                self.assertEqual(only_lora(server.engine_args(cfg)),stack)
+                fresh={"arch":"muse-glimmer","args":base+["--max-context","4096"]}
+                setup.carry_user_args(cfg,fresh,["--vram-reserve-mib","1200"])
+                self.assertEqual(only_lora(fresh["user_args"]),stack)
+                self.assertEqual(only_lora(fresh["args"]),stack)
+                self.assertEqual(only_lora(server.engine_args(fresh)),stack)
+                # Subsequent app/settings rewrite also preserves the entire stack.
+                user_args.apply(fresh)
+                self.assertEqual(only_lora(fresh["args"]),stack)
+                # Removing the stack from the generated args is a real removal.
+                fresh["args"]=base
+                self.assertEqual(only_lora(server.engine_args(fresh)),[])
+        old={"arch":"muse-glimmer","args":base+stack}
+        fresh={"arch":"muse-glimmer","args":base}
+        explicit=["--lora-scaled","E.gguf:0.1","--lora","F.gguf","--lora-scale","-0.8"]
+        setup.carry_user_args(old,fresh,explicit)
+        self.assertEqual(only_lora(server.engine_args(fresh)),explicit)
+
+    def test_actual_repeated_launch_preserves_order_and_manual_clear(self):
+        from serve import server
+        from strata_control import arg_layers, tune_knobs, user_args
+        from strata_cli.launch import runner, settings
+        stack=["--lora","A.gguf","--lora-scale","0.5",
+               "--lora-scaled","B.gguf:-0.25","--lora","C.gguf"]
+        base={"arch":"muse-glimmer","exe":"component:strata-glimmer",
+              "args":["--model","Muse-Glimmer.gguf","--ctx","4096"]+stack,
+              "user_args":stack}
+        user_args.stamp(base,stack)
+        def st(cfg):
+            arg_layers.stamp(cfg)
+            user_args.stamp(cfg)
+            return cfg
+        def derive(prev=None,extra=None):
+            return st(runner.derive_config(copy.deepcopy(base),
+                      settings.LaunchSettings(family="glimmer", extra=extra or {}),
+                      bool_flags=tune_knobs.BOOL_FLAGS, prev=prev))
+        def actual(cfg):
+            return arg_layers._lora_stack(server.engine_args(cfg))
+        first=derive()
+        self.assertEqual(actual(first),stack)
+        second=derive(first)
+        self.assertEqual(actual(second),stack)
+        edited=copy.deepcopy(second)
+        edited["args"]=arg_layers._without_lora(edited["args"])
+        cleared=derive(edited)
+        self.assertEqual(actual(cleared),[])
+        self.assertEqual(actual(derive(cleared)),[])
+        # A manually added new stack overrides a previous suppression.
+        edited=copy.deepcopy(cleared)
+        replacement=["--lora","NEW.gguf","--lora-scale","-0.8"]
+        edited["args"]+=replacement
+        self.assertEqual(actual(derive(edited)),replacement)
+        # Explicit launches are temporary choices and replace ALL adapter
+        # flags as a group rather than attaching a scale to an old adapter.
+        temporary=derive(second,{"--lora":"N.gguf","--lora-scale":"0.4"})
+        self.assertEqual(actual(temporary),["--lora","N.gguf","--lora-scale","0.4"])
+        self.assertEqual(actual(derive(temporary)),stack)
+        off=derive(second,{"--lora":"off"})
+        self.assertEqual(actual(off),[])
+        self.assertEqual(actual(derive(off)),stack)
+        with self.assertRaises(ValueError):
+            derive(second,{"--lora-scale":"0.3"})
+        with self.assertRaises(ValueError):
+            derive(second,{"--lora-scale":"0.3","--lora":"N.gguf"})
+
     def test_explicit_config_and_override(self):
         cfg = {"args": ["--model", "m.gguf", "--muse-checkpoint-mib", "12"],
                "muse_checkpoints": {"directory": "cache with spaces", "max_mib": 34, "max_files": 5}}
@@ -237,8 +332,9 @@ class MuseCheckpointHTTP(unittest.TestCase):
         self.sys = len(rendered_prefix(self.history[:1]))
 
     @contextlib.contextmanager
-    def server(self, capability="1", vision_cap="1"):
-        engine = StrataEngine(str(self.bin), [str(self.log), str(self.directory), capability, vision_cap], cwd=str(self.root))
+    def server(self, capability="1", vision_cap="1", extra=()):
+        args = muse_kind.engine_args({"args":[str(self.log),str(self.directory),capability,vision_cap,*extra]})
+        engine = StrataEngine(str(self.bin), args, cwd=str(self.root))
         svc = Service(engine, MuseTokenizer(), self.template, model_name="muse-glimmer")
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(svc))
         srv.daemon_threads = True
@@ -426,6 +522,18 @@ class MuseCheckpointHTTP(unittest.TestCase):
             self.assertIn("image", call["options"])
             self.assertNotIn("mck", call["options"])
             self.assertEqual(self.depths(), [])
+
+    def test_lora_startup_http_rejects_runtime_off(self):
+        with self.server(extra=("--lora","test.gguf","--lora-scale","0.5",
+                                "--lora-scaled","other.gguf:-0.2")):
+            self.chat(self.seed)
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                self.chat(self.seed,lora=False)
+            self.assertEqual(err.exception.code,400)
+            self.assertIn(b"fixed at startup",err.exception.read())
+            self.chat(self.seed,lora=True)
+        with self.server():
+            self.chat(self.seed,lora=False)
 
     def test_legacy_and_manual_slot_bypass(self):
         with self.server("0"):

@@ -8382,22 +8382,28 @@ def carry_user_args(old: dict, cfg: dict, explicit: list[str] | None = None) -> 
     nargs = cfg.get("args")
     if not isinstance(nargs, list):
         return []
-    mine = user_args.capture(old, SETUP_CHOICE_FLAGS)
+    ordered_lora = user_args.is_muse_lora_config(old) or user_args.is_muse_lora_config(cfg)
+    mine = user_args.capture(old, SETUP_CHOICE_FLAGS, ordered_lora=ordered_lora)
     oargs = old.get("args")
     if user_args.WRITTEN_KEY not in old and isinstance(oargs, list):
         have = {user_args.flag_of(g) for g in user_args.groups(mine)}
+        if ordered_lora and have & user_args.MUSE_LORA_FLAGS:
+            have.update(user_args.MUSE_LORA_FLAGS)
         mine += user_args.flat([g for g in user_args.groups(user_args.dropped_by_setup(oargs, nargs, setup_flags(), SETUP_CHOICE_FLAGS))
                                 if user_args.flag_of(g) not in have])
         reserve = flag_value(oargs, "--vram-reserve-mib")   # an old file: the reserve it names, unless it is the vision default or the app's own
         vis = isinstance(old.get("vision"), dict)
         if reserve is not None and reserve.isdigit() and not (vis and int(reserve) == VISION["gpu"]["reserve_mib"])                 and "ui_resource_baseline" not in old and "--vram-reserve-mib" not in mine:
             mine += ["--vram-reserve-mib", reserve]
-    for g in user_args.groups(explicit or []):
-        mine = user_args.merge(mine, g)
+    if ordered_lora:
+        mine = user_args.merge(mine, explicit or [], ordered_lora=True)
+    else:
+        for g in user_args.groups(explicit or []):
+            mine = user_args.merge(mine, g)
     if not mine:
         user_args.stamp(cfg, [])
         return []
-    cfg["args"] = user_args.merge(nargs, mine)
+    cfg["args"] = user_args.merge(nargs, mine, ordered_lora=ordered_lora)
     user_args.stamp(cfg, mine)
     if flag_value(mine, "--resident-budget-gib") is not None:
         cfg.pop(WORK_BUDGET_KEY, None)                 # a RAM budget of the person's: theirs in every mode, no second number for the app to swap in

@@ -340,7 +340,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 muse_checkpoints=%d muse_vision_checkpoints=%d\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 muse_checkpoints=%d muse_vision_checkpoints=%d lora=%d\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -349,7 +349,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
                 engine.has_mmproj() ? 1 : 0,
-                ri.semantic_checkpoints ? 1 : 0, ri.semantic_vision_checkpoints ? 1 : 0);
+                ri.semantic_checkpoints ? 1 : 0, ri.semantic_vision_checkpoints ? 1 : 0, ri.lora_files);
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
@@ -445,6 +445,11 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 continue;
             }
             const GenCommand& r = bg.req;
+            if (!r.lora_enabled && ri.lora_files) {
+                std::printf("ERR Muse LoRA is startup-only; restart without adapters to disable\n");
+                std::fflush(stdout);
+                continue;
+            }
             if (bg.slot < 0 || bg.slot >= n_slots) {
                 std::fprintf(stderr, "[glimmer] BGEN slot %d out of range [0, %d)\n", bg.slot, n_slots);
                 std::printf("ERR BGEN: slot %d out of range [0, %d)\n", bg.slot, n_slots);
@@ -631,6 +636,11 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         std::string err;
         if (!parse_gen_command(line, r, err)) {
             std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        if (!r.lora_enabled && ri.lora_files) {
+            std::printf("ERR Muse LoRA is startup-only; restart without adapters to disable\n");
             std::fflush(stdout);
             continue;
         }
@@ -1437,6 +1447,7 @@ void print_usage() {
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
+              << "                 [--lora FILE] [--lora-scaled FILE:SCALE] [--lora-scale SCALE] (CUDA, startup)\n"
               << "                 [--muse-checkpoint-dir DIR] [--muse-checkpoint-mib N] [--muse-checkpoint-count N] (CUDA solo text/vision)\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
@@ -1485,6 +1496,26 @@ int main(int argc, char** argv) {
                 opts.target_gguf = argv[++i];
             } else if (a == "--draft" && i + 1 < argc) {
                 opts.draft_gguf = argv[++i];
+            } else if (a == "--lora" || a == "--lora-scaled" || a == "--lora-scale") {
+                if (i + 1 >= argc) { std::cerr << a << " requires a value\n"; return 2; }
+                std::string v=argv[++i];
+                float scale=1.0f;
+                if (a=="--lora-scale") {
+                    if (opts.lora_files.empty() || !parse_strict_float(v,scale)) {
+                        std::cerr << "--lora-scale requires a preceding adapter and finite scale\n"; return 2;
+                    }
+                    opts.lora_files.back().second=scale;
+                } else if (a=="--lora") {
+                    if (v.empty()) { std::cerr << "--lora requires a path\n"; return 2; }
+                    opts.lora_files.emplace_back(v,scale);
+                } else {
+                    const auto colon=v.rfind(':'); // preserve Windows drive letter
+                    if (colon==std::string::npos || colon==0 ||
+                        !parse_strict_float(v.substr(colon+1),scale)) {
+                        std::cerr << "--lora-scaled requires FILE:SCALE\n"; return 2;
+                    }
+                    opts.lora_files.emplace_back(v.substr(0,colon),scale);
+                }
             } else if (a == "--mmproj" && i + 1 < argc) {
                 opts.mmproj_path = argv[++i];
             } else if (a == "--mmproj-ram" && i + 1 < argc) {
@@ -1675,6 +1706,10 @@ int main(int argc, char** argv) {
         }
 
 #ifndef STRATA_GLIMMER_CUDA_CHECKPOINTS
+        if (!opts.lora_files.empty()) {
+            std::cerr << "Muse LoRA requires native CUDA\n";
+            return 2;
+        }
         if (!opts.checkpoint_dir.empty()) {
             std::fprintf(stderr, "[glimmer] semantic checkpoints need the native CUDA backend; disabled\n");
         }
