@@ -672,6 +672,47 @@ inline void launch_gather_embed_any_f32(
     }
 }
 
+// Add a row-selected LoRA delta to a raw token embedding, then normalize
+// the adapted vector when requested. One block per token keeps the factor
+// row resident in shared memory and integrates the RMS reduction in-place.
+static __global__ void k_embed_lora(float* rows, const int32_t* ids,
+                                    const float* a, const float* b, int H, int V,
+                                    int rank, bool normalize, float eps) {
+    constexpr int threads = 256;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int token = ids[blockIdx.x];
+    if (token < 0 || token >= V) return; // inactive padded batch lane
+    float* row = rows + size_t(blockIdx.x)*H;
+    const float* token_a = a + size_t(token)*rank;
+    __shared__ float av[strata::kernels::kLoraMaxRank];
+    __shared__ float sums[threads/32];
+    for (int k = tid; k < rank; k += threads) av[k] = token_a[k];
+    __syncthreads();
+    float sq = 0.0f;
+    for (int h = tid; h < H; h += threads) {
+        const float* bv = b + size_t(h)*rank;
+        float delta = 0.0f;
+        for (int k = 0; k < rank; ++k) delta = fmaf(bv[k],av[k],delta);
+        const float x = row[h] + delta;
+        row[h] = x;
+        if (normalize) sq = fmaf(x,x,sq);
+    }
+    if (!normalize) return;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu,sq,off);
+    if (lane == 0) sums[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float total = lane < threads/32 ? sums[lane] : 0.0f;
+        for (int off = threads/64; off > 0; off >>= 1)
+            total += __shfl_xor_sync(0xffffffffu,total,off);
+        __syncwarp();
+        if (lane == 0) sums[0] = rsqrtf(total/float(H)+eps);
+    }
+    __syncthreads();
+    const float inv = sums[0];
+    for (int h = tid; h < H; h += threads) row[h] *= inv;
+}
+
 // ---- Per-Device RAII cuBLASLt FP8 Strided GEMM Cache ----
 
 struct Fp8LtPlanCache {
@@ -1515,7 +1556,10 @@ struct GlimmerEngine::Impl {
     std::string checkpoint_identity;
     std::string checkpoint_projector_identity;
     std::string lora_identity;
-    uint64_t lora_bytes = 0;
+    uint64_t lora_bytes = 0; // donor projection tables, excluding workspace allocations
+    muse_lora::Embedding embedding_lora;
+    float* d_embedding_lora_a = nullptr;
+    float* d_embedding_lora_b = nullptr;
     // The CUDA donor holds tables globally. An exclusive, exception-safe
     // lease prevents two live adapted engines sharing those tables, and
     // releases them on explicit teardown or a failed engine constructor.
@@ -1727,18 +1771,39 @@ struct GlimmerEngine::Impl {
                ((qt != 12 && qt != 14) || (model.cfg.n_embd >= 256 && (model.cfg.n_embd & 255) == 0));
     }
 
+    void gather_embed_cpu(const int32_t* ids, int T, float* rows, bool rms_norm = true) const {
+        const int H = model.cfg.n_embd;
+        model.dequant_embeddings_to_f32(ids,T,rows,rms_norm && !embedding_lora.rank);
+        if (!embedding_lora.rank) return;
+        for (int t = 0; t < T; ++t) {
+            float* row = rows + size_t(t)*H;
+            embedding_lora.add_row(ids[t],row);
+            if (rms_norm) {
+                double sum = 0;
+                for (int h = 0; h < H; ++h) sum += double(row[h])*row[h];
+                const float inv = 1.0f/std::sqrt(float(sum/H)+model.cfg.rms_eps);
+                for (int h = 0; h < H; ++h) row[h] *= inv;
+            }
+        }
+    }
+
     void gather_embed_gpu(DeviceWorkspace& w, const int32_t* d_ids, float* out_f32,
                           int T, bool rms_norm) const {
         const int qt = model.tok_embd.qtype;
         const int H = model.cfg.n_embd;
         const int V = model.cfg.vocab_size;
+        const bool base_norm = rms_norm && !embedding_lora.rank;
         if (qt == 12 && ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor)) {
             ada_sm89::launch_ada_gather_embed_q4k(
-                d_emb_table, d_ids, out_f32, T, H, V, rms_norm, model.cfg.rms_eps, w.stream);
-            return;
+                d_emb_table, d_ids, out_f32, T, H, V, base_norm, model.cfg.rms_eps, w.stream);
+        } else {
+            launch_gather_embed_any_f32(
+                d_emb_table, qt, d_ids, out_f32, T, H, V, w.stream, base_norm, model.cfg.rms_eps);
         }
-        launch_gather_embed_any_f32(
-            d_emb_table, qt, d_ids, out_f32, T, H, V, w.stream, rms_norm, model.cfg.rms_eps);
+        if (embedding_lora.rank)
+            k_embed_lora<<<static_cast<unsigned>(T),256,0,w.stream>>>(
+                out_f32,d_ids,d_embedding_lora_a,d_embedding_lora_b,H,V,
+                embedding_lora.rank,rms_norm,model.cfg.rms_eps);
     }
 
     bool will_use_nvfp4_lt(const DeviceWorkspace& w, const GpuMatrix& mat, int T,
@@ -2129,7 +2194,7 @@ struct GlimmerEngine::Impl {
             if (adapter.ffn(l) && load_opts.cpu_ffn_groups[l] > 0)
                 throw std::runtime_error("Muse LoRA FFN targets require GPU-resident FFN on layer "+std::to_string(l)+
                                          "; lower context or choose --cpu-ffn 0 if VRAM permits");
-        if (adapter.sites) {
+        if (adapter.sites > (adapter.embedding.rank ? 1 : 0)) {
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
             lora_lease.acquire(adapter.layers);
             lora_bytes = strata::kernels::lora_device_bytes(adapter.layers);
@@ -2137,8 +2202,9 @@ struct GlimmerEngine::Impl {
         lora_identity = std::move(adapter.identity);
         rt_info.lora_files = adapter.count;
         if (adapter.count)
-            std::fprintf(stderr,"[glimmer] loaded %d GGUF LoRA adapter(s), %d nonzero projection sites, %.1f MiB GPU tables\n",
-                         adapter.count,adapter.sites,double(lora_bytes)/(1024.0*1024.0));
+            std::fprintf(stderr,"[glimmer] loaded %d GGUF LoRA adapter(s), %d nonzero sites, %.1f MiB GPU tables\n",
+                         adapter.count,adapter.sites,double(lora_bytes+adapter.embedding.bytes())/(1024.0*1024.0));
+        embedding_lora = std::move(adapter.embedding);
         adapter.layers.clear();
         const int split_override = (opts.split_layer > 0)
                                        ? opts.split_layer
@@ -2412,6 +2478,14 @@ struct GlimmerEngine::Impl {
             auto& w = ws[d];
             w.dev = d;
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            if (d == 0 && embedding_lora.rank) {
+                d_embedding_lora_a = w.alloc<float>(embedding_lora.a.size());
+                d_embedding_lora_b = w.alloc<float>(embedding_lora.b.size());
+                GLIMMER_CUDA_CHECK(cudaMemcpy(d_embedding_lora_a,embedding_lora.a.data(),
+                    embedding_lora.a.size()*sizeof(float),cudaMemcpyHostToDevice));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(d_embedding_lora_b,embedding_lora.b.data(),
+                    embedding_lora.b.size()*sizeof(float),cudaMemcpyHostToDevice));
+            }
             cudaDeviceProp prop{};
             GLIMMER_CUDA_CHECK(cudaGetDeviceProperties(&prop, d));
             w.sm_major = prop.major;
@@ -2927,7 +3001,7 @@ struct GlimmerEngine::Impl {
         if (model.df_cfg.enabled) {
             h_df_anchor.alloc(1);
             const int32_t mask_tok = model.df_cfg.mask_id;
-            model.dequant_embeddings_to_f32(&mask_tok, 1, h_emb.get(), false);
+            gather_embed_cpu(&mask_tok, 1, h_emb.get(), false);
             GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
             GLIMMER_CUDA_CHECK(cudaMemcpy(ws[model.draft_device].df_mask_emb, h_emb.get(),
                                           static_cast<size_t>(H) * sizeof(float), cudaMemcpyHostToDevice));
@@ -6380,7 +6454,7 @@ struct GlimmerEngine::Impl {
             h_tok_busy = true;
         } else {
             wait_h_emb();
-            model.dequant_embeddings_to_f32(token_ids, T, h_emb.get());
+            gather_embed_cpu(token_ids, T, h_emb.get());
             for (int d = 0; d < model.num_gpus; ++d) {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                 kernels::k_set_int<<<1, 1, 0, ws[d].stream>>>(ws[d].d_pos, pos0);
@@ -7240,7 +7314,7 @@ struct GlimmerEngine::Impl {
                                                cudaMemcpyHostToDevice, w.stream));
         } else {
             wait_h_emb();
-            model.dequant_embeddings_to_f32(&anchor_id, 1, h_emb.get(), false);
+            gather_embed_cpu(&anchor_id, 1, h_emb.get(), false);
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_x, h_emb.get(),
                                                static_cast<size_t>(H) * sizeof(float),
                                                cudaMemcpyHostToDevice, w.stream));
@@ -7695,7 +7769,7 @@ struct GlimmerEngine::Impl {
         auto& w = ws[0];
         const int H = model.cfg.n_embd;
         wait_h_emb();
-        model.dequant_embeddings_to_f32(token_ids, T, h_emb.get());
+        gather_embed_cpu(token_ids, T, h_emb.get());
         for (int i = 0; i < T; ++i) {
             h_prefill_slot_ids[static_cast<size_t>(i)] = slot;
             h_prefill_slot_pos[static_cast<size_t>(i)] = pos0 + i;
@@ -8100,8 +8174,8 @@ struct GlimmerEngine::Impl {
             if (gpu_emb) {
                 h_tok_ids.get()[lane] = st.last_token;
             } else {
-                model.dequant_embeddings_to_f32(&st.last_token, 1,
-                                                h_emb.get() + static_cast<size_t>(lane) * static_cast<size_t>(H));
+                gather_embed_cpu(&st.last_token, 1,
+                                 h_emb.get() + static_cast<size_t>(lane) * static_cast<size_t>(H));
             }
             if (st.opts.temperature > 0.0f || st.opts.penalties_active()) {
                 all_greedy_no_pen = false;

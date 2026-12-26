@@ -1234,9 +1234,7 @@ struct GlimmerVision::Impl {
             if (required) throw std::runtime_error("mmproj missing tensor: " + name);
             return RawTensor{};
         }
-        if (!reader.tensor_in_bounds(*ti, sidx)) {
-            throw std::runtime_error("mmproj tensor out of bounds: " + name);
-        }
+        reader.shard(sidx).checked_payload_bytes(*ti, "mmproj tensor out of bounds: ");
         RawTensor r;
         r.qtype = ti->qtype;
         constexpr uint64_t kMaxInt = static_cast<uint64_t>(std::numeric_limits<int>::max());

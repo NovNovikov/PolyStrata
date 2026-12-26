@@ -2,7 +2,9 @@
 
 #include "glimmer_engine.hpp"
 #include "glimmer_gguf.hpp"
+#include "glimmer_lora.hpp"
 #include "glimmer_protocol.hpp"
+#include "glimmer_vision.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -151,7 +153,7 @@ bool write_text_file(const std::string& path, const std::string& body, std::stri
 
 // ---- Header-only --info & --export-tokenizer (uses glimmer_gguf.hpp, zero GPU init) ----
 
-int print_model_info(const std::string& path, bool show_kv) {
+int print_model_info(const std::string& path, bool show_kv, const GlimmerEngineOptions& opts) {
     GgufReader r = GgufReader::open(path, /*use_mmap=*/false);
     const std::string arch = r.get_str("general.architecture", "muse-glimmer");
     const std::string p = arch + ".";
@@ -173,6 +175,22 @@ int print_model_info(const std::string& path, bool show_kv) {
     const uint32_t ctx = r.get_u32(p + "context_length", 0);
     std::printf("arch=%s layers=%u hidden=%u ffn=%u heads=%u kv_heads=%u vocab=%u ctx=%u\n",
                 arch.c_str(), layers, hidden, ffn, heads, kv_heads, vocab, ctx);
+
+    if (!opts.lora_files.empty()) {
+        // Validate the identical payloads read at runtime without initializing
+        // CUDA, allocating VRAM, or reading any base model weight payloads.
+        const auto adapter = muse_lora::load(r,opts.lora_files);
+        std::printf("LoRA format OK: files=%d active_sites=%d embedding_rank=%d\n",
+                    adapter.count,adapter.sites,adapter.embedding.rank);
+    }
+
+    if (!opts.mmproj_path.empty()) {
+        GlimmerVision vision;
+        std::string err;
+        if (!vision.load(opts.mmproj_path,err))
+            throw std::runtime_error("Failed to load --mmproj: "+err);
+        std::printf("mmproj format and tensor ranges OK\n");
+    }
 
     if (show_kv) {
         struct QSum {
@@ -1436,7 +1454,7 @@ bool parse_vision_mode(const std::string& v, VisionDeviceMode& out) {
 void print_usage() {
     std::cerr << "Usage:\n"
               << "  strata-glimmer --version\n"
-              << "  strata-glimmer --info MODEL.gguf [--kv]\n"
+              << "  strata-glimmer --info MODEL.gguf [--kv] [--lora FILE] [--mmproj FILE]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
               << "                 [--gpus 1|2] [--capacity|--ctx N] [--split-layer N]\n"
@@ -1681,7 +1699,7 @@ int main(int argc, char** argv) {
                 std::cerr << "--info requires a model.gguf path\n";
                 return 2;
             }
-            return print_model_info(info_path, info_kv);
+            return print_model_info(info_path, info_kv, opts);
         }
 
         for (const auto& ua : unknown_args) {

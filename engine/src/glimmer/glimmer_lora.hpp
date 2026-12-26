@@ -49,7 +49,54 @@ private:
     bool owns_=false;
 };
 
+// GGUF token_embd.weight factors store A as [rank, vocab] and B as
+// [rank, hidden]. A is indexed by token ID, not multiplied by a hidden
+// vector. Stack both factors row-wise and absorb each scale into B.
+struct Embedding {
+    int rank = 0, vocab = 0, hidden = 0;
+    std::vector<float> a, b;
+    uint64_t bytes() const noexcept { return uint64_t(a.size() + b.size()) * sizeof(float); }
+
+    bool stack(int v, int h, int r, float scale,
+               const std::vector<float>& add_a, const std::vector<float>& add_b) {
+        const int rn = rank + r;
+        if (r <= 0 || rn > strata::kernels::kLoraMaxRank || v <= 0 || h <= 0 ||
+            (rank && (vocab != v || hidden != h)) ||
+            add_a.size() != size_t(v)*r || add_b.size() != size_t(h)*r)
+            return false;
+        auto append = [&](const std::vector<float>& old, const std::vector<float>& next,
+                          int rows, float factor) {
+            std::vector<float> out(size_t(rows)*rn);
+            for (int i = 0; i < rows; ++i) {
+                for (int k = 0; k < rank; ++k)
+                    out[size_t(i)*rn+k] = old[size_t(i)*rank+k];
+                for (int k = 0; k < r; ++k)
+                    out[size_t(i)*rn+rank+k] = next[size_t(i)*r+k]*factor;
+            }
+            return out;
+        };
+        a = append(a,add_a,v,1.0f);
+        b = append(b,add_b,h,scale);
+        vocab = v; hidden = h; rank = rn;
+        return true;
+    }
+
+    // Only token rows have an ID. Projected image rows bypass this path.
+    void add_row(int id, float* row) const noexcept {
+        if (!rank) return;
+        if (id < 0 || id >= vocab) id = 0;
+        const float* av = a.data() + size_t(id)*rank;
+        for (int h = 0; h < hidden; ++h) {
+            const float* bv = b.data() + size_t(h)*rank;
+            float delta = 0;
+            for (int k = 0; k < rank; ++k) delta = std::fma(bv[k],av[k],delta);
+            row[h] += delta;
+        }
+    }
+};
+
 struct Adapter {
+    Embedding embedding;
     std::vector<strata::kernels::LoraLayerHost> layers;
     std::string identity;
     int count = 0, sites = 0, rank_max = 0;
@@ -104,7 +151,7 @@ inline Adapter load(const GgufReader& base, const Files& files) {
     number(uint64_t(files.size()));
     for (const auto& [path, scale] : files) {
         if (!std::isfinite(scale)) throw std::runtime_error("LoRA scale must be finite");
-        auto gf = GgufReader::open(path,false);
+        auto gf = GgufReader::open(path, /*use_mmap=*/false, /*preserve_tensor_axes=*/true);
         if (gf.get_str("general.type") != "adapter" || gf.get_str("adapter.type") != "lora" ||
             gf.get_str("general.architecture") != "muse-glimmer")
             throw std::runtime_error(path+": expected muse-glimmer LoRA adapter GGUF");
@@ -131,37 +178,46 @@ inline Adapter load(const GgufReader& base, const Files& files) {
         if (pairs.empty()) throw std::runtime_error(path+": empty LoRA adapter");
         number(scale); number(alpha); number(uint64_t(pairs.size()));
         for (const auto& [name,p] : pairs) {
+            const bool embedding = name == "token_embd.weight";
             const auto idx=targets.find(name);
             const auto* weight=base.find_tensor(name);
             if (!weight && name=="output.weight") weight=base.find_tensor("token_embd.weight");
-            if (idx==targets.end() || !weight || weight->dims.size()!=2)
+            if ((!embedding && idx==targets.end()) || !weight || weight->dims.size()!=2)
                 throw std::runtime_error(path+": unsupported target "+name);
             if (!p.first || !p.second) throw std::runtime_error(path+": incomplete LoRA pair "+name);
             const auto& a=*p.first; const auto& b=*p.second;
-            // Reader trims trailing singleton dimensions from normal model
-            // tensors. Reconstruct [K,1] only when the on-disk rank really
-            // was two; an actual 1D tensor is not an adapter matrix.
+            // The LoRA reader keeps on-disk axes. Accept rank-one matrices
+            // and up to two singleton padding axes, never genuine vectors.
             auto shape2=[](const GgufTensorInfo& t) {
                 auto dims=t.dims;
-                if(t.original_rank==2 && dims.size()==1) dims.push_back(1);
-                if(t.original_rank!=2) dims.clear();
+                if(dims.size()<2 || dims.size()>4) return decltype(dims){};
+                while (dims.size()>2 && dims.back()==1) dims.pop_back();
                 return dims;
             };
             const auto ad=shape2(a), bd=shape2(b);
-            if (ad.size()!=2 || bd.size()!=2 || ad[0]!=weight->dims[0] ||
-                bd[1]!=weight->dims[1] || !ad[1] ||
-                ad[1]!=bd[0] || ad[1]>strata::kernels::kLoraMaxRank)
+            if (ad.size()!=2 || bd.size()!=2)
                 throw std::runtime_error(path+": incompatible LoRA shape "+name);
-            const int64_t rank=ad[1];
+            const uint64_t r=embedding?ad[0]:ad[1];
+            if (!r || r>strata::kernels::kLoraMaxRank || r!=bd[0] ||
+                (embedding ? (ad[1]!=weight->dims[1] || bd[1]!=weight->dims[0] ||
+                              !ad[1] || !bd[1] || ad[1]>INT32_MAX || bd[1]>INT32_MAX)
+                           : (ad[0]!=weight->dims[0] || bd[1]!=weight->dims[1])))
+                throw std::runtime_error(path+": incompatible LoRA shape "+name);
+            const int64_t rank=static_cast<int64_t>(r);
             const float effective=alpha==0.0f?scale:scale*alpha/float(rank);
             if (!std::isfinite(effective)) throw std::runtime_error(path+": nonfinite LoRA effective scale");
             str(name); number(a.qtype); number(b.qtype); number(rank); number(effective);
             auto av=factors(gf,a,digest), bv=factors(gf,b,digest);
             for (float v : bv) if (!std::isfinite(v*effective))
                 throw std::runtime_error(path+": overflowing scaled LoRA factor");
-            if (effective!=0.0f &&
-                !result.layers[idx->second].stack(ad[0],bd[1],rank,effective,av,bv))
-                throw std::runtime_error(path+": summed LoRA rank exceeds 512 at "+name);
+            // Named input and output deltas stay independent, including when
+            // the unadapted head falls back to the same stored base matrix.
+            if (effective!=0.0f) {
+                const bool ok = embedding
+                    ? result.embedding.stack(int(ad[1]),int(bd[1]),int(rank),effective,av,bv)
+                    : result.layers[idx->second].stack(ad[0],bd[1],rank,effective,av,bv);
+                if (!ok) throw std::runtime_error(path+": invalid or excessive stacked LoRA rank at "+name);
+            }
         }
         ++result.count;
     }
@@ -169,6 +225,10 @@ inline Adapter load(const GgufReader& base, const Files& files) {
         ++result.sites;
         result.rank_max=std::max(result.rank_max,int(t.rank));
         result.bytes+=uint64_t(t.a.size()+t.b.size()+8*t.rank)*sizeof(float);
+    }
+    if (result.embedding.rank) {
+        ++result.sites;
+        result.bytes+=result.embedding.bytes();
     }
     auto hash=digest.final();
     result.identity.assign(reinterpret_cast<const char*>(hash.data()),hash.size());

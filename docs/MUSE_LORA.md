@@ -31,11 +31,29 @@ without the flags (or with scale zero) for unadapted inference.
 The GGUF adapter must have `general.architecture=muse-glimmer`,
 `general.type=adapter`, `adapter.type=lora`. Its complete F32, F16 or BF16
 pairs use `blk.N.{attn_q,attn_k,attn_v,attn_gate,attn_output,ffn_gate,ffn_up,ffn_down}.weight.lora_{a,b}`
-and optionally `output.weight.lora_{a,b}`. A tied output head is supported.
+and optionally `token_embd.weight.lora_{a,b}` and `output.weight.lora_{a,b}`.
+The embedding pair uses GGUF axes `[rank, vocab]` and `[rank, hidden]`.
+Input embedding and output head adapters are independent even if the
+unadapted head shares the base embedding table.
 Ranks are 1..512 (summed rank at a site <=512); scale is user scale times
 alpha/rank, or user scale if alpha is zero/absent. Invalid shapes, unknown
 tensor targets, nonfinite factors or scales and unsupported adapter variants
-are rejected rather than quietly ignored.
+are rejected rather than quietly ignored. GGUF writers may preserve up to
+two trailing singleton axes on each matrix; those do not change its
+interpretation. An out-of-bounds error reports the file length, data and
+tensor offsets, expected payload length, and dtype. If those bytes are
+past the end of the file, check the download size or checksum before
+retrying. To validate the same adapter payloads without loading the model
+or allocating VRAM, run:
+
+```
+strata-glimmer --info MODEL.gguf --lora ADAPTER.gguf --mmproj PROJECTOR.gguf
+```
+
+Omit `--mmproj` to check only the adapter. The projector check reads the
+tensor metadata and ranges; it does not encode images or validate every
+weight value. Rebuild all engine objects when updating from a build that
+used a different native GGUF tensor descriptor layout.
 
 For a standard PEFT adapter directory containing `adapter_config.json`
 and `adapter_model.safetensors` for Muse Glimmer 1.5 30B:
@@ -64,8 +82,10 @@ GGUF loader without performing that conversion.
   attention result. FFN gate/up deltas precede SwiGLU, and the down delta
   uses the actual activated vector. DFlash's target verification uses the
   same adapted target/taps; the draft's shared output head also receives
-  the output-head delta before scoring. The independently trained draft
-  transformer itself is not adapted.
+  the output-head delta before scoring. Token embeddings are adapted before
+  normalization on CPU and GPU, including the draft's shared anchor and
+  mask token lookups. Image projector rows and the independently trained
+  draft transformer are not adapted.
 - Fused base projection kernels remain in use where their results are
   materialized. When an adapted FFN or output projection needs an FP32
   activation, the corresponding gate/quant fusion is bypassed. A LoRA
@@ -96,8 +116,8 @@ test includes launch-stack order and per-request startup-only guard.
 
 The native GPU regression is
 `glimmer_unit_tests --filter test_muse_lora_runtime`. It builds a synthetic
-F32 Muse base, an independent CPU-merged reference and all-eight-site plus
-head low-rank adapter, compares full-vocabulary teacher-forced logits, and
+F32 Muse base, an independent CPU-merged reference and a low-rank adapter on all eight projections, the input
+embeddings and the output head, compares full-vocabulary teacher-forced logits, and
 requires zero-scale bit parity and a nonzero adapter effect. This is a
 real CUDA test, not a mock. Run it on the target GPU before relying on
 numerical parity; clean compilation alone does not establish it.

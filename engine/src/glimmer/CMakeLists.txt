@@ -444,7 +444,13 @@ if(_glimmer_standalone)
   endif()
 endif()
 target_include_directories(strata-glimmer PRIVATE ${_glimmer_includes})
-target_compile_definitions(strata-glimmer PRIVATE GLIMMER_VERSION="${GLIMMER_VERSION}")
+# Bump the native reader ABI stamp when changing its header layout. It
+# invalidates every object in an incremental CUDA/HIP build, avoiding a
+# mixed vision/engine binary with incompatible GGUF tensor descriptors.
+target_compile_definitions(strata-glimmer PRIVATE
+  GLIMMER_VERSION="${GLIMMER_VERSION}"
+  STRATA_GLIMMER_GGUF_ABI=2
+)
 if(STRATA_ENABLE_HIP)
   target_compile_definitions(strata-glimmer PRIVATE
     STRATA_GLIMMER_HIP=1

@@ -534,7 +534,17 @@ static void write_synthetic_target_gguf(const std::filesystem::path& path, const
                       {static_cast<uint64_t>(ew), static_cast<uint64_t>(s.vocab), 1u, 1u},
                       s.embd_type, data);
     } else {
-        const auto data = make_matrix_bytes(s.embd_type, ew, s.vocab, rng, 0.25f);
+        auto data = make_matrix_bytes(s.embd_type, ew, s.vocab, rng, 0.25f);
+        if (s.lora_merged) {
+            CHECK_EQ(s.embd_type,0u,"merged embedding oracle must use float32");
+            for (int tok=0;tok<s.vocab;++tok) for (int h=0;h<ew;++h) {
+                const size_t at=(size_t(tok)*ew+h)*sizeof(float);
+                float x;
+                std::memcpy(&x,data.data()+at,sizeof(x));
+                x+=synth_lora_a(tok)*synth_lora_b(h);
+                std::memcpy(data.data()+at,&x,sizeof(x));
+            }
+        }
         gw.add_tensor("token_embd.weight",
                       {static_cast<uint64_t>(ew), static_cast<uint64_t>(s.vocab)}, s.embd_type, data);
     }
@@ -4812,7 +4822,10 @@ static void test_muse_lora_runtime(const TempDir& tmp) {
         pair(p+"attn_gate.weight",H,Q);pair(p+"attn_output.weight",Q,H);
         pair(p+"ffn_gate.weight",H,I);pair(p+"ffn_up.weight",H,I);pair(p+"ffn_down.weight",I,H);
     }
-    pair("output.weight",spec.n_embd,spec.vocab);gw.write_to(adapter);
+    pair("output.weight",spec.n_embd,spec.vocab);
+    gw.add_tensor("token_embd.weight.lora_a",{1,uint64_t(spec.vocab)},0,synth_lora_factor(spec.vocab,true));
+    gw.add_tensor("token_embd.weight.lora_b",{1,uint64_t(spec.n_embd)},0,synth_lora_factor(spec.n_embd,false));
+    gw.write_to(adapter);
     GlimmerEngineOptions opts;opts.target_gguf=base.string();opts.max_context=256;
     opts.cpu_ffn_groups=0;opts.prefill_chunk=64;opts.kv_mode=KvMode::Fp16;opts.swa_kv_mode=KvMode::Fp16;
     opts.suffix_mode=0;
@@ -4825,18 +4838,48 @@ static void test_muse_lora_runtime(const TempDir& tmp) {
         for(size_t i=0;i<vals.size();++i)ordered[(i/spec.vocab)*spec.vocab+ids[i]]=vals[i];
         return ordered;
     };
-    std::vector<float> stock,oracle,zero;
+    const std::vector<int32_t> embed_ids={0,5,17,spec.vocab-1};
+    auto cpu_embeddings=[&](GlimmerEngine& e,bool norm) {
+        std::vector<float> result(embed_ids.size()*spec.n_embd);
+        e.impl_->gather_embed_cpu(embed_ids.data(),int(embed_ids.size()),result.data(),norm);
+        return result;
+    };
+    auto gpu_embeddings=[&](GlimmerEngine& e,bool norm) {
+        auto& i=*e.impl_;
+        auto& w=i.ws[0];
+        DeviceBuf<int32_t> tokens(embed_ids.size());
+        DeviceBuf<float> rows(embed_ids.size()*spec.n_embd);
+        tokens.upload(embed_ids);
+        i.gather_embed_gpu(w,tokens.ptr,rows.ptr,int(embed_ids.size()),norm);
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        return rows.download();
+    };
+    auto match_rows=[](const auto& a, const auto& b) {
+        for (size_t j=0;j<a.size();++j)
+            CHECK_TRUE(std::abs(a[j]-b[j])<2e-5f,"adapted token embedding differs from CPU merged reference");
+    };
+    std::vector<float> stock,oracle,zero,raw_oracle,norm_oracle;
     {GlimmerEngine engine(opts);stock=logits(engine);}
     auto z=opts;z.lora_files={{adapter.string(),0.0f}};
     {GlimmerEngine engine(z);zero=logits(engine);}
     CHECK_TRUE(stock==zero,"zero-scale LoRA must be bit-identical");
     auto m=opts;m.target_gguf=merged.string();
-    {GlimmerEngine engine(m);oracle=logits(engine);}
+    {GlimmerEngine engine(m);
+        oracle=logits(engine);
+        raw_oracle=cpu_embeddings(engine,false);
+        norm_oracle=cpu_embeddings(engine,true);
+    }
     opts.lora_files={{adapter.string(),1.0f}};
     std::vector<float> adapted;
     {
         GlimmerEngine engine(opts);
         adapted=logits(engine);
+        match_rows(raw_oracle,cpu_embeddings(engine,false));
+        match_rows(norm_oracle,cpu_embeddings(engine,true));
+        if (engine.impl_->can_gpu_embed()) {
+            match_rows(raw_oracle,gpu_embeddings(engine,false));
+            match_rows(norm_oracle,gpu_embeddings(engine,true));
+        }
         // Unadapted and zero-scale instances must never see this owner's
         // global donor tables; a second concurrent nonzero owner is refused.
         { GlimmerEngine base_engine(z); CHECK_TRUE(stock==logits(base_engine),"zero scale contaminated by live LoRA"); }
