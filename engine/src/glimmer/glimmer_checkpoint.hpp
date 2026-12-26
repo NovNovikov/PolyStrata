@@ -6,6 +6,7 @@
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_image_identity.hpp"
 #include <cstdlib>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -208,6 +210,60 @@ struct Entry {
     fs::file_time_type used{};
 };
 
+// Exact projected rows are a separate file type in the same store. They do
+// not consume checkpoint slots and cannot evict any KV file on admission.
+using ProjectionKey = std::array<uint8_t, 32>;
+constexpr uint64_t kMaxProjectedRowsBytes = uint64_t{512} << 20;
+constexpr size_t kMaxProjectionFiles = 512;
+
+struct ImageProjection {
+    int tokens = 0, nx = 0, ny = 0, dim = 0;
+    ProjectionKey digest{};
+    std::vector<float> rows;
+
+    uint64_t byte_size() const noexcept { return rows.size() * sizeof(float); }
+    bool valid() const noexcept {
+        return tokens > 0 && nx > 0 && ny > 0 && dim > 0 &&
+            static_cast<uint64_t>(nx) * ny == static_cast<uint64_t>(tokens) &&
+            static_cast<uint64_t>(tokens) * dim == rows.size() &&
+            byte_size() <= kMaxProjectedRowsBytes;
+    }
+};
+
+inline bool add_projection_bytes(Sha256& hash, const void* data, size_t size, const Poll& poll) {
+    auto p = static_cast<const uint8_t*>(data);
+    while (size) {
+        if (poll && !poll()) return false;
+        const auto n = std::min(size, kBlock);
+        hash.update(p, n);
+        p += n;
+        size -= n;
+    }
+    return true;
+}
+
+inline bool projection_key(const std::string& context, const std::vector<uint8_t>& bytes,
+                           ProjectionKey& out, const Poll& poll) {
+    Sha256 hash;
+    hash.update(context.data(), context.size()); // context is length-framed
+    if (!add_projection_bytes(hash, bytes.data(), bytes.size(), poll)) return false;
+    out = hash.final();
+    return true;
+}
+
+inline bool projection_digest(const ImageProjection& image, const std::vector<uint8_t>& bytes,
+                              ProjectionKey& out, const Poll& poll) {
+    // Preserve the actual exact input identity used by both live and disk KV.
+    NumericalIdentity layout;
+    layout.numbers(bytes.size(), image.tokens, image.nx, image.ny, image.dim);
+    Sha256 hash;
+    hash.update(layout.bytes.data(), layout.bytes.size());
+    if (!add_projection_bytes(hash, bytes.data(), bytes.size(), poll) ||
+        !add_projection_bytes(hash, image.rows.data(), image.byte_size(), poll)) return false;
+    out = hash.final();
+    return true;
+}
+
 // Serialize quotas and publication across engine processes using the same
 // dedicated directory. An OS lock is released on process exit even if killed.
 class Store {
@@ -233,8 +289,18 @@ public:
                 const auto leaf = it->path().filename().string();
                 std::error_code fe;
                 if (!fs::is_regular_file(it->symlink_status(fe)) || fe) continue;
-                if (leaf.ends_with(".partial") && filename_depth(leaf.substr(0, leaf.size() - 8)) > 0) {
+                if (leaf.ends_with(".partial") &&
+                    (filename_depth(leaf.substr(0, leaf.size() - 8)) > 0 ||
+                     is_projection_name(leaf.substr(0, leaf.size() - 8)))) {
                     fs::remove(it->path(), fe); // left before atomic publish by a terminated engine
+                    continue;
+                }
+                if (is_projection_name(leaf)) {
+                    const auto n = it->file_size(fe);
+                    if (fe || n > std::numeric_limits<uint64_t>::max() - projection_bytes_) continue;
+                    const auto t = it->last_write_time(fe);
+                    projections_.push_back({it->path(), 0, n, fe ? fs::file_time_type{} : t});
+                    projection_bytes_ += n;
                     continue;
                 }
                 const auto depth = filename_depth(leaf);
@@ -246,7 +312,7 @@ public:
                 total_ += n;
             }
             if (ec) ok_ = false;
-            if (ok_) ok_ = trim(0, 0, {});
+            if (ok_) ok_ = trim_projections(projection_limit(), kMaxProjectionFiles) && trim(0, 0, {});
         } catch (...) {
             close_lock();
             throw;
@@ -367,6 +433,175 @@ public:
             in.peek() == std::char_traits<char>::eof();
     }
 
+    static bool projection_matches(const fs::path& dir, const ProjectionKey& key,
+                                   const ImageProjection& image) {
+        if (dir.empty()) return false;
+        const auto path = dir / projection_name(key);
+        std::error_code ec;
+        if (!fs::is_regular_file(fs::symlink_status(path, ec)) || ec) return false;
+        // A different engine may have evicted then republished the same
+        // source key with different numerical rows. Check the exact identity
+        // (not just name existence) before treating RAM rows as backed.
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (in.tellg() != static_cast<std::streamoff>(projection_file_size(image.byte_size()))) return false;
+        ProjectionHeader header{};
+        ProjectionKey stored_key{}, stored_digest{};
+        in.seekg(0);
+        if (!in.read(reinterpret_cast<char*>(header.data()), sizeof(header)) ||
+            header != projection_header(image) ||
+            !in.read(reinterpret_cast<char*>(stored_key.data()), stored_key.size()) || stored_key != key)
+            return false;
+        in.seekg(-static_cast<std::streamoff>(stored_digest.size()), std::ios::end);
+        return in.read(reinterpret_cast<char*>(stored_digest.data()), stored_digest.size()) &&
+            stored_digest == image.digest;
+    }
+
+    std::shared_ptr<const ImageProjection> read_projection(
+        const ProjectionKey& key, const std::vector<uint8_t>& source, int dim, const Poll& poll) {
+        if (!ok_ || dim <= 0) return {};
+        const auto it = find_projection(projection_name(key));
+        if (it == projections_.end()) return {};
+        const auto expected = it->bytes;
+        bool cancelled = false;
+        const auto alive = [&] { return !(cancelled = poll && !poll()); };
+        auto result = [&]() -> std::shared_ptr<ImageProjection> {
+            std::ifstream in(it->path, std::ios::binary);
+            ProjectionHeader header{};
+            ProjectionKey got_key{}, digest{};
+            if (!in.read(reinterpret_cast<char*>(header.data()), sizeof(header)) ||
+                !in.read(reinterpret_cast<char*>(got_key.data()), got_key.size()) || got_key != key ||
+                header[0] != kProjectionMagic || header[1] == 0 || header[2] == 0 || header[3] == 0 ||
+                header[1] > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                header[2] > header[1] || header[3] > header[1] || header[2] * header[3] != header[1] ||
+                header[4] != static_cast<uint64_t>(dim)) return {};
+            const uint64_t elems = header[1] * header[4];
+            if (elems > kMaxProjectedRowsBytes / sizeof(float)) return {};
+            const uint64_t bytes = elems * sizeof(float);
+            if (expected != projection_file_size(bytes) || !alive()) return {};
+            auto image = std::make_shared<ImageProjection>();
+            image->tokens = static_cast<int>(header[1]);
+            image->nx = static_cast<int>(header[2]);
+            image->ny = static_cast<int>(header[3]);
+            image->dim = dim;
+            image->rows.resize(static_cast<size_t>(elems));
+            auto ptr = reinterpret_cast<char*>(image->rows.data());
+            for (uint64_t at = 0; at < bytes;) {
+                const auto n = static_cast<size_t>(std::min<uint64_t>(kBlock, bytes - at));
+                if (!alive() || !in.read(ptr + at, n)) return {};
+                at += n;
+            }
+            if (!in.read(reinterpret_cast<char*>(digest.data()), digest.size()) ||
+                in.peek() != std::char_traits<char>::eof() || in.bad() ||
+                !projection_digest(*image, source, image->digest, alive) ||
+                digest != image->digest || !alive()) return {};
+            return image;
+        }();
+        if (result) {
+            const auto time = fs::file_time_type::clock::now();
+            std::error_code ec;
+            fs::last_write_time(it->path, time, ec);
+            it->used = time;
+        } else if (!cancelled) {
+            erase_projection(it);
+        }
+        return result;
+    }
+
+    bool projection_conflicts(const ProjectionKey& key, const ProjectionKey& digest) {
+        if (!ok_) return false;
+        const auto it = find_projection(projection_name(key));
+        if (it == projections_.end() || it->bytes < projection_file_size(sizeof(float))) return false;
+        // The Store lock freezes publication by other engines for the
+        // remainder of this request's lookup/captures. A missing sidecar
+        // need not block normal KV use, but a known different exact record
+        // must not make us publish an image-bearing snapshot that restarts
+        // against the wrong canonical projection.
+        std::ifstream in(it->path, std::ios::binary | std::ios::ate);
+        if (in.tellg() != static_cast<std::streamoff>(it->bytes)) return false;
+        ProjectionHeader header{};
+        ProjectionKey stored_key{}, stored_digest{};
+        in.seekg(0);
+        if (!in.read(reinterpret_cast<char*>(header.data()), sizeof(header)) || header[0] != kProjectionMagic ||
+            !in.read(reinterpret_cast<char*>(stored_key.data()), stored_key.size()) || stored_key != key)
+            return false;
+        in.seekg(-static_cast<std::streamoff>(stored_digest.size()), std::ios::end);
+        return in.read(reinterpret_cast<char*>(stored_digest.data()), stored_digest.size()) &&
+            stored_digest != digest;
+    }
+
+    bool save_projection(const ProjectionKey& key, const ImageProjection& image, const Poll& poll) {
+        if (!ok_ || !image.valid() || (poll && !poll())) return false;
+        const auto name = projection_name(key);
+        if (find_projection(name) != projections_.end()) return false; // first valid writer wins
+        const auto bytes = projection_file_size(image.byte_size());
+        const auto cap = std::min(projection_limit(), max_bytes_ - total_);
+        if (bytes > cap || !trim_projections(cap - bytes, kMaxProjectionFiles - 1)) return false;
+
+        const auto target = dir_ / name, temp = dir_ / (name + ".partial");
+#ifdef _WIN32
+        const auto file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        const auto write = [&](const void* data, size_t n) {
+            const auto* ptr = static_cast<const uint8_t*>(data);
+            while (n > 0) {
+                DWORD done = 0;
+                if (!WriteFile(file, ptr, static_cast<DWORD>(n), &done, nullptr) || done == 0) return false;
+                n -= done;
+                ptr += done;
+            }
+            return true;
+        };
+#else
+        const int file = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (file < 0) return false;
+        const auto write = [&](const void* data, size_t n) {
+            const auto* ptr = static_cast<const uint8_t*>(data);
+            while (n > 0) {
+                const auto done = ::write(file, ptr, n);
+                if (done < 0 && errno == EINTR) continue;
+                if (done <= 0) return false;
+                n -= static_cast<size_t>(done);
+                ptr += done;
+            }
+            return true;
+        };
+#endif
+        // Explicitly close the actual exclusively created handle before
+        // atomic rename; never reopen the .partial file for writing.
+        struct Writer {
+            fs::path const& path;
+            decltype(file) handle;
+            bool open = true;
+            bool close() noexcept {
+                if (!open) return true;
+                open = false;
+#ifdef _WIN32
+                return CloseHandle(handle) != 0;
+#else
+                return ::close(handle) == 0;
+#endif
+            }
+            ~Writer() { close(); std::error_code ec; fs::remove(path, ec); }
+        } writer{temp, file};
+
+        const auto header = projection_header(image);
+        if (!write(header.data(), sizeof(header)) || !write(key.data(), key.size())) return false;
+        const auto* data = reinterpret_cast<const uint8_t*>(image.rows.data());
+        for (uint64_t at = 0; at < image.byte_size();) {
+            const auto n = static_cast<size_t>(std::min<uint64_t>(kBlock, image.byte_size() - at));
+            if ((poll && !poll()) || !write(data + at, n)) return false;
+            at += n;
+        }
+        if (!write(image.digest.data(), image.digest.size()) || !writer.close() || (poll && !poll())) return false;
+        std::error_code ec;
+        fs::rename(temp, target, ec);
+        if (ec) return false;
+        projections_.push_back({target, 0, bytes, fs::file_time_type::clock::now()});
+        projection_bytes_ += bytes;
+        return true;
+    }
+
     void forget(const Entry& e) {
         const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& x) { return x.path == e.path; });
         if (it != entries_.end()) erase(it);
@@ -385,6 +620,53 @@ private:
             fd_ = -1;
         }
 #endif
+    }
+
+    using ProjectionHeader = std::array<uint64_t, 5>;
+    static constexpr uint64_t kProjectionMagic = 0x3150464553554dull; // MUSEFP1
+    static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+    static ProjectionHeader projection_header(const ImageProjection& image) {
+        return {kProjectionMagic, static_cast<uint64_t>(image.tokens), static_cast<uint64_t>(image.nx),
+                static_cast<uint64_t>(image.ny), static_cast<uint64_t>(image.dim)};
+    }
+    static uint64_t projection_file_size(uint64_t bytes) {
+        return sizeof(ProjectionHeader) + sizeof(ProjectionKey) * 2 + bytes;
+    }
+    uint64_t projection_limit() const noexcept {
+        return std::min<uint64_t>(max_bytes_ / 8, uint64_t{1} << 30);
+    }
+    static bool is_projection_name(const std::string& name) {
+        return name.size() == 6 + 64 + 4 && name.starts_with("mimg1-") && name.ends_with(".f32") &&
+            std::all_of(name.begin() + 6, name.end() - 4, [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            });
+    }
+    static std::string projection_name(const ProjectionKey& key) {
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string s = "mimg1-";
+        for (const auto b : key) { s.push_back(hex[b >> 4]); s.push_back(hex[b & 15]); }
+        return s + ".f32";
+    }
+    std::vector<Entry>::iterator find_projection(const std::string& name) {
+        return std::find_if(projections_.begin(), projections_.end(), [&](const Entry& e) {
+            return e.path.filename() == name;
+        });
+    }
+    bool erase_projection(std::vector<Entry>::iterator it) {
+        std::error_code ec;
+        fs::remove(it->path, ec);
+        if (ec) return false;
+        projection_bytes_ -= it->bytes;
+        projections_.erase(it);
+        return true;
+    }
+    bool trim_projections(uint64_t bytes, size_t count) {
+        while (projection_bytes_ > bytes || projections_.size() > count) {
+            const auto oldest = std::min_element(projections_.begin(), projections_.end(),
+                [](const Entry& a, const Entry& b) { return a.used < b.used; });
+            if (oldest == projections_.end() || !erase_projection(oldest)) return false;
+        }
+        return true;
     }
 
     using Header = std::array<uint64_t, 4>;
@@ -429,7 +711,10 @@ private:
         for (const auto& e : entries_) if (pinned(e)) { pinned_bytes += e.bytes; ++pinned_count; }
         if (add > max_bytes_ || pinned_bytes > max_bytes_ - add || count > max_count_ ||
             pinned_count > max_count_ - count) return false;
-        while (total_ > max_bytes_ - add || entries_.size() > max_count_ - count) {
+        // Preserve image rows if there is space after evicting unpinned KV;
+        // never let them prevent an otherwise feasible checkpoint reservation.
+        if (!trim_projections(max_bytes_ - add - pinned_bytes, kMaxProjectionFiles)) return false;
+        while (total_ > max_bytes_ - add - projection_bytes_ || entries_.size() > max_count_ - count) {
             auto victim = entries_.end();
             for (auto i = entries_.begin(); i != entries_.end(); ++i) {
                 if (!pinned(*i) && (victim == entries_.end() || i->used < victim->used)) victim = i;
@@ -443,7 +728,8 @@ private:
     bool ok_ = false;
     uint64_t max_bytes_ = 0, total_ = 0;
     size_t max_count_ = 0;
-    std::vector<Entry> entries_;
+    std::vector<Entry> entries_, projections_;
+    uint64_t projection_bytes_ = 0;
 #ifdef _WIN32
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 #else

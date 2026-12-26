@@ -35,6 +35,7 @@
 #include "glimmer_nvfp4_prefill.cuh"
 #include "glimmer_planner.hpp"
 #include "glimmer_prefill70.cuh"
+#include "glimmer_projection_cache.hpp"
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
@@ -69,6 +70,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1555,6 +1557,8 @@ struct GlimmerEngine::Impl {
     std::filesystem::path checkpoint_dir;
     std::string checkpoint_identity;
     std::string checkpoint_projector_identity;
+    std::string checkpoint_projection_context;
+    checkpoint::ProjectionCache checkpoint_projections;
     std::string lora_identity;
     uint64_t lora_bytes = 0; // donor projection tables, excluding workspace allocations
     muse_lora::Embedding embedding_lora;
@@ -3181,6 +3185,11 @@ struct GlimmerEngine::Impl {
                         projector.numbers(vision->proj_dim(), vision->image_size(), vision->patch_size(),
                                           vision->merge_size(), vision->use_gpu(), vision->gpu_mode());
                         checkpoint_projector_identity = std::move(projector.bytes);
+                        checkpoint_projection_context = checkpoint::projection_context(
+                            checkpoint_identity, checkpoint_projector_identity,
+                            std::thread::hardware_concurrency(), std::getenv("STRATA_VISION_SIMD"));
+                        checkpoint_projections = checkpoint::ProjectionCache(
+                            static_cast<uint64_t>(std::max(0, opts.image_cache_mib)) << 20);
                         rt_info.semantic_vision_checkpoints = true;
                     }
                 }
@@ -6423,6 +6432,11 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].res, emb_f32,
                                            static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
                                            cudaMemcpyHostToDevice, ws[0].stream));
+        if (emb_f32 == h_emb.get()) {
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ws[0].ev_emb_h2d.get(), ws[0].stream));
+            h_emb_busy = true;
+            h_emb_busy_dev = 0;
+        }
         note_target_kv_write(pos0, T);
         forward_target_body(T, logit_mode, capture_taps);
     }
@@ -8476,50 +8490,32 @@ void GlimmerEngine::invalidate_cache() {
     impl_->invalidate_cache();
 }
 
-bool GlimmerEngine::prepare_semantic_image(const std::string& path, SemanticImageInput& image,
-                                           std::string& err,
-                                           const std::function<bool()>& should_cancel) const {
-    image = {};
-    if (!impl_->vision || !impl_->vision->loaded()) {
-        err = "no_mmproj";
+bool GlimmerEngine::prepare_semantic_images(const std::vector<std::string>& paths,
+                                           std::vector<SemanticImageInput>& images,
+                                           checkpoint::ProjectionPreparation& stats, std::string& err,
+                                           const std::function<bool()>& should_cancel,
+                                           bool write_disk) const {
+    images.clear();
+    if (!impl_->vision || !impl_->vision->loaded() || impl_->checkpoint_projection_context.empty()) {
+        err = "no semantic vision projector";
         return false;
     }
-    const auto file = std::filesystem::path(std::u8string(path.begin(), path.end()));
-    std::vector<uint8_t> bytes;
-    if (!checkpoint::read_semantic_image_bytes(file, bytes, err)) return false;
-    if (should_cancel && should_cancel()) { err = "cancelled"; return false; }
-    VisionImageResult encoded;
-    if (!impl_->vision->encode_image_bytes(bytes, encoded, err, should_cancel)) return false;
-    if (encoded.proj_dim != impl_->model.cfg.n_embd || encoded.n_tokens <= 0 ||
-        encoded.emb.size() != static_cast<size_t>(encoded.n_tokens) * encoded.proj_dim) {
-        err = "invalid projected image geometry";
-        return false;
-    }
-    // Raw image identity alone is insufficient: the legacy BF16 cache or a
-    // CPU fallback can deliver different rows from this same picture.
-    checkpoint::NumericalIdentity layout;
-    layout.numbers(bytes.size(), encoded.n_tokens, encoded.nx, encoded.ny, encoded.proj_dim);
-    checkpoint::Sha256 digest;
-    digest.update(layout.bytes.data(), layout.bytes.size());
-    const auto add = [&](const uint8_t* p, size_t n) {
-        while (n > 0) {
-            if (should_cancel && should_cancel()) return false;
-            const size_t width = std::min(n, checkpoint::kBlock);
-            digest.update(p, width);
-            p += width;
-            n -= width;
-        }
-        return true;
-    };
-    if (!add(bytes.data(), bytes.size()) ||
-        !add(reinterpret_cast<const uint8_t*>(encoded.emb.data()), encoded.emb.size() * sizeof(float))) {
-        err = "cancelled";
-        return false;
-    }
-    image.span.end = encoded.n_tokens;
-    image.span.digest = digest.final();
-    image.rows = std::move(encoded.emb);
-    return true;
+    const auto alive = [&] { return !should_cancel || !should_cancel(); };
+    return checkpoint::prepare_projections(
+        impl_->checkpoint_projections, impl_->checkpoint_projection_context, impl_->model.cfg.n_embd,
+        impl_->checkpoint_dir, impl_->checkpoint_bytes, static_cast<size_t>(impl_->checkpoint_count),
+        paths, images, stats, err, alive,
+        [&](const std::vector<uint8_t>& source, checkpoint::ImageProjection& out, std::string& failure) {
+            VisionImageResult encoded;
+            if (!impl_->vision->encode_image_bytes(source, encoded, failure, should_cancel)) return false;
+            out.tokens = encoded.n_tokens;
+            out.nx = encoded.nx;
+            out.ny = encoded.ny;
+            out.dim = encoded.proj_dim;
+            out.rows = std::move(encoded.emb);
+            return true;
+        }, checkpoint::kMaxProjectedRowsBytes,
+        std::min<uint64_t>(impl_->checkpoint_bytes / 8, uint64_t{1} << 30), write_disk);
 }
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
@@ -8863,7 +8859,8 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
         int prev = 0;
         for (const auto& im : *pictures) {
             if (im.span.begin < prev || im.span.end <= im.span.begin || im.span.end >= n_prompt ||
-                im.rows.size() != static_cast<size_t>(im.span.end - im.span.begin) * cfg.n_embd)
+                im.elements != static_cast<size_t>(im.span.end - im.span.begin) * cfg.n_embd ||
+                (im.rows ? im.rows->size() != im.elements : !im.read))
                 throw std::invalid_argument("invalid semantic image span");
             image_spans.push_back(im.span);
             prev = im.span.end;
@@ -8983,11 +8980,23 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
                     std::fprintf(stderr, "[glimmer] semantic checkpoint %d rejected; safe prefix fallback\n", entry.depth);
                     disk->forget(entry);
                 }
+                int conflicting_projection_end = n_prompt;
+                if (pictures && !marks->empty()) {
+                    for (const auto& im : *pictures) {
+                        if (disk->projection_conflicts(im.projection_key, im.span.digest)) {
+                            conflicting_projection_end = im.span.end;
+                            std::fprintf(stderr,
+                                "[glimmer] projection cache changed concurrently; saving only marks before row %d\n",
+                                im.span.begin);
+                            break;
+                        }
+                    }
+                }
                 // Reserve bytes/count in semantic priority (P/L/S/F1/F2).
                 // Materialize the chosen points in increasing prefill order.
                 uint64_t reserved = 0;
                 for (const int depth : *marks) {
-                    if (depth <= 0 || depth >= n_prompt || capture_at.size() >= checkpoint::kMaxMarks ||
+                    if (depth <= 0 || depth >= conflicting_projection_end || capture_at.size() >= checkpoint::kMaxMarks ||
                         std::find(capture_at.begin(), capture_at.end(), depth) != capture_at.end()) continue;
                     if (capture_at.size() == static_cast<size_t>(impl_->checkpoint_count)) break;
                     const auto identity = identity_at(depth);
@@ -9096,8 +9105,18 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
                 chunk = std::min(chunk, im.begin - off);
             } else {
                 chunk = std::min(chunk, im.end - off);
-                image_rows = (*pictures)[picture].rows.data() +
-                    static_cast<size_t>(off - im.begin) * cfg.n_embd;
+                const auto& input = (*pictures)[picture];
+                const auto offset = static_cast<size_t>(off - im.begin) * cfg.n_embd;
+                if (input.rows) {
+                    image_rows = input.rows->data() + offset;
+                } else {
+                    // Use the existing pinned prefill staging and its H2D
+                    // event; never overwrite a scratch chunk still in flight.
+                    impl_->wait_h_emb();
+                    if (!input.read(offset, impl_->h_emb.get(), static_cast<size_t>(chunk) * cfg.n_embd))
+                        throw std::runtime_error("exact vision projection scratch read failed");
+                    image_rows = impl_->h_emb.get();
+                }
             }
         }
         const bool is_last = (off + chunk == n_prompt);

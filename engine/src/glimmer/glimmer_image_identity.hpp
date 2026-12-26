@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <memory>
+#include <functional>
 
 namespace strata::glimmer::checkpoint {
 
@@ -175,6 +177,17 @@ struct ImageSpan {
     bool operator==(const ImageSpan& other) const noexcept {
         return begin == other.begin && end == other.end && digest == other.digest;
     }
+};
+
+// Either a shared immutable in-RAM projection or a positional reader
+// backed by this request's bounded delete-on-close scratch. Prefix matching
+// only needs span, so matched older images are never read from scratch.
+struct PreparedImageProjection {
+    ImageSpan span;
+    std::array<uint8_t, 32> projection_key{};
+    size_t elements = 0;
+    std::shared_ptr<const std::vector<float>> rows;
+    std::function<bool(size_t offset, float* dst, size_t count)> read;
 };
 
 // Text matching alone cannot distinguish multiple pictures of the same

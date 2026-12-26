@@ -16,9 +16,9 @@ Or append to the existing native engine arguments:
 `--muse-checkpoint-dir DIR --muse-checkpoint-mib 32768 --muse-checkpoint-count 32`.
 Omit the directory or set either limit to zero to disable disk checkpoints.
 Use a private SSD folder; the `strata-muse-v1` subdirectory contains model
-state **and exact prompt token IDs**, not anonymous artifacts. Delete that
-subdirectory after stopping the server to clear it. It is not the existing
-`--kv-spill-dir` tier or the image embedding cache.
+state, **exact prompt token IDs**, and F32 image projections, not anonymous
+artifacts. Delete it after stopping the server to clear them. This is separate
+from the `--kv-spill-dir` tier and the legacy BF16 image embedding cache.
 
 ## What is saved and restored
 
@@ -51,14 +51,24 @@ subdirectory after stopping the server to clear it. It is not the existing
   ordered position/extent. Different filenames with identical bytes can
   match; replacing, adding, removing or reordering pictures cannot match past
   the first changed picture. Pre-image snapshots can be shared with a text
-  prompt. The model still runs the image encoder before disk lookup, but does
-  not re-prefill matching image rows through the language model. This
-  opt-in path does not use lossy BF16 entries in the image embedding cache;
-  if the encoder's effective precision changes its output, it is a safe miss.
-  A source image over 64 MiB, more than 512 MiB of projected F32 rows in
-  one request, or input that cannot be prepared with exact identity falls
-  back to the original streaming image path, without semantic checkpoints.
-  These bounds do not limit ordinary image inference.
+  prompt. For an append, unchanged pictures reuse the original exact rows
+  before the KV lookup. Only new/cold pictures call the projector; a transient
+  CPU fallback cannot replace already cached GPU rows or invalidate their KV.
+  The source still has to be read and hashed.
+- The F32 cache is a bounded RAM LRU (up to 512 MiB, respecting
+  `--image-cache-mib`) with verified `mimg1-*.f32` companions in the same store.
+  All persistent records share the configured byte quota. Images cost no KV
+  slot and use at most one eighth of those bytes or 1 GiB, whichever is less;
+  they cannot evict KV on admission. Tight quotas, corruption and eviction
+  can cause safe cold misses. A restart can reuse valid companions for the
+  same executable, model, projector and numerical setup.
+- A request keeps at most 512 MiB of unique prepared rows in RAM. Longer
+  histories use private, delete-on-close temporary scratch, bounded by one
+  eighth of the configured byte quota or 1 GiB. Reused KV skips reading
+  scratch rows in model prefill; cold disk projections and staging can still
+  cost I/O. A source over 64 MiB, exhausted scratch or failed preparation
+  falls back to the original streaming image path, without semantic
+  checkpoints. These bounds do not limit ordinary image inference.
 - A different model/drafter shard identity, build, KV format or layout never
   shares an exact snapshot. Identity is conservative: it includes the complete
   executable's content fingerprint (including incremental relinks), CUDA and
@@ -73,7 +83,7 @@ subdirectory after stopping the server to clear it. It is not the existing
   I/O, not authenticated storage for files obtained from others.
 - `"cache_prompt": false` disables reuse and skips disk for that request.
   `"strata_checkpoint": false` can reuse a saved match but creates no new
-  snapshot. Old binaries, paged batching, external pre-projected embeddings
+  snapshot or persistent projection file. Old binaries, paged batching, external pre-projected embeddings
   (GENI/IMG), explicit-position commands and HIP/Metal/SYCL do not use
   semantic disk I/O. Their
   normal inference stays unchanged. Manual `/slots/{id}?action=save|restore`
@@ -85,9 +95,11 @@ configuration, and `muse_vision_checkpoints=1` if it can bind the loaded
 mmproj. Its log contains `semantic checkpoint saved N tokens` and
 `semantic checkpoint restored N tokens`; the normal RESUME and OpenAI
 `usage.prompt_tokens_details.cached_tokens` report the actual expanded
-depth, including image rows. The file format and quotas are unchanged. As
-with any new executable, the binary fingerprint invalidates snapshots from
-the previous build; old files are reclaimed by the normal quota policy.
+depth, including image rows. The `semantic vision projections` line separates
+RAM/disk hits from newly encoded images and reports prepared scratch use.
+The KV format and the configured persistent quotas are unchanged. The binary
+fingerprint invalidates old snapshots once after rebuilding; old files are
+reclaimed by the normal quota policy.
 
 ## Verification
 
@@ -95,7 +107,11 @@ the previous build; old files are reclaimed by the normal quota policy.
   store/restore, exact-prefix validation, model/format separation, two quota
   types, effective numerical identity/environment/build mismatch, cancellation,
   corrupt-tail rejection, multiline picture expansion and exact picture
-  sequence/projector mismatch, without a GPU.
+  sequence/projector mismatch, without a GPU. The same test exercises the
+  native projection preparation function with a simulated CPU/GPU change:
+  20→21 images, zero re-encodes on text append, exact spill reads, content
+  keys, a cold RAM restart, read-only promotion, corruption, and a shared
+  disk quota with pinned KV snapshots.
 - `terminal/serve/test_muse_checkpoints.py` drives the real HTTP handler
   with a deterministic synthetic line backend. It verifies the actual
   requested boundaries, an edit after a >2K-token generated reply, restart,

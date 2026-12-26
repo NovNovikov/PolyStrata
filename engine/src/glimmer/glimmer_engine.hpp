@@ -126,10 +126,8 @@ struct EngineRuntimeInfo {
     size_t host_ffn_bytes = 0;
 };
 
-struct SemanticImageInput {
-    checkpoint::ImageSpan span; // before layout: [0, projected rows)
-    std::vector<float> rows;
-};
+using SemanticImageInput = checkpoint::PreparedImageProjection;
+namespace checkpoint { struct ProjectionPreparation; }
 
 class GlimmerEngine {
 public:
@@ -180,10 +178,13 @@ public:
                                   const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill = nullptr,
                                   const std::vector<int32_t>* penalty_prompt_override = nullptr);
 
-    // Native CUDA only. Obtain the exact F32 rows and their identity from
-    // one immutable byte buffer; do not use the legacy lossy image cache.
-    bool prepare_semantic_image(const std::string& path, SemanticImageInput& image,
-                                std::string& err, const std::function<bool()>& should_cancel) const;
+    // Native CUDA solo only. Obtain canonical F32 rows and exact identities
+    // without using the legacy lossy image cache.
+    bool prepare_semantic_images(const std::vector<std::string>& paths,
+                                 std::vector<SemanticImageInput>& images,
+                                 checkpoint::ProjectionPreparation& stats, std::string& err,
+                                 const std::function<bool()>& should_cancel,
+                                 bool write_disk = true) const;
 
     // CUDA solo, negotiated by INFO muse_checkpoints=1. Marks
     // are exact prefix depths, strictly below prompt length. A null pointer

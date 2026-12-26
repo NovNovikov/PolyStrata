@@ -1,8 +1,10 @@
 #undef NDEBUG
 #include "glimmer_checkpoint.hpp"
 #include "glimmer_protocol.hpp"
+#include "glimmer_projection_cache.hpp"
 
 #include <cassert>
+#include <bit>
 #include <chrono>
 #include <numeric>
 #include <map>
@@ -278,6 +280,263 @@ void store_test() {
     }
     std::printf("Muse checkpoint: modulo ranges, protocol, restart, exact F, both quotas, cancellation and corrupt-tail rejection passed\n");
 }
+
+void exact_projection_requests() {
+    TempDir tmp;
+    fs::create_directories(tmp.dir);
+    const auto cache_dir = tmp.dir / "cache";
+    constexpr int width = 8, tokens = 1008;
+    constexpr uint64_t image_bytes = width * tokens * sizeof(float);
+    constexpr uint64_t budget = uint64_t{10} << 30;
+    std::vector<std::string> paths;
+    for (int i = 0; i < 21; ++i) {
+        const auto path = tmp.dir / (std::to_string(i) + ".img");
+        { std::ofstream out(path, std::ios::binary); out.put(static_cast<char>(i)); }
+        paths.push_back(path.string());
+    }
+    const auto renamed = tmp.dir / "renamed.img";
+    fs::copy_file(paths[0], renamed);
+    ProjectionCache cache(20 * image_bytes);
+    const auto ctx = projection_context("same model build and LoRA", "same projector", 12, "AVX2");
+    const auto changed_ctx = projection_context("different LoRA", "same projector", 12, "AVX2");
+    int calls = 0;
+    uint32_t path_salt = 0;
+    const auto encode = [&](const std::vector<uint8_t>& src, ImageProjection& image, std::string&) {
+        ++calls;
+        // Exact sub-BF16 bits vary with simulated GPU vs CPU fallback.
+        image.tokens = tokens; image.nx = 42; image.ny = 24; image.dim = width;
+        image.rows.resize(width * tokens);
+        for (size_t j = 0; j < image.rows.size(); ++j)
+            image.rows[j] = std::bit_cast<float>(0x3f800001u + (uint32_t(src[0]) << 12) +
+                                               static_cast<uint32_t>(j % 511) + path_salt);
+        return true;
+    };
+    ProjectionPreparation stats;
+    using Prepared = std::vector<PreparedImageProjection>;
+    const auto prep = [&](ProjectionCache& c, const std::string& context, const std::vector<std::string>& p,
+                          Prepared& out, bool write = true, uint64_t scratch_budget = 2 * 8 * 1008 * sizeof(float)) {
+        std::string err;
+        return prepare_projections(c, context, width, cache_dir, budget, 5, p, out, stats, err,
+                                   {}, encode, 20 * image_bytes, scratch_budget, write);
+    };
+    Prepared twenty, twenty_one, repeat, reopened;
+    auto first = paths;
+    first.pop_back();
+    assert(prep(cache, ctx, first, twenty));
+    assert(calls == 20 && stats.encoded == 20 && stats.ram_bytes == 20 * image_bytes && stats.scratch_bytes == 0);
+
+    path_salt = 1024; // old images must not depend on today's encoder path
+    paths[0] = renamed.string();
+    assert(prep(cache, ctx, paths, twenty_one));
+    assert(calls == 21 && stats.encoded == 1 && stats.ram == 20);
+    assert(stats.ram_bytes == 20 * image_bytes && stats.scratch_bytes == image_bytes);
+    for (size_t i = 0; i < twenty.size(); ++i)
+        assert(twenty[i].span.digest == twenty_one[i].span.digest);
+    assert(twenty_one[0].rows == twenty[0].rows);
+    assert(!twenty_one[20].rows && twenty_one[20].read);
+
+    float piece[3]{};
+    assert(twenty_one[20].read(3, piece, 3));
+    for (uint32_t j = 0; j < 3; ++j)
+        assert(std::bit_cast<uint32_t>(piece[j]) == 0x3f800001u + (20u << 12) + 3 + j + path_salt);
+    assert(!twenty_one[20].read(twenty_one[20].elements - 2, piece, 3));
+
+    // Plain-text continuation still carries all old images. One disk hit
+    // may not evict each remaining RAM hit in turn.
+    assert(prep(cache, ctx, paths, repeat));
+    assert(calls == 21 && stats.encoded == 0 && stats.ram == 20 && stats.disk == 1);
+
+    // Empty RAM cache after restart, then append without any encoding. Add
+    // a duplicate before another distinct image to check index accounting.
+    ProjectionCache cold(0);
+    auto duplicates = paths;
+    duplicates.insert(duplicates.begin() + 1, paths[0]);
+    duplicates.push_back(paths[20]);
+    assert(prep(cold, ctx, duplicates, reopened));
+    assert(calls == 21 && stats.disk == 21 && stats.duplicate == 2 && stats.scratch_bytes == image_bytes);
+    assert(reopened[0].rows == reopened[1].rows);
+    assert(reopened.back().span.digest == twenty_one[20].span.digest);
+    float same_piece[3]{};
+    assert(reopened.back().read(3, same_piece, 3) && std::memcmp(piece, same_piece, sizeof(piece)) == 0);
+
+    // The production expansion maps a large existing text prefix, and only
+    // changing/adding/removing an image's content at its boundary can shorten it.
+    const auto expand = [&](const Prepared& images, bool text_append) {
+        std::vector<int32_t> ids{31, 32, 33};
+        std::vector<std::string> images_in;
+        std::vector<int> counts;
+        for (const auto& im : images) {
+            ids.insert(ids.end(), {kImageStartTokenId, kPatchTokenId, kImageEndTokenId, 42});
+            counts.push_back(im.span.end);
+            images_in.push_back("img");
+        }
+        ids.insert(ids.end(), 140000, 51);
+        if (text_append) ids.insert(ids.end(), {71, 72, 73});
+        PatchPlan plan;
+        ExpandedPatchPlan ep;
+        std::string error;
+        assert(plan_patch_segments(ids, images_in, plan, error));
+        assert(expand_patch_plan(plan, counts, ids.size(), {int(ids.size()) - 1, 2}, 393216, ep));
+        std::vector<ImageSpan> spans;
+        for (size_t i = 0; i < images.size(); ++i) {
+            const auto begin = ep.image_starts[i];
+            spans.push_back({begin, begin + images[i].span.end, images[i].span.digest});
+        }
+        return std::pair{std::move(ep), std::move(spans)};
+    };
+    auto [base_plan, base_spans] = expand(twenty_one, false);
+    auto [text_plan, text_spans] = expand(repeat, true);
+    assert(base_plan.ids.size() > 161000);
+    assert(matching_image_prefix(base_plan.ids.size(), text_spans, base_spans) == int(base_plan.ids.size()));
+    const auto identity_at = [&](const std::vector<ImageSpan>& spans, int depth) {
+        return image_prefix_identity("model", "projector", spans, depth);
+    };
+    const auto fill = [](uint64_t, uint8_t* out, size_t n) { std::memset(out, 42, n); return true; };
+    {
+        Store store(cache_dir, budget, 5);
+        for (const int depth : base_plan.marks)
+            assert(store.save(identity_at(base_spans, depth), base_plan.ids.data(), depth, 32, {}, fill, {}));
+        const auto hits = store.candidates_by_prefix(text_plan.ids, 0,
+            [&](int d) { return identity_at(text_spans, d); });
+        assert(hits.size() == 2 && hits[0].depth == int(base_plan.ids.size()) - 1);
+    }
+    auto changed = text_spans;
+    changed[1].digest = text_spans[2].digest;
+    assert(matching_image_prefix(base_plan.ids.size(), changed, base_spans) == base_spans[1].begin);
+    std::swap(changed[0].digest, changed[1].digest);
+    assert(matching_image_prefix(base_plan.ids.size(), changed, base_spans) == base_spans[0].begin);
+    changed = text_spans;
+    changed.pop_back();
+    assert(matching_image_prefix(base_plan.ids.size(), changed, base_spans) == base_spans.back().begin);
+
+    // Changed namespace is a miss. Restore-only may warm RAM, not disk.
+    auto count_records = [&] {
+        return std::count_if(fs::directory_iterator(cache_dir), fs::directory_iterator(),
+                             [](const auto& file) { return file.path().extension() == ".f32"; });
+    };
+    const auto records = count_records();
+    ProjectionCache ephemeral(image_bytes);
+    assert(prep(ephemeral, changed_ctx, {paths[0]}, reopened, false));
+    assert(calls == 22 && stats.encoded == 1 && count_records() == records);
+    const auto warm_digest = reopened[0].span.digest;
+    assert(warm_digest != twenty[0].span.digest);
+    assert(prep(ephemeral, changed_ctx, {paths[0]}, reopened));
+    assert(calls == 22 && stats.ram == 1 && count_records() == records + 1);
+    assert(prep(cold, changed_ctx, {paths[0]}, reopened));
+    assert(calls == 22 && stats.disk == 1 && reopened[0].span.digest == warm_digest);
+    assert(!prep(cold, ctx, paths, reopened, true, image_bytes - 1) && reopened.empty());
+}
+
+void projection_replace_while_ram_is_live() {
+    TempDir tmp;
+    constexpr uint64_t budget = 1u << 20;
+    const auto context = projection_context("model", "projector", 8, nullptr);
+    const std::vector<uint8_t> source{1, 2, 3};
+    ProjectionKey key{};
+    assert(projection_key(context, source, key, {}));
+    ProjectionCache a(16), b(16), restarted(0);
+    int calls = 0;
+    uint32_t bits = 0x3f800001;
+    const auto encode = [&](const std::vector<uint8_t>&, ImageProjection& image, std::string&) {
+        ++calls;
+        image.tokens = image.nx = image.ny = 1;
+        image.dim = 4;
+        image.rows.assign(4, std::bit_cast<float>(bits));
+        return true;
+    };
+    ProjectionOrigin hit;
+    std::string err;
+    const auto use = [&](ProjectionCache& cache) {
+        return cache.resolve(key, source, 4, tmp.dir, budget, 2, hit, err, {}, encode);
+    };
+    const auto old = use(a);
+    assert(old && calls == 1 && hit == ProjectionOrigin::Encoded);
+    for (const auto& file : fs::directory_iterator(tmp.dir))
+        if (file.path().extension() == ".f32") assert(fs::remove(file.path()));
+    ++bits;
+    const auto newer = use(b);
+    assert(newer && newer->digest != old->digest && calls == 2);
+    {
+        Store locked(tmp.dir, budget, 2);
+        assert(locked.projection_conflicts(key, old->digest));
+        assert(!locked.projection_conflicts(key, newer->digest));
+        auto absent = key; absent[0] ^= 1;
+        assert(!locked.projection_conflicts(absent, old->digest));
+    }
+    const auto adopted = use(a);
+    assert(adopted && adopted->digest == newer->digest && hit == ProjectionOrigin::Disk);
+    const auto cold = use(restarted);
+    assert(cold && cold->digest == newer->digest && hit == ProjectionOrigin::Disk && calls == 2);
+}
+
+void projection_store_integrity_and_quota() {
+    TempDir tmp;
+    constexpr uint64_t limit = 8192;
+    const auto ctx = projection_context("model", "projector", 8, nullptr);
+    assert(ctx != projection_context("model", "projector", 8, "SCALAR"));
+    assert(ctx != projection_context("model", "different projector", 8, nullptr));
+    assert(ctx != projection_context("model", "projector", 12, nullptr));
+    auto record = [&](uint8_t content) {
+        std::vector<uint8_t> source(3, content);
+        ProjectionKey key{};
+        ImageProjection image;
+        image.tokens = 16;
+        image.nx = image.ny = image.dim = 4;
+        image.rows.assign(64, std::bit_cast<float>(0x3f800004u + content));
+        assert(projection_key(ctx, source, key, {}));
+        assert(projection_digest(image, source, image.digest, {}));
+        return std::tuple{std::move(source), key, std::move(image)};
+    };
+    auto [a, ka, ia] = record(1);
+    auto [b, kb, ib] = record(2);
+    auto [c, kc, ic] = record(3);
+    const auto fill = [](uint64_t, uint8_t* out, size_t n) { std::memset(out, 4, n); return true; };
+    int polls = 0;
+    {
+        Store store(tmp.dir, limit, 2);
+        Store locked(tmp.dir, limit, 2);
+        assert(store.ok() && !locked.ok());
+        assert(store.save_projection(ka, ia, {}));
+        assert(!store.save_projection(ka, ib, {})); // existing canonical exact bits retained
+        auto exact = store.read_projection(ka, a, 4, {});
+        assert(exact && exact->digest == ia.digest && exact->rows == ia.rows);
+        assert(!store.read_projection(ka, a, 4, [&] { return ++polls < 2; }));
+        assert(store.read_projection(ka, a, 4, {})); // cancellation was not corruption
+    }
+    {
+        auto record_file = *std::find_if(fs::directory_iterator(tmp.dir), fs::directory_iterator(),
+            [](const auto& file) { return file.path().extension() == ".f32"; });
+        std::fstream f(record_file.path(), std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(74); f.put('\x3f'); f.close();  // one payload byte, not just a header failure
+        Store store(tmp.dir, limit, 2);
+        assert(!store.read_projection(ka, a, 4, {}));
+        assert(!fs::exists(record_file.path()));
+        assert(store.save_projection(ka, ia, {})); // same key can be repaired
+        polls = 0;
+        assert(!store.save_projection(kb, ib, [&] { return ++polls < 2; }));
+        assert(!store.read_projection(kb, b, 4, {}));
+        assert(std::none_of(fs::directory_iterator(tmp.dir), fs::directory_iterator(),
+                            [](const auto& file) { return file.path().extension() == ".partial"; }));
+        assert(store.save_projection(kb, ib, {}));
+        assert(store.save_projection(kc, ic, {})); // capped at 1/8; oldest must be gone
+        assert(!store.read_projection(ka, a, 4, {}));
+        assert(store.read_projection(kb, b, 4, {}));
+        assert(store.read_projection(kc, c, 4, {}));
+
+        const std::vector<int32_t> ids{11, 12, 13, 14};
+        const auto first = name_for("a", ids.data(), 1);
+        assert(store.save("a", ids.data(), 1, 4020, {}, fill, {}));
+        // A tight protected KV reservation can reclaim both projection
+        // sidecars instead of refusing an otherwise feasible second KV.
+        assert(store.save("a", ids.data(), 2, 4020, {first}, fill, {}));
+        assert(store.has(first));
+        assert(!store.save_projection(ka, ia, {})); // never evict KV to admit an image
+        assert(store.candidates("a", ids, 0).size() == 2);
+        uint64_t used = 0;
+        for (const auto& f : fs::directory_iterator(tmp.dir)) used += f.file_size();
+        assert(used <= limit);
+    }
+}
 }
 
 int main() {
@@ -287,4 +546,8 @@ int main() {
     wire();
     visual_wire_and_store();
     store_test();
+    exact_projection_requests();
+    projection_store_integrity_and_quota();
+    projection_replace_while_ram_is_live();
+    std::puts("Muse exact projection cache: append, long overflow, restart, integrity and shared quota passed");
 }

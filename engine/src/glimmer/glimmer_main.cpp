@@ -1,6 +1,9 @@
 // engine/src/glimmer/glimmer_main.cpp - CLI, --info, --jobs, --bench-batch, --serve (C1-C64), and --serve-stdio runner for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_engine.hpp"
+#ifdef STRATA_GLIMMER_CUDA_CHECKPOINTS
+#include "glimmer_projection_cache.hpp"
+#endif
 #include "glimmer_gguf.hpp"
 #include "glimmer_lora.hpp"
 #include "glimmer_protocol.hpp"
@@ -759,32 +762,13 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
 #ifdef STRATA_GLIMMER_CUDA_CHECKPOINTS
                 if (r.semantic_cache && r.cache_prompt && gen_pos0 < 0 &&
                     ri.semantic_checkpoints && ri.semantic_vision_checkpoints) {
-                    // Prepare before altering KV. In-memory rows are bounded:
-                    // a request with more image data uses the ordinary streaming
-                    // image path, with no disk checkpoint or wrong-prefix reuse.
-                    constexpr size_t kMaxPreparedBytes = size_t{512} << 20;
-                    size_t prepared_bytes = 0;
-                    std::vector<int> rows;
-                    bool fallback = false;
-                    for (const auto& path : r.images) {
-                        SemanticImageInput im;
-                        if (!checkpoint_poll() ||
-                            !engine.prepare_semantic_image(path, im, plan_err, [&]() { return !checkpoint_poll(); })) {
-                            // Preparation has stricter resource/identity requirements
-                            // than ordinary inference. Leave legacy decoding to handle
-                            // the source (and emit its usual error if it is invalid).
-                            fallback = true;
-                            break;
-                        }
-                        if (im.rows.size() > (kMaxPreparedBytes - prepared_bytes) / sizeof(float)) {
-                            plan_err = "projected rows exceed 512 MiB";
-                            fallback = true;
-                            break;
-                        }
-                        prepared_bytes += im.rows.size() * sizeof(float);
-                        rows.push_back(im.span.end);
-                        pictures.push_back(std::move(im));
-                    }
+                    // Prepare exact geometry/digests before altering any KV.
+                    // Oversized image histories spill only their overflow rows,
+                    // and a later cache hit won't read those rows at all.
+                    checkpoint::ProjectionPreparation projections;
+                    const bool fallback = !engine.prepare_semantic_images(
+                        r.images, pictures, projections, plan_err, [&]() { return !checkpoint_poll(); },
+                        !r.checkpoint_marks.empty());
                     if (cancelled) {
                         // Projection did not modify any live language-model KV.
                         emit_done8(0, r.ids.size(), req_elapsed_ms(), 0.0, "cancel", 0, 0, 0);
@@ -792,6 +776,9 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         continue;
                     }
                     if (!fallback) {
+                        std::vector<int> rows;
+                        rows.reserve(pictures.size());
+                        for (const auto& image : pictures) rows.push_back(image.span.end);
                         ExpandedPatchPlan expanded;
                         if (!expand_patch_plan(plan, rows, r.ids.size(), r.checkpoint_marks,
                                                capacity - r.max_new, expanded)) {
@@ -808,6 +795,12 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         vision_marks = std::move(expanded.marks);
                         prep_ms = req_elapsed_ms();
                         semantic_vision = true;
+                        std::fprintf(stderr,
+                            "[glimmer] semantic vision projections: %zu RAM, %zu disk, %zu encoded, %zu duplicate "
+                            "(%.1f MiB in RAM, %.1f MiB scratch, %.2fs)\n",
+                            projections.ram, projections.disk, projections.encoded, projections.duplicate,
+                            projections.ram_bytes / (1024.0 * 1024.0),
+                            projections.scratch_bytes / (1024.0 * 1024.0), prep_ms / 1000.0);
                     } else {
                         pictures.clear();
                         std::fprintf(stderr, "[glimmer] semantic vision checkpoint bypassed: %s\n", plan_err.c_str());
