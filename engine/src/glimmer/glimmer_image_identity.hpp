@@ -182,27 +182,53 @@ struct ImageSpan {
 // Either a shared immutable in-RAM projection or a positional reader
 // backed by this request's bounded delete-on-close scratch. Prefix matching
 // only needs span, so matched older images are never read from scratch.
+class ProjectionScratch;
 struct PreparedImageProjection {
     ImageSpan span;
     std::array<uint8_t, 32> projection_key{};
     size_t elements = 0;
     std::shared_ptr<const std::vector<float>> rows;
     std::function<bool(size_t offset, float* dst, size_t count)> read;
+    int grid_x = 0, grid_y = 0;
+    std::shared_ptr<ProjectionScratch> scratch;
 };
 
-// Text matching alone cannot distinguish multiple pictures of the same
-// size. Stop at the first differing picture, or before any partial span.
-inline int matching_image_prefix(int common, const std::vector<ImageSpan>& a,
-                                 const std::vector<ImageSpan>& b) noexcept {
+// Text matching alone cannot distinguish equal-size images. Report the first
+// difference without exposing the image bytes, their digests, or the token IDs.
+enum class ImagePrefixIssue { None, Position, Digest, Partial, Missing };
+inline const char* image_prefix_issue_name(ImagePrefixIssue issue) noexcept {
+    switch (issue) {
+    case ImagePrefixIssue::Position: return "position";
+    case ImagePrefixIssue::Digest: return "digest";
+    case ImagePrefixIssue::Partial: return "partial";
+    case ImagePrefixIssue::Missing: return "missing";
+    default: return "none";
+    }
+}
+struct ImagePrefixMatch {
+    int depth;
+    size_t index = 0; // zero-based image ordinal, meaningful only for an issue
+    ImagePrefixIssue issue = ImagePrefixIssue::None;
+};
+inline ImagePrefixMatch compare_image_prefix(int common, const std::vector<ImageSpan>& a,
+                                              const std::vector<ImageSpan>& b) noexcept {
     size_t i = 0;
     for (; i < a.size() && i < b.size(); ++i) {
         const int boundary = std::min(a[i].begin, b[i].begin);
-        if (common <= boundary) return common;
-        if (!(a[i] == b[i]) || common < a[i].end) return boundary;
+        if (common <= boundary) return {common};
+        if (a[i].begin != b[i].begin || a[i].end != b[i].end)
+            return {boundary, i, ImagePrefixIssue::Position};
+        if (a[i].digest != b[i].digest)
+            return {boundary, i, ImagePrefixIssue::Digest};
+        if (common < a[i].end) return {boundary, i, ImagePrefixIssue::Partial};
     }
-    if (i < a.size()) common = std::min(common, a[i].begin);
-    if (i < b.size()) common = std::min(common, b[i].begin);
-    return common;
+    if (i < a.size() && common > a[i].begin) return {a[i].begin, i, ImagePrefixIssue::Missing};
+    if (i < b.size() && common > b[i].begin) return {b[i].begin, i, ImagePrefixIssue::Missing};
+    return {common};
+}
+inline int matching_image_prefix(int common, const std::vector<ImageSpan>& a,
+                                 const std::vector<ImageSpan>& b) noexcept {
+    return compare_image_prefix(common, a, b).depth;
 }
 
 } // namespace strata::glimmer::checkpoint

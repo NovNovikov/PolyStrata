@@ -1559,6 +1559,7 @@ struct GlimmerEngine::Impl {
     std::string checkpoint_projector_identity;
     std::string checkpoint_projection_context;
     checkpoint::ProjectionCache checkpoint_projections;
+    checkpoint::SnapshotTip checkpoint_diagnostic_tip;
     std::string lora_identity;
     uint64_t lora_bytes = 0; // donor projection tables, excluding workspace allocations
     muse_lora::Embedding embedding_lora;
@@ -8515,7 +8516,7 @@ bool GlimmerEngine::prepare_semantic_images(const std::vector<std::string>& path
             out.rows = std::move(encoded.emb);
             return true;
         }, checkpoint::kMaxProjectedRowsBytes,
-        std::min<uint64_t>(impl_->checkpoint_bytes / 8, uint64_t{1} << 30), write_disk);
+        checkpoint::projection_budget(impl_->checkpoint_bytes), write_disk, false);
 }
 
 bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int pos0,
@@ -8899,30 +8900,53 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
 
     int cached = 0;
+    const auto previous_tip = std::exchange(impl_->checkpoint_diagnostic_tip, {});
+    const int prior_live = static_cast<int>(impl_->cached_prompt.size());
+    const char* live_reason = !reuse_prefix ? "disabled" :
+        impl_->kv_corrupted ? "invalidated" : impl_->paged_batch_active ? "paged" :
+        pos0_override >= 0 ? "explicit_position" : "no_live";
+    int token_common = 0, token_limit = 0;
+    checkpoint::ImagePrefixMatch image_match{0};
+    int64_t swa_needed = -1, draft_needed = -1;
+    const int64_t live_swa_floor = impl_->target_swa_oldest;
+    const int64_t live_draft_floor = std::max(impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
     if (!impl_->kv_corrupted && !impl_->paged_batch_active && pos0_override < 0 &&
-        reuse_prefix && !impl_->cached_prompt.empty()) {
-        const int lim = std::min(n_prompt - 1, static_cast<int>(impl_->cached_prompt.size()));
-        while (cached < lim && impl_->cached_prompt[static_cast<size_t>(cached)] == prompt_ids[static_cast<size_t>(cached)]) {
+        reuse_prefix && prior_live > 0) {
+        token_limit = std::min(n_prompt - 1, prior_live);
+        while (cached < token_limit && impl_->cached_prompt[static_cast<size_t>(cached)] == prompt_ids[static_cast<size_t>(cached)]) {
             ++cached;
         }
-        cached = checkpoint::matching_image_prefix(cached, image_spans, impl_->cached_images);
-        if (cached > 0 && impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0) {
-            const int64_t earliest_target = std::max<int64_t>(
-                0, static_cast<int64_t>(cached) + 1 - impl_->target_sw_win);
-            if (earliest_target < impl_->target_swa_oldest) cached = 0;
+        token_common = cached;
+        image_match = checkpoint::compare_image_prefix(cached, image_spans, impl_->cached_images);
+        cached = image_match.depth;
+        live_reason = cached > 0 ? "usable" : (token_common == 0 ? "tokens" : "image");
+        if (cached > 0 && impl_->target_swa_ring_cap > 0 && live_swa_floor > 0) {
+            swa_needed = std::max<int64_t>(0, static_cast<int64_t>(cached) + 1 - impl_->target_sw_win);
+            if (swa_needed < live_swa_floor) {
+                cached = 0;
+                live_reason = "swa";
+            }
         }
         if (cached > 0 && use_dflash) {
-            const int64_t earliest_df = (impl_->draft_sw_win > 0)
+            draft_needed = (impl_->draft_sw_win > 0)
                 ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + impl_->model.df_cfg.block_size - impl_->draft_sw_win)
                 : 0;
-            const int64_t df_floor = std::max(impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
-            if (earliest_df < df_floor) cached = 0;
+            if (draft_needed < live_draft_floor) {
+                cached = 0;
+                live_reason = "draft";
+            }
         }
     }
+    const int live_reuse = cached;
+    checkpoint::Store::CandidateSummary candidates;
+    int disk_restored = 0, disk_rejected = 0;
+    const char* disk_reason = !marks ? "no_plan" : !reuse_prefix ? "disabled" :
+        pos0_override >= 0 ? "explicit_position" : "unsupported";
     const double t_disk0 = now_sec();
     std::unique_ptr<checkpoint::Store> disk;
     std::vector<int> capture_at;
     std::vector<std::string> protect;
+    checkpoint::ProjectionProtection restart_rows;
     bool disk_cancel = false;
     const auto disk_poll = [&]() {
         disk_cancel = checkpoint_poll && !checkpoint_poll();
@@ -8939,10 +8963,12 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
                                                         static_cast<size_t>(impl_->checkpoint_count));
             if (!disk->ok()) {
                 std::fprintf(stderr, "[glimmer] semantic checkpoint store unavailable (path, quota or busy); using live KV/prefill\n");
+                disk_reason = "store_unavailable";
                 disk.reset();
             }
             if (disk) {
-                for (const auto& entry : disk->candidates_by_prefix(prompt_ids, cached, identity_at)) {
+                disk_reason = "scanned";
+                for (const auto& entry : disk->candidates_by_prefix(prompt_ids, cached, identity_at, &candidates)) {
                     const auto identity = identity_at(entry.depth);
                     if (entry.depth <= cached || !disk_poll()) break;
                     const auto spans = impl_->checkpoint_spans(entry.depth);
@@ -8966,7 +8992,7 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
                             if (im.end > entry.depth) break;
                             impl_->cached_images.push_back(im);
                         }
-                        impl_->kv_valid_end = cached = entry.depth;
+                        impl_->kv_valid_end = cached = disk_restored = entry.depth;
                         impl_->target_swa_oldest = impl_->checkpoint_swa_begin(cached);
                         impl_->draft_kv_oldest = impl_->checkpoint_draft_begin(cached);
                         impl_->draft_kv_valid_from = impl_->draft_kv_oldest;
@@ -8977,6 +9003,7 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
                         break;
                     }
                     if (disk_cancel) break;
+                    ++disk_rejected;
                     std::fprintf(stderr, "[glimmer] semantic checkpoint %d rejected; safe prefix fallback\n", entry.depth);
                     disk->forget(entry);
                 }
@@ -8995,6 +9022,8 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
                 // Reserve bytes/count in semantic priority (P/L/S/F1/F2).
                 // Materialize the chosen points in increasing prefill order.
                 uint64_t reserved = 0;
+                uint64_t capture_budget = impl_->checkpoint_bytes;
+                bool first_mark = true;
                 for (const int depth : *marks) {
                     if (depth <= 0 || depth >= conflicting_projection_end || capture_at.size() >= checkpoint::kMaxMarks ||
                         std::find(capture_at.begin(), capture_at.end(), depth) != capture_at.end()) continue;
@@ -9003,7 +9032,25 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
                     if (identity.empty()) continue;
                     const uint64_t size = impl_->checkpoint_payload(impl_->checkpoint_spans(depth)) +
                         identity.size() + sizeof(int32_t) * static_cast<uint64_t>(depth) + 5 * sizeof(uint64_t);
-                    if (size > impl_->checkpoint_bytes - reserved) continue;
+                    if (size > capture_budget - reserved) continue;
+                    if (first_mark && pictures && !disk_cancel &&
+                        conflicting_projection_end == n_prompt && !pictures->empty()) {
+                        uint64_t image_bytes = 0;
+                        const auto result = checkpoint::persist_working_set(*disk, impl_->checkpoint_dir,
+                            *pictures, cfg.n_embd, depth, size,
+                            checkpoint::name_for(identity, prompt_ids.data(), depth),
+                            restart_rows, image_bytes, disk_poll);
+                        if (result == checkpoint::RestartProjectionStatus::Complete) {
+                            capture_budget -= image_bytes;
+                        } else if (!disk_cancel) {
+                            std::fprintf(stderr,
+                                "[glimmer] semantic vision restart working set unavailable: %s (%llu image bytes, checkpoint %llu bytes, quota %llu bytes); preserving live exact rows\n",
+                                result == checkpoint::RestartProjectionStatus::Quota ? "quota" : "I/O",
+                                static_cast<unsigned long long>(image_bytes), static_cast<unsigned long long>(size),
+                                static_cast<unsigned long long>(impl_->checkpoint_bytes));
+                        }
+                    }
+                    first_mark = false;
                     reserved += size;
                     capture_at.push_back(depth);
                 }
@@ -9012,6 +9059,7 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
         } catch (const CudaError&) {
             throw; // a device failure can't be safely repaired by file fallback
         } catch (const std::exception& e) {
+            disk_reason = "lookup_error";
             std::fprintf(stderr, "[glimmer] semantic checkpoint lookup disabled for this request: %s\n", e.what());
             disk.reset();
             capture_at.clear();
@@ -9022,22 +9070,75 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
         stats.prompt_tokens = n_prompt;
         return {};
     }
+    // Diagnose a large loss automatically. The opt-in also shows normal
+    // appends/cold requests; these fields never expose prompts or file names.
+    const char* trace = std::getenv("STRATA_MUSE_CHECKPOINT_DIAGNOSTICS");
+    const int expected = std::min(n_prompt - 1, std::max(prior_live, previous_tip.depth));
+    if (impl_->rt_info.semantic_checkpoints && ((trace && std::strcmp(trace, "1") == 0) ||
+        (reuse_prefix && pos0_override < 0 && expected - cached >= 8192))) {
+        const char* tip_file = "unknown";
+        const char* tip_tokens = "unknown", *tip_identity = "unknown";
+        if (disk && previous_tip.depth > 0) {
+            tip_file = disk->has(previous_tip.name) ? "present" : "absent";
+            if (previous_tip.depth < n_prompt) {
+                // Classify the filename components separately for inspection,
+                // using exactly the shortlist's key. No restoration is allowed
+                // without the normal byte-for-byte header and token checks.
+                try {
+                    const auto identity = identity_at(previous_tip.depth);
+                    tip_identity = identity.empty() ? "invalid" :
+                        identity == previous_tip.identity ? "equal" : "different";
+                    tip_tokens = checkpoint::name_for(previous_tip.identity, prompt_ids.data(), previous_tip.depth) ==
+                        previous_tip.name ? "equal" : "different";
+                } catch (const std::exception&) {
+                    tip_tokens = tip_identity = "error";
+                }
+            } else {
+                tip_tokens = tip_identity = "shorter_prompt";
+            }
+        }
+        std::fprintf(stderr, "[glimmer] semantic reuse prompt=%d previous=%d token_common=%d/%d "
+            "image_common=%d image_issue=%s image_index=%zu live=%d live_reason=%s "
+            "swa_need=%lld swa_floor=%lld draft_need=%lld draft_floor=%lld "
+            "disk=%s files=%zu eligible=%zu deepest=%d matches=%zu best=%d invalid_identity=%zu "
+            "rejected=%d restored=%d previous_tip=%d tip_file=%s tip_token_key=%s tip_identity=%s reused=%d\n",
+            n_prompt, prior_live, token_common, token_limit, image_match.depth,
+            checkpoint::image_prefix_issue_name(image_match.issue), image_match.index, live_reuse, live_reason,
+            static_cast<long long>(swa_needed), static_cast<long long>(live_swa_floor),
+            static_cast<long long>(draft_needed), static_cast<long long>(live_draft_floor),
+            disk_reason, candidates.files, candidates.eligible, candidates.deepest, candidates.matched,
+            candidates.deepest_match, candidates.invalid_identity, disk_rejected, disk_restored,
+            previous_tip.depth, tip_file, tip_tokens, tip_identity, cached);
+    }
     const auto capture = [&](int depth) {
         if (!disk || !impl_->rt_info.semantic_checkpoints || !disk_poll()) return;
         try {
-            const auto identity = identity_at(depth);
+            auto identity = identity_at(depth);
             if (identity.empty()) return;
-            const auto name = checkpoint::name_for(identity, prompt_ids.data(), depth);
+            auto name = checkpoint::name_for(identity, prompt_ids.data(), depth);
+            const auto remember_tip = [&] {
+                if (depth > impl_->checkpoint_diagnostic_tip.depth)
+                    impl_->checkpoint_diagnostic_tip = {depth, std::move(name), std::move(identity)};
+            };
             if (disk->has(name)) {
                 protect.push_back(name);
+                remember_tip();
                 return;
             }
             if (!impl_->checkpoint_can_capture(depth)) return; // already evicted or untapped
             const auto spans = impl_->checkpoint_spans(depth);
             impl_->sync_checkpoint_streams();
+            auto image_protect = restart_rows;
+            if (image_protect.empty() && pictures) {
+                for (const auto& image : *pictures) {
+                    if (image.span.end > depth) break;
+                    image_protect.push_back(checkpoint::Store::projection_file_name(image.projection_key));
+                }
+            }
             if (disk->save(identity, prompt_ids.data(), depth, impl_->checkpoint_payload(spans), protect,
-                           impl_->checkpoint_transfer(spans, false), disk_poll)) {
+                           impl_->checkpoint_transfer(spans, false), disk_poll, image_protect)) {
                 protect.push_back(name);
+                remember_tip();
                 std::fprintf(stderr, "[glimmer] semantic checkpoint saved %d tokens\n", depth);
             } else if (!disk_cancel) {
                 std::fprintf(stderr, "[glimmer] semantic checkpoint skipped %d tokens (quota or I/O)\n", depth);
@@ -9245,6 +9346,7 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
         }
         stats.generated_tokens = static_cast<int>(generated.size());
         stats.wall_s = now_sec() - t_start;
+        if (pictures) impl_->checkpoint_projections.retain(*pictures);
         inv_guard.disarm();
         return generated;
     }
@@ -9747,6 +9849,7 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
         impl_->draft_kv_valid_from = 0;
         impl_->kv_valid_end = 0;
     }
+    if (pictures) impl_->checkpoint_projections.retain(*pictures);
     inv_guard.disarm();
     return generated;
 }

@@ -797,10 +797,11 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                         semantic_vision = true;
                         std::fprintf(stderr,
                             "[glimmer] semantic vision projections: %zu RAM, %zu disk, %zu encoded, %zu duplicate "
-                            "(%.1f MiB in RAM, %.1f MiB scratch, %.2fs)\n",
+                            "(%.1f MiB in RAM, %.1f MiB scratch, %.2fs) [%zu active spill hits]\n",
                             projections.ram, projections.disk, projections.encoded, projections.duplicate,
                             projections.ram_bytes / (1024.0 * 1024.0),
-                            projections.scratch_bytes / (1024.0 * 1024.0), prep_ms / 1000.0);
+                            projections.scratch_bytes / (1024.0 * 1024.0), prep_ms / 1000.0,
+                            projections.retained_spill);
                     } else {
                         pictures.clear();
                         std::fprintf(stderr, "[glimmer] semantic vision checkpoint bypassed: %s\n", plan_err.c_str());

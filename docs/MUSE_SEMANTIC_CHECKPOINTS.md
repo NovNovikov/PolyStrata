@@ -55,20 +55,27 @@ from the `--kv-spill-dir` tier and the legacy BF16 image embedding cache.
   before the KV lookup. Only new/cold pictures call the projector; a transient
   CPU fallback cannot replace already cached GPU rows or invalidate their KV.
   The source still has to be read and hashed.
-- The F32 cache is a bounded RAM LRU (up to 512 MiB, respecting
+- The F32 cache uses a bounded RAM LRU (up to 512 MiB, respecting
   `--image-cache-mib`) with verified `mimg1-*.f32` companions in the same store.
   All persistent records share the configured byte quota. Images cost no KV
-  slot and use at most one eighth of those bytes or 1 GiB, whichever is less;
-  they cannot evict KV on admission. Tight quotas, corruption and eviction
-  can cause safe cold misses. A restart can reuse valid companions for the
-  same executable, model, projector and numerical setup.
-- A request keeps at most 512 MiB of unique prepared rows in RAM. Longer
-  histories use private, delete-on-close temporary scratch, bounded by one
-  eighth of the configured byte quota or 1 GiB. Reused KV skips reading
-  scratch rows in model prefill; cold disk projections and staging can still
-  cost I/O. A source over 64 MiB, exhausted scratch or failed preparation
-  falls back to the original streaming image path, without semantic
-  checkpoints. These bounds do not limit ordinary image inference.
+  slot and use up to one quarter of those bytes, without evicting KV at image
+  admission. Before loading any projection, the engine protects every source
+  requested by the current prompt from eviction by another source in that
+  request. If the newest checkpoint and its exact image rows fit together,
+  the engine reserves them ahead of older marks and restores missing
+  companion files from the exact prepared rows. It reports when the
+  configured quota or a disk error prevents this restart guarantee.
+- The previous successfully consumed vision prompt also retains its exact
+  projected rows in memory and one private delete-on-close scratch file.
+  A request keeps up to 512 MiB of unique prepared rows in memory and can
+  spill up to one quarter of the configured byte quota into OS temporary
+  storage. Appends extend the existing scratch and text-only continuations
+  reuse it without copying, even if a persistent companion was evicted.
+  Edits may briefly hold two bounded scratch files during compaction. Nothing
+  in scratch survives process exit. KV reuse skips reading scratch rows
+  before the reused depth. A source over 64 MiB, a genuinely oversized
+  working set or failed preparation is reported and takes the ordinary
+  streaming image path, without semantic checkpoints.
 - A different model/drafter shard identity, build, KV format or layout never
   shares an exact snapshot. Identity is conservative: it includes the complete
   executable's content fingerprint (including incremental relinks), CUDA and
@@ -100,6 +107,19 @@ RAM/disk hits from newly encoded images and reports prepared scratch use.
 The KV format and the configured persistent quotas are unchanged. The binary
 fingerprint invalidates old snapshots once after rebuilding; old files are
 reclaimed by the normal quota policy.
+
+## Diagnosing a long miss
+
+A large loss versus the previous live prompt or saved boundary logs
+`semantic reuse` in the native engine log. The line separates the exact
+common token prefix and the image clamp (position, digest, partial or
+missing), sliding-window rejection, the disk index/shortlist, and the
+depth actually restored. If the preceding request observed a checkpoint
+file, it also reports whether it is still indexed and whether its token
+filename component and image/runtime identity still match; a missing file
+does not by itself prove why it was removed. Offsets and image indices are
+zero-based. No token IDs, message strings, image identities or paths are
+printed. `STRATA_MUSE_CHECKPOINT_DIAGNOSTICS=1` also shows normal hits.
 
 ## Verification
 

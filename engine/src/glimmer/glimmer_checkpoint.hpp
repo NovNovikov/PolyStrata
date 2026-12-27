@@ -39,7 +39,7 @@ namespace strata::glimmer::checkpoint {
 namespace fs = std::filesystem;
 constexpr uint64_t kMagic = 0x31564b4553554dull; // MUSEKV1, little endian
 constexpr size_t kBlock = 4u << 20;
-constexpr size_t kMaxIdentity = 8192;
+constexpr size_t kMaxIdentity = 64u << 10;
 constexpr uint64_t kMaxFile = uint64_t{1} << 42;
 constexpr int kMaxMarks = 5; // compatible with the Qwen semantic mark envelope
 
@@ -141,6 +141,13 @@ inline std::string image_prefix_identity(const std::string& base, const std::str
     return std::move(extra.bytes);
 }
 
+// Observed file from the previous request, used for diagnostics only.
+struct SnapshotTip {
+    int depth = 0;
+    std::string name;
+    std::string identity;
+};
+
 // Read the complete loaded executable once at opt-in startup. A change to
 // any separately built CUDA / CPU translation unit, even on an incremental
 // relink where the engine object stays unchanged, changes this identity.
@@ -213,6 +220,10 @@ struct Entry {
 // Exact projected rows are a separate file type in the same store. They do
 // not consume checkpoint slots and cannot evict any KV file on admission.
 using ProjectionKey = std::array<uint8_t, 32>;
+using ProjectionProtection = std::vector<std::string>;
+// Separate persistent/active-spill limits tied to the configured KV budget,
+// not a fixed cliff at 1 GiB. Active spill is private, not a persistent entry.
+inline constexpr uint64_t projection_budget(uint64_t total) noexcept { return total / 4; }
 constexpr uint64_t kMaxProjectedRowsBytes = uint64_t{512} << 20;
 constexpr size_t kMaxProjectionFiles = 512;
 
@@ -328,14 +339,31 @@ public:
         return candidates_by_prefix(ids, live, [&](int) -> const std::string& { return identity; });
     }
 
+    struct CandidateSummary {
+        size_t files = 0, eligible = 0, matched = 0, invalid_identity = 0;
+        int deepest = 0, deepest_match = 0;
+    };
+
     template<class IdentityAt>
     std::vector<Entry> candidates_by_prefix(const std::vector<int32_t>& ids, int live,
-                                            const IdentityAt& identity_at) const {
+                                            const IdentityAt& identity_at,
+                                            CandidateSummary* summary = nullptr) const {
         std::vector<Entry> hits;
+        if (summary) { *summary = {}; summary->files = entries_.size(); }
         for (const auto& entry : entries_) {
             if (entry.depth <= live || static_cast<size_t>(entry.depth) >= ids.size()) continue;
+            if (summary) {
+                ++summary->eligible;
+                summary->deepest = std::max(summary->deepest, entry.depth);
+            }
             const auto& identity = identity_at(entry.depth);
-            if (!identity.empty() && entry.path.filename() == name_for(identity, ids.data(), entry.depth)) {
+            if (identity.empty()) {
+                if (summary) ++summary->invalid_identity;
+            } else if (entry.path.filename() == name_for(identity, ids.data(), entry.depth)) {
+                if (summary) {
+                    ++summary->matched;
+                    summary->deepest_match = std::max(summary->deepest_match, entry.depth);
+                }
                 hits.push_back(entry);
             }
         }
@@ -355,7 +383,8 @@ public:
     }
 
     bool save(const std::string& identity, const int32_t* ids, int depth, uint64_t payload,
-              const std::vector<std::string>& protect, const Transfer& download, const Poll& poll) {
+              const std::vector<std::string>& protect, const Transfer& download, const Poll& poll,
+              const ProjectionProtection& image_protect = {}) {
         if (!ok_ || !valid_geometry(identity, depth, payload)) return false;
         const auto header = make_header(identity, depth, payload);
         const uint64_t bytes = file_bytes(header);
@@ -397,7 +426,7 @@ public:
         out.write(reinterpret_cast<const char*>(&hash.h), sizeof(hash.h));
         out.flush();
         out.close();
-        if (!out || (poll && !poll()) || !trim(bytes, 1, protect)) return false;
+        if (!out || (poll && !poll()) || !trim(bytes, 1, protect, image_protect)) return false;
         std::error_code ec;
         fs::rename(temp, target, ec);
         if (ec) return false;
@@ -435,25 +464,72 @@ public:
 
     static bool projection_matches(const fs::path& dir, const ProjectionKey& key,
                                    const ImageProjection& image) {
-        if (dir.empty()) return false;
+        return projection_matches(dir, key, image.tokens, image.nx, image.ny, image.dim, image.digest);
+    }
+
+    static bool projection_matches(const fs::path& dir, const ProjectionKey& key,
+                                   int tokens, int nx, int ny, int dim, const ProjectionKey& digest) {
+        if (dir.empty() || tokens <= 0 || nx <= 0 || ny <= 0 || dim <= 0) return false;
         const auto path = dir / projection_name(key);
         std::error_code ec;
         if (!fs::is_regular_file(fs::symlink_status(path, ec)) || ec) return false;
         // A different engine may have evicted then republished the same
         // source key with different numerical rows. Check the exact identity
-        // (not just name existence) before treating RAM rows as backed.
+        // (not just name existence) before treating active rows as backed.
+        const auto bytes = static_cast<uint64_t>(tokens) * dim * sizeof(float);
+        const ProjectionHeader expected{kProjectionMagic, static_cast<uint64_t>(tokens),
+            static_cast<uint64_t>(nx), static_cast<uint64_t>(ny), static_cast<uint64_t>(dim)};
         std::ifstream in(path, std::ios::binary | std::ios::ate);
-        if (in.tellg() != static_cast<std::streamoff>(projection_file_size(image.byte_size()))) return false;
+        if (in.tellg() != static_cast<std::streamoff>(projection_file_size(bytes))) return false;
         ProjectionHeader header{};
         ProjectionKey stored_key{}, stored_digest{};
         in.seekg(0);
-        if (!in.read(reinterpret_cast<char*>(header.data()), sizeof(header)) ||
-            header != projection_header(image) ||
+        if (!in.read(reinterpret_cast<char*>(header.data()), sizeof(header)) || header != expected ||
             !in.read(reinterpret_cast<char*>(stored_key.data()), stored_key.size()) || stored_key != key)
             return false;
         in.seekg(-static_cast<std::streamoff>(stored_digest.size()), std::ios::end);
-        return in.read(reinterpret_cast<char*>(stored_digest.data()), stored_digest.size()) &&
-            stored_digest == image.digest;
+        return in.read(reinterpret_cast<char*>(stored_digest.data()), stored_digest.size()) && stored_digest == digest;
+    }
+
+    static std::string projection_file_name(const ProjectionKey& key) { return projection_name(key); }
+
+    static uint64_t projection_disk_bytes(uint64_t row_bytes) { return projection_file_size(row_bytes); }
+
+    bool projection_working_set_fits(size_t keys, uint64_t bytes, uint64_t newest_kv_bytes) const noexcept {
+        return ok_ && keys <= kMaxProjectionFiles && bytes <= projection_limit() &&
+            newest_kv_bytes <= max_bytes_ && bytes <= max_bytes_ - newest_kv_bytes;
+    }
+
+    bool reserve_projection_working_set(const ProjectionProtection& keys, uint64_t all_bytes,
+                                        uint64_t missing_bytes, size_t missing_count,
+                                        uint64_t newest_kv_bytes, const std::string& newest_kv) {
+        if (missing_count > keys.size() || missing_bytes > all_bytes ||
+            !projection_working_set_fits(keys.size(), all_bytes, newest_kv_bytes)) return false;
+        const bool present = has(newest_kv);
+        const uint64_t add_kv = present ? 0 : newest_kv_bytes;
+        const std::vector<std::string> keep_kv = present ? std::vector<std::string>{newest_kv} :
+                                                            std::vector<std::string>{};
+        // Make missing rows and P simultaneously feasible. Stale KV is
+        // reclaimable, but a currently absent dependency is not free space
+        // for retaining another old mark.
+        if (missing_count && !trim_projections(
+                std::min(projection_limit(), max_bytes_ - newest_kv_bytes) - missing_bytes,
+                kMaxProjectionFiles - missing_count, keys)) return false;
+        return trim(add_kv + missing_bytes, present ? 0 : 1, keep_kv, keys);
+    }
+
+    bool can_admit_projection(uint64_t image_bytes, const ProjectionProtection& protect) const {
+        if (!ok_ || !image_bytes || image_bytes > kMaxProjectedRowsBytes) return false;
+        const auto bytes = projection_file_size(image_bytes);
+        const auto cap = std::min(projection_limit(), max_bytes_ - total_);
+        if (bytes > cap) return false;
+        uint64_t pinned_bytes = 0;
+        size_t pinned_count = 0;
+        for (const auto& entry : projections_) if (projection_pinned(entry, protect)) {
+            pinned_bytes += entry.bytes;
+            ++pinned_count;
+        }
+        return bytes <= cap && pinned_bytes <= cap - bytes && pinned_count < kMaxProjectionFiles;
     }
 
     std::shared_ptr<const ImageProjection> read_projection(
@@ -529,13 +605,14 @@ public:
             stored_digest != digest;
     }
 
-    bool save_projection(const ProjectionKey& key, const ImageProjection& image, const Poll& poll) {
-        if (!ok_ || !image.valid() || (poll && !poll())) return false;
+    bool save_projection(const ProjectionKey& key, const ImageProjection& image, const Poll& poll,
+                         const ProjectionProtection& protect = {}) {
+        if (!image.valid() || (poll && !poll()) || !can_admit_projection(image.byte_size(), protect)) return false;
         const auto name = projection_name(key);
         if (find_projection(name) != projections_.end()) return false; // first valid writer wins
         const auto bytes = projection_file_size(image.byte_size());
         const auto cap = std::min(projection_limit(), max_bytes_ - total_);
-        if (bytes > cap || !trim_projections(cap - bytes, kMaxProjectionFiles - 1)) return false;
+        if (!trim_projections(cap - bytes, kMaxProjectionFiles - 1, protect)) return false;
 
         const auto target = dir_ / name, temp = dir_ / (name + ".partial");
 #ifdef _WIN32
@@ -633,7 +710,7 @@ private:
         return sizeof(ProjectionHeader) + sizeof(ProjectionKey) * 2 + bytes;
     }
     uint64_t projection_limit() const noexcept {
-        return std::min<uint64_t>(max_bytes_ / 8, uint64_t{1} << 30);
+        return projection_budget(max_bytes_);
     }
     static bool is_projection_name(const std::string& name) {
         return name.size() == 6 + 64 + 4 && name.starts_with("mimg1-") && name.ends_with(".f32") &&
@@ -660,10 +737,16 @@ private:
         projections_.erase(it);
         return true;
     }
-    bool trim_projections(uint64_t bytes, size_t count) {
+    static bool projection_pinned(const Entry& entry, const ProjectionProtection& protect) {
+        return !protect.empty() && std::find(protect.begin(), protect.end(), entry.path.filename().string()) != protect.end();
+    }
+    bool trim_projections(uint64_t bytes, size_t count, const ProjectionProtection& protect = {}) {
         while (projection_bytes_ > bytes || projections_.size() > count) {
-            const auto oldest = std::min_element(projections_.begin(), projections_.end(),
-                [](const Entry& a, const Entry& b) { return a.used < b.used; });
+            auto oldest = projections_.end();
+            for (auto it = projections_.begin(); it != projections_.end(); ++it) {
+                if (!projection_pinned(*it, protect) && (oldest == projections_.end() || it->used < oldest->used))
+                    oldest = it;
+            }
             if (oldest == projections_.end() || !erase_projection(oldest)) return false;
         }
         return true;
@@ -700,7 +783,8 @@ private:
         entries_.erase(it);
         return true;
     }
-    bool trim(uint64_t add, size_t count, const std::vector<std::string>& protect) {
+    bool trim(uint64_t add, size_t count, const std::vector<std::string>& protect,
+              const ProjectionProtection& image_protect = {}) {
         // First establish whether the new file fits without removing protected
         // S/F points. No destructive churn for an impossible reservation.
         uint64_t pinned_bytes = 0;
@@ -711,9 +795,15 @@ private:
         for (const auto& e : entries_) if (pinned(e)) { pinned_bytes += e.bytes; ++pinned_count; }
         if (add > max_bytes_ || pinned_bytes > max_bytes_ - add || count > max_count_ ||
             pinned_count > max_count_ - count) return false;
-        // Preserve image rows if there is space after evicting unpinned KV;
-        // never let them prevent an otherwise feasible checkpoint reservation.
-        if (!trim_projections(max_bytes_ - add - pinned_bytes, kMaxProjectionFiles)) return false;
+        // Keep any dependency of this snapshot ahead of stale sidecars
+        // whenever it fits with the selected KV marks. If it genuinely
+        // does not fit, prefer the existing KV priority and live spill.
+        uint64_t image_pinned = 0;
+        for (const auto& e : projections_) if (projection_pinned(e, image_protect)) image_pinned += e.bytes;
+        const auto room = max_bytes_ - add - pinned_bytes;
+        const ProjectionProtection none;
+        if (!trim_projections(room, kMaxProjectionFiles,
+                              image_pinned <= room ? image_protect : none)) return false;
         while (total_ > max_bytes_ - add - projection_bytes_ || entries_.size() > max_count_ - count) {
             auto victim = entries_.end();
             for (auto i = entries_.begin(); i != entries_.end(); ++i) {
