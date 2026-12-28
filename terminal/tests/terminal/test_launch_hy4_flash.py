@@ -994,7 +994,13 @@ def test_dfly21_config_preserves_backend_drafter_spelling(tmp_path, backend):
         cfg = hy4_flash.config(s, tmp_path)
     assert cfg["backend"] == backend
     assert s.drafting == cfg["drafting"] == "dfly2.1"
-    assert cfg["args"][cfg["args"].index("--draft") + 1] == "dfly2.1"
+    # The CUDA GGUF engine selected the schema from the file even before
+    # accepting versioned CLI aliases. Other backends require their spellings.
+    expected = "dfly" if backend == "cuda" else "dfly2.1"
+    assert cfg["args"][cfg["args"].index("--draft") + 1] == expected
+    from serve.server import engine_args
+    launched = engine_args(cfg, str(exe), announce=False)
+    assert launched[launched.index("--draft") + 1] == expected
 
 
 def test_dfly_real_native_binary_caps_and_cli_without_gpu(tmp_path, monkeypatch):
@@ -1056,3 +1062,40 @@ def test_dfly_direct_serve_repairs_only_tracked_bad_window(tmp_path, monkeypatch
     cfg["env"].pop("STRATA_DF_PDL")
     cfg["hy4_flash_runtime_defaults"].pop(keys[0])
     assert child_env(cfg)[keys[0]] == "0"  # not an auto value
+
+
+@pytest.mark.parametrize("window,graph,explicit,expected", [
+    ("1", "1", [], ("1", "1")),
+    ("1", "0", [], ("1", "0")),
+    ("0", "1", [], ("0", "1")),
+    ("0", "0", [], ("0", "0")),
+    (None, "0", [], ("1", "0")),
+    (None, "1", [], ("1", "1")),
+    ("1", "1", ["window"], ("0", "1")),
+    ("1", "1", ["graph"], ("1", "0")),
+])
+def test_dfly_direct_serve_tracked_auto_respects_inherited_environment(tmp_path, monkeypatch, window, graph, explicit, expected):
+    from serve.server import child_env
+    keys = ("STRATA_HY4_FLASH_WINDOW", "STRATA_HY4_FLASH_WINDOW_GRAPH")
+    monkeypatch.delenv("STRATA_DF_PDL", raising=False)
+    for key, value in zip(keys, (window, graph)):
+        monkeypatch.delenv(key, raising=False)
+        if value is not None:
+            monkeypatch.setenv(key, value)
+    exe = tmp_path / "strata"
+    exe.write_bytes(GGUF_ENGINE + b"--draft dfly requires F16 or Q8_0 KV\0HY4_FLASH_WINDOW_SUPPLY initialized\0HY4_FLASH_WINDOW_CPU_STATS layers=")
+    s, _, cfg = _dfly_window_config(exe, tmp_path)
+    cfg.update(arch="hy4-flash", args=["--draft", "dfly", "--draft-model", s.dfly_model, "--draft-max", "7"])
+    cfg["env"].update(dict.fromkeys(keys, "0"))
+    cfg["hy4_flash_runtime_defaults"] = dict.fromkeys(keys, "0")
+    cfg["user_env"] = [dict(zip(("window", "graph"), keys))[x] for x in explicit]
+    env = child_env(cfg)
+    assert tuple(env[k] for k in keys) == expected
+    assert tuple(cfg["env"][k] for k in keys) == ("0", "0")
+    # Hand-edited (different from provenance) config values continue to win.
+    if not explicit:
+        cfg["env"].update(dict.fromkeys(keys, "1"))
+        assert tuple(child_env(cfg)[k] for k in keys) == ("1", "1")
+        # A tracked auto=1 is still an automatic value, unlike the edit above.
+        cfg["hy4_flash_runtime_defaults"].update(dict.fromkeys(keys, "1"))
+        assert tuple(child_env(cfg)[k] for k in keys) == (window or "1", graph or "1")

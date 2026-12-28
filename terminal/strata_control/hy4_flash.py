@@ -335,6 +335,12 @@ def repair_stale_dfly_window_environment(cfg: dict, env: dict) -> None:
     explicit = set(cfg.get("user_env") or ())
     window = "STRATA_HY4_FLASH_WINDOW"
     graph = "STRATA_HY4_FLASH_WINDOW_GRAPH"
+    # child_env overlays cfg.env onto os.environ. Restore an inherited manual
+    # value when the saved value is only an unchanged auto default; never
+    # rewrite a hand-edited config or an explicitly recorded user override.
+    for key in (window, graph):
+        if key in old and old[key] == env.get(key) and key not in explicit and key in os.environ:
+            env[key] = os.environ[key]
     def stale(key):
         return old.get(key) == env.get(key) == "0" and key not in explicit and key not in os.environ
     if not stale(window):
@@ -1259,6 +1265,10 @@ def config(s, src: Path) -> dict:
             backend = det
     except Exception:  # noqa: BLE001
         pass
+    # CUDA's older GGUF binaries accept only "dfly", selecting the v1/v2
+    # schema from the weights. HIP/SYCL/Metal have their own spellings.
+    # Preserve the selected version in config metadata for the UI.
+    draft_arg = "dfly" if backend == "cuda" else draft_kind
     parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     args = (["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
              "--expert-vram", str(s.expert_vram)] +
@@ -1267,7 +1277,7 @@ def config(s, src: Path) -> dict:
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
-            (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
+            (["--draft", draft_arg, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
               "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []))
     user_args = _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
