@@ -23,7 +23,7 @@
 #include <cstdint>
 #include <unordered_map>
 
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080) && defined(STRATA_CUBLASLT_MXFP8) && STRATA_CUBLASLT_MXFP8
 #define GLIMMER_MXFP8_HAS_TOOLKIT 1
 #else
 #define GLIMMER_MXFP8_HAS_TOOLKIT 0

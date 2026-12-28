@@ -20,7 +20,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080) && defined(STRATA_CUBLASLT_MXFP8) && STRATA_CUBLASLT_MXFP8
 #include <cuda_fp4.h>
 #define GLIMMER_NVFP4LT_HAS_TOOLKIT 1
 #else
