@@ -151,6 +151,9 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
   }
   for (const [field, value] of Object.entries(sampling ?? {})) {
     if (field === 'max_tokens' || field === 'max_completion_tokens') continue;
+    // The global Expert switch belongs to older, per-request projection
+    // engines. Hy4.1's startup profile cannot be changed by sampling.
+    if (isHy4 && field === 'experimental_speed_projection') continue;
     if (out[field] === undefined) out[field] = value;
   }
   if (sampling?.max_tokens) {

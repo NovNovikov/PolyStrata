@@ -10,6 +10,7 @@ namespace strata::hy4_flash {
 
 struct Geometry;
 struct DenseResidency;
+class DeviceControlVector;
 class PeerExpertTier;
 
 /// Wall-clock time per phase, including host work and waits.
@@ -69,6 +70,8 @@ struct DflyCapture {
 /// Run a chunk of target tokens through the trunk and output head.
 struct ForwardOptions {
     VisionPrompt* picture = nullptr;
+    /// Immutable worker profile. Its device rows outlive every forward and captured graph.
+    const DeviceControlVector* control_vector = nullptr;
     /// Called when the trunk expert tier is allocated or resized (slots and usable expert bytes).
     void (*on_expert_tier)(int slots, std::size_t bytes) = nullptr;
     /// Called after each block with the 4-stream state on the device, [hidden, hc, n_tok]. A test uses it to

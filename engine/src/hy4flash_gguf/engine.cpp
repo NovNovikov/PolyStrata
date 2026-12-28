@@ -9,6 +9,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
+#include "strata/hy4flash_gguf/control_vector.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/dfly_loop.hpp"
 #include "strata/hy4flash_gguf/forward.hpp"
@@ -610,6 +611,25 @@ int run_impl(int argc, char** argv) {
     // stream executes a first-layer doorbell wait (expert_wait_miss_k) before later kernels load.
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
 #endif
+    std::optional<ControlVectorFile> cvec_file;
+    try {
+        const auto cvec_options = control_vector_options(argc, argv);
+        if (!cvec_options.path.empty()) {
+            if (cvec_options.check && has_flag(argc, argv, "--serve"))
+                throw std::invalid_argument("--cvec-check cannot start a server");
+            if (!cvec_options.check) validate_control_vector_launch(argc, argv);
+            cvec_file.emplace(ControlVectorFile::load(cvec_options));
+            if (cvec_options.check) {
+                std::printf("Hy4.1 control vector: valid GGUF, %d layers, %zu directions, scale=%g\n",
+                            cvec_file->layers(), cvec_file->directions(), cvec_file->scale);
+                return 0;
+            }
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "hy4_flash: invalid --cvec configuration: %s\n", e.what());
+        return 2;
+    }
+
     const char* path = model_path(argc, argv);
     if (path == nullptr) {
         std::fprintf(stderr, "hy4_flash: no --model / --native; this path is only reached with one\n");
@@ -816,6 +836,24 @@ int run_impl(int argc, char** argv) {
     if (!guard.empty()) {
         std::fprintf(stderr, "\nhy4_flash: %s: %s\n", path, guard.c_str());
         return 2;
+    }
+
+    // Upload once, before the model's automatic GPU reservation. Nothing in a
+    // request can modify this basis or the graph pointers that refer to it.
+    std::optional<DeviceControlVector> cvec_device;
+    std::string cvec_layers;
+    float cvec_scale = 1.f;
+    if (cvec_file) {
+        if (g.trunk_blocks != kControlLayers || g.hidden_dim != kControlWidth || g.hc_mult != kControlStreams) {
+            std::fprintf(stderr, "hy4_flash: control vectors require 42 trunk blocks and 4 x 3072 HC streams\n");
+            return 2;
+        }
+        cvec_layers = cvec_file->layer_ranges();
+        cvec_scale = cvec_file->scale;
+        if (cvec_scale != 0.f) fo.control_vector = &cvec_device.emplace(*cvec_file);
+        std::fprintf(stderr, "HY4_FLASH_CVEC layers=%d directions=%zu scale=%g enabled=%d\n",
+                     cvec_file->layers(), cvec_file->directions(), cvec_file->scale, fo.control_vector != nullptr);
+        cvec_file.reset();
     }
 
     // --pack DIR is optional: when omitted, the engine runs directly from the GGUF shards
@@ -1931,6 +1969,8 @@ int run_impl(int argc, char** argv) {
         ss.g = &g;
         ss.cache = &cache;
         ss.fo = &fo;
+        ss.control_vector_layers = cvec_layers;
+        ss.control_vector_scale = cvec_scale;
         ss.max_context = reserve;
         ss.vocab = vocab;
         ss.sampler = sc;

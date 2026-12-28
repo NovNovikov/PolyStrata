@@ -19,6 +19,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char* n){nvtxRangePu
 namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #endif
 #include "strata/hy4flash_gguf/forward.hpp"
+#include "strata/hy4flash_gguf/control_vector.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 
 #include "strata/hy4flash_gguf/engram_io.hpp"
@@ -5685,7 +5686,7 @@ bool lm_load_layer_weights(LayerMajorCall& lm, Gguf& gg, DenseResidency::Work& w
 bool lm_run_super_moe_pass3(LayerMajorCall& lm, Gguf& gg, DenseResidency* res,
                             const Geometry& g, int il, int buf_idx,
                             std::size_t b0, std::size_t bN, int chunk,
-                            std::string& err) {
+                            const DeviceControlVector* cvec, std::string& err) {
     auto& wk = *res->work;
     auto& sc_pool = wk.sc;
     cudaStream_t stream = lm.compute_stream;
@@ -5742,6 +5743,8 @@ bool lm_run_super_moe_pass3(LayerMajorCall& lm, Gguf& gg, DenseResidency* res,
         float* st_ptr = lm.state_storage.as<float>() + (b0 + off) * width;
         hc_post(ffn_out.as<float>(), st_ptr, mb.post.as<float>() + off * (std::size_t)hc,
                 n_embd, hc, n, next_st.as<float>(), stream);
+        // Super-MoE uses its own tail instead of the regular block's HC write.
+        if (cvec) project_control_rows(next_st.as<float>(), n * hc, cvec->at(il), stream);
         if (cudaMemcpyAsync(st_ptr, next_st.p, width * (std::size_t)n * sizeof(float),
                             cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
             err = "super-moe pass3: state store failed";
@@ -6205,7 +6208,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 inflight = true; inf_p = pi; inf_h = 0; inf_buf = next_buf;
                                 if (pipe_ok) {
                                     pipe_ok = lm_run_super_moe_pass3(lm, gg_p, opt.dense, g, pipe[prev_p].il, prev_buf,
-                                                                     halves[prev_h].first, halves[prev_h].second, chunk, err);
+                                                                     halves[prev_h].first, halves[prev_h].second, chunk, opt.control_vector, err);
                                 }
                             } else {
                                 pipe_ok = kick_moe(pi, 0, next_buf);
@@ -6220,7 +6223,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 inflight = true; inf_p = pi; inf_h = h; inf_buf = my_buf;
                                 if (pipe_ok) {
                                     pipe_ok = lm_run_super_moe_pass3(lm, gg_p, opt.dense, g, cur_il, prev_buf,
-                                                                     halves[prev_h].first, halves[prev_h].second, chunk, err);
+                                                                     halves[prev_h].first, halves[prev_h].second, chunk, opt.control_vector, err);
                                 }
                             }
                             if (!pipe_ok) break;
@@ -6244,7 +6247,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                     }
                                     if (pipe_ok) {
                                         pipe_ok = lm_run_super_moe_pass3(lm, gg_p, opt.dense, g, pipe[done_p].il, done_buf,
-                                                                         halves[done_h].first, halves[done_h].second, chunk, err);
+                                                                         halves[done_h].first, halves[done_h].second, chunk, opt.control_vector, err);
                                     }
                                 }
                             }
@@ -6262,7 +6265,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 }
                                 if (pipe_ok) {
                                     pipe_ok = lm_run_super_moe_pass3(lm, gg_p, opt.dense, g, cur_il, 0,
-                                                                     halves[h].first, halves[h].second, chunk, err);
+                                                                     halves[h].first, halves[h].second, chunk, opt.control_vector, err);
                                 }
                             }
                         }
@@ -6426,7 +6429,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         }
                     }
                     // Pass 3: routed_up + shexp + post_ffw_norm + hc_post -> lm.state_storage
-                    if (!lm_run_super_moe_pass3(lm, gg_s, opt.dense, g, il, 0, b0, bN, chunk, err)) {
+                    if (!lm_run_super_moe_pass3(lm, gg_s, opt.dense, g, il, 0, b0, bN, chunk, opt.control_vector, err)) {
                         opt.cache->len = original; logits_out.clear();
                         return false;
                     }
@@ -8996,6 +8999,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (!moe_fused_done)
             hc_post(ffn_out.as<float>(), state.as<float>(), post.as<float>(), n_embd, hc, nt, next.as<float>(),
                     stream);
+        // Includes the fused one-token HC write, each exact verification
+        // column, and layer-major chunks not using the super-MoE tail above.
+        // Capture this node with the rest of the block; a replay must not apply it twice.
+        if (opt.control_vector)
+            project_control_rows(next.as<float>(), nt * hc, opt.control_vector->at(il), stream);
         probe("the MoE hc_post - the whole block");
         }  // !replay
         if (capturing && !partial_attn_graph) {

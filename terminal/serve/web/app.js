@@ -281,7 +281,7 @@ async function loadHealth() {
       // A late family change can hide the previously checked radio. Keep a visible tab stop.
       const current = thinkingForFamily(segValue("s-thinking") || settings.thinking);
       for (const b of $("s-thinking").children) b.setAttribute("aria-checked", String(b.dataset.v === current));
-      $("esp-row").hidden = !projectionLoaded();
+      syncProjectionRows();
       outputs();
     }
     // A legacy bookmark can preselect the mode, never submit or override a draft typed during startup.
@@ -397,6 +397,7 @@ function clearProtectedReadings() {
   speedWin = new Map(); speedWinSince = null;
   hwWin = hwKey = hwLast = null;
   lastMetrics = metricsHold = null;
+  if (!$("scrim").hidden) syncProjectionRows();
   metricsUpdatedAt = 0;
   $("monitor-share").disabled = true;
   setPill("idle", tr("pill.connecting", "Connecting…"));
@@ -473,6 +474,7 @@ async function poll() {
                `${m.totals?.since}|${m.engine.model || ""}`);
       render(m);
       lastMetrics = m;
+      if (!$("scrim").hidden) syncProjectionRows();
       keyWarned = false;
       metricsUpdatedAt = Date.now();
       $("monitor-age").hidden = true;
@@ -1062,7 +1064,8 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
       body.innerHTML = visible.map((r) => {
         const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
         const t = Number.isFinite(new Date(r.time * 1000).getTime()) ? requestTime.format(r.time * 1000) : "–";
-        const proj = r.projection == null ? "" : ` <span class="st-badge${r.projection ? " st-badge--reading" : ""}" title="experimental speed projection ${r.projection ? "on" : "off"}">${r.projection ? "ESP" : "stock"}</span>`;
+        const proj = r.control_vector_active ? ' <span class="st-badge st-badge--reading" title="Fixed control vector active">CV</span>' :
+          r.projection == null ? "" : ` <span class="st-badge${r.projection ? " st-badge--reading" : ""}" title="experimental speed projection ${r.projection ? "on" : "off"}">${r.projection ? "ESP" : "stock"}</span>`;
         // #588: the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
         const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
           (r.pcie_share ? ` <span class="muted" title="routed experts the GPU read over PCIe (--pcie-frac) or another GPU computed">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
@@ -1111,7 +1114,8 @@ function renderAbout(eng, hw, st) {
     // #8052: strata-q4-lite's INFO says spec=mtp|off (a word, no mtp_max): the row then names the layer without a count, never "NaN tokens"
     ["Speculation", eng.spec && eng.spec !== "off" && (eng.drafting == null || eng.drafting === "mtp") ? `${Number.isFinite(Number(eng.mtp_max || eng.spec)) ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens` : "MTP draft layer on"}${eng.lookup ? ", prompt lookup on" : ""}` : null],
     ["Images", [health.images && "Chat attachments", health.image_generation && "Image generation"].filter(Boolean).join(" · ") || "off"],
-    ["Experimental speed projection", projectionText(eng.cvec)],
+    ["Control vector (fixed)", fixedProjectionText(eng)],
+    ["Experimental speed projection", eng.hy4_control_vector ? null : projectionText(eng.cvec)],
   ]);
   facts($("facts-hw"), [
     // #5457: the server's reason for the readings it lacks is shown beside a named GPU too (a Mac always has a name)
@@ -1994,7 +1998,9 @@ async function generateReply(opts = {}) {
     body.temperature = 0.2;
     delete body.top_p; delete body.top_k;
   }
-  if (projectionLoaded()) body.experimental_speed_projection = !!settings.esp;
+  const fixedProjection = currentProjectionEngine()?.hy4_control_vector_active === 1;
+  const legacyProjection = projectionLoaded() ? !!settings.esp : null;
+  if (legacyProjection !== null) body.experimental_speed_projection = legacyProjection;
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
 
   const cacheKey = qwen4CacheKey(health.family, body.model, body.reasoning_effort);
@@ -2119,7 +2125,8 @@ async function generateReply(opts = {}) {
   if (n && firstAt) {
     const secs = (performance.now() - firstAt) / 1000;
     m.meta = tr("chat.tokens", {one: "{n} token", other: "{n} tokens"}, {n: fmt(n), count: n}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
-             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
+             (fixedProjection ? ` · ${tr("chat.controlVectorOn", "control vector on")}` :
+                legacyProjection !== null ? (legacyProjection ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
   } else if (m.stopped) {
     m.meta = m.interrupted ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
   }
@@ -2529,7 +2536,7 @@ function loadDrawer(s = settings) {
   $("s-math").setAttribute("aria-checked", String(!!s.math));
   $("s-show").setAttribute("aria-checked", String(!!s.show));
   $("s-esp").setAttribute("aria-checked", String(s.esp !== false));
-  $("esp-row").hidden = !projectionLoaded();
+  syncProjectionRows();
   $("s-mcp").setAttribute("aria-checked", String(s.mcp !== false));
   $("s-share").setAttribute("aria-checked", String(sharedOn));
   $("s-list").setAttribute("aria-checked", String(!!s.chatList));
@@ -2578,10 +2585,29 @@ async function saveShared(on, s) {
   if (result?.shared !== on) throw new Error("The server did not confirm the change.");
   return result.shared;
 }
-// the engine was started with the experimental-speed-projection control vector (INFO cvec=...)
+// Keep the fixed Hy4 profile separate from the legacy per-request toggle.
+function currentProjectionEngine() {
+  const eng = lastMetrics?.engine;
+  return eng && eng.model === health.model ? eng : null;
+}
+function fixedProjectionText(eng) {
+  if (eng?.hy4_control_vector !== 1) return null;
+  const layers = String(eng.hy4_control_vector_layers ?? "").replaceAll(":", "–");
+  return eng.hy4_control_vector_active === 1
+    ? tr("drawer.fixedProjectionOn", "Projection on layers {layers}, scale {scale}. Restart to change it.",
+         {layers, scale: eng.hy4_control_vector_scale})
+    : tr("drawer.fixedProjectionZero", "Control vector is loaded with scale 0 (off). Restart to change it.");
+}
 function projectionLoaded() {
-  const c = lastMetrics && lastMetrics.engine ? lastMetrics.engine.cvec : 0;
-  return !!c && c !== "0";
+  const eng = currentProjectionEngine();
+  const c = eng?.cvec;
+  return eng?.hy4_control_vector !== 1 && !!c && c !== "0";
+}
+function syncProjectionRows() {
+  $("esp-row").hidden = !projectionLoaded();
+  const fixed = fixedProjectionText(currentProjectionEngine());
+  $("hy4-cvec-row").hidden = !fixed;
+  $("hy4-cvec-status").textContent = fixed || "";
 }
 function outputs() {
   for (const b of document.querySelectorAll(".seg button")) b.tabIndex = b.getAttribute("aria-checked") === "true" ? 0 : -1;
@@ -2635,7 +2661,8 @@ $("s-apply").onclick = async () => {
   const locked = !!busy || !!panel;
   settings = {thinking: segValue("s-thinking") || "high", temperature: +$("s-temp").value, top_p: +$("s-topp").value,
               top_k: +$("s-topk").value, max: $("s-max").value.trim(), seed: $("s-seed").value.trim(),
-              math: checked("s-math"), show: checked("s-show"), esp: checked("s-esp"), mcp: checked("s-mcp"),
+              math: checked("s-math"), show: checked("s-show"), esp: projectionLoaded() ? checked("s-esp") : prev.esp,
+              mcp: checked("s-mcp"),
               chatList: locked ? !!prev.chatList : checked("s-list"), chatEdit: locked ? !!prev.chatEdit : checked("s-edit"),
               whileBusy: segValue("s-busy") || "wait"};
   const saved = store.set("sampling", {...settings, samplingVersion:1});

@@ -42,7 +42,8 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/engram.cpp src/hy4flash_gguf/attention.cu
                                   src/hy4flash_gguf/engram_layer.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/head.cu
                                   src/hy4flash_gguf/engram_io.cpp
-                                  src/hy4flash_gguf/forward.cu src/hy4flash_gguf/peer_tier.cu src/hy4flash_gguf/kv_cache.cu
+                                  src/hy4flash_gguf/forward.cu src/hy4flash_gguf/control_vector.cu
+                                  src/hy4flash_gguf/control_vector.cpp src/hy4flash_gguf/peer_tier.cu src/hy4flash_gguf/kv_cache.cu
                                   src/hy4flash_gguf/prefill_moe.cu src/hy4flash_gguf/indexer.cu
                                   src/hy4flash_gguf/sampler.cpp src/hy4flash_gguf/conversation_cache.cpp src/hy4flash_gguf/serve.cpp src/hy4flash_gguf/mtp.cu
                                   src/hy4flash_gguf/dfly.cu src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/dfly_policy.cpp)
@@ -110,6 +111,12 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   target_link_libraries(hy4_flash_window_pair_test PRIVATE strata_hy4_flash_own CUDA::cudart)
 endif()
 if(STRATA_BUILD_TESTS)
+  add_executable(hy4_control_vector_cuda_test tests/hy4flash_gguf/control_vector_cuda_test.cu
+                 src/hy4flash_gguf/control_vector.cu src/hy4flash_gguf/control_vector.cpp)
+  target_include_directories(hy4_control_vector_cuda_test PRIVATE include)
+  target_link_libraries(hy4_control_vector_cuda_test PRIVATE CUDA::cudart)
+  add_test(NAME hy4_control_vector_cuda_test COMMAND hy4_control_vector_cuda_test)
+  set_tests_properties(hy4_control_vector_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(router_sigmoid_parity tests/hy4flash_gguf/router_test.cpp)
   target_include_directories(router_sigmoid_parity PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(router_sigmoid_parity PRIVATE strata_hy4_flash_own ${_strata_gpu_runtime_target})

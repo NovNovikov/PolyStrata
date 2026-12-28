@@ -10,6 +10,7 @@ export function SamplingDrawer({ open, onClose }: {
 }) {
     const engine = useStore(s => s.engine);
     const modelId = useStore(s => s.library?.loaded);
+    const hy4 = useStore(s => s.library?.variants.find(v => v.id === s.library?.loaded)?.family === 'hy4-flash');
     const [tab, setTab] = useState<'sampling' | 'advanced'>('sampling');
     const [local, setLocal] = useState<Record<string, number | boolean>>({});
     // What was typed in a number field, kept as text so a half-typed or wrong number can be said so in words (the save stays off until it is right).
@@ -44,7 +45,7 @@ export function SamplingDrawer({ open, onClose }: {
         }
     }
     function reset() {
-        setLocal(Object.fromEntries((engine?.expert ?? []).filter(p => p.id.startsWith('sample.')).map(p => [p.id, p.type === 'toggle' ? Boolean(p.recommended) : Number(p.recommended)])));
+        setLocal(Object.fromEntries((engine?.expert ?? []).filter(p => p.id.startsWith('sample.') && !(hy4 && p.id === 'sample.speedProjection')).map(p => [p.id, p.type === 'toggle' ? Boolean(p.recommended) : Number(p.recommended)])));
         setTyped({});
         setError('');
     }
@@ -72,7 +73,7 @@ export function SamplingDrawer({ open, onClose }: {
       </div> : <div className="stack">
         {tr(slider('sample.repeat', 'Repetition penalty', .5, 3, .01, 'Above 1 discourages repeated text.'))}
         <div className="sampling-number-grid">{tr(numberFields.map(field => { const problem = problemOf(field); const note = problem ? tr(problem.text, problem.args) : null; return <label className="input-field" key={field.id}><span>{tr(field.label)}</span><input className="st-input" type="number" inputMode="numeric" min={field.min} max={field.max} step={1} disabled={pending || !engine} value={typed[field.id] ?? String(Number(value(field.id)))} aria-invalid={problem ? true : undefined} aria-describedby={`response-note-${field.id}`} onChange={e => { const text = e.target.value; setTyped(prev => ({ ...prev, [field.id]: text })); const check = checkWholeNumber(text, field.min, field.max); if (check.ok) setLocal(prev => ({ ...prev, [field.id]: check.value })); }}/><small id={`response-note-${field.id}`} className={problem ? 'field-problem' : 'muted'} role={problem ? 'alert' : undefined}>{note ?? tr(field.id === 'sample.seed' ? '−1 chooses a random seed.' : '0 uses the engine default.')}</small></label>; }))}</div>
-        <div className="response-projection"><div><strong>{tr("Speed projection")}</strong><p className="small muted">{tr("Experimental control vector. Requires a compatible engine with the vector loaded.")}</p></div><button className="st-toggle" role="switch" aria-label={tr("Speed projection")} aria-checked={Boolean(value('sample.speedProjection'))} disabled={pending || !engine} onClick={() => setLocal(prev => ({ ...prev, 'sample.speedProjection': !Boolean(value('sample.speedProjection')) }))}/></div>
+        {!hy4 && <div className="response-projection"><div><strong>{tr("Speed projection")}</strong><p className="small muted">{tr("Experimental control vector. Requires a compatible engine with the vector loaded.")}</p></div><button className="st-toggle" role="switch" aria-label={tr("Speed projection")} aria-checked={Boolean(value('sample.speedProjection'))} disabled={pending || !engine} onClick={() => setLocal(prev => ({ ...prev, 'sample.speedProjection': !Boolean(value('sample.speedProjection')) }))}/></div>}
       </div>)}
     </div>
     {tr(error ? <p className="inline-error" role="alert">{tr(error)}</p> : null)}

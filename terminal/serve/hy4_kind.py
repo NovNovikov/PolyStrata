@@ -173,7 +173,45 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--vision-mode", vmode]
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     args = [a for a in args if a != "--prompt-cache-spread"]
+    validate_control_vector_args(cfg, args)
     return args
+
+
+def validate_control_vector_args(cfg: dict, args: list[str]) -> None:
+    flags = {"--cvec", "--cvec-scale", "--cvec-layers"}
+    if "--cvec-check" in args:
+        raise ValueError("--cvec-check only validates a file; remove it from the server profile")
+    if any(arg.partition("=")[0] in flags and "=" in arg for arg in args):
+        raise ValueError("control-vector options and values must be separate arguments")
+    if not flags.intersection(args):
+        return
+    if "--cvec" not in args:
+        raise ValueError("--cvec-scale and --cvec-layers require --cvec FILE.gguf")
+    if cfg.get("backend") not in (None, "", "cuda"):
+        raise ValueError("Hy4.1 control vectors require the CUDA GGUF engine")
+    # CUDA's native runner validates the actual device flags. The launcher
+    # must also refuse a multi-GPU config even if no flags were added.
+    from serve.server_parts.engines import gpu_list
+    if len(gpu_list(cfg)) > 1:
+        raise ValueError("Hy4.1 control vectors require one CUDA GPU per worker")
+    if isinstance(cfg.get("parallel"), int) and cfg["parallel"] > 1:
+        raise ValueError("Hy4.1 control vectors require one request slot per worker")
+    for i, arg in enumerate(args):
+        flag, eq, value = arg.partition("=")
+        if flag in ("--parallel", "--batch", "--slots"):
+            if not eq:
+                value = args[i + 1] if i + 1 < len(args) else ""
+            if value not in (("1",) if flag == "--parallel" else ("0", "1")):
+                raise ValueError("Hy4.1 control vectors require one request slot per worker")
+
+
+def requested_control_vector(engine) -> bool:
+    info = getattr(engine, "info", None) or {}
+    if info.get("hy4_control_vector") == 1:
+        return True
+    # A lazily loaded worker does not have INFO yet.
+    spawn = getattr(engine, "spawn", None)
+    return bool(spawn and "--cvec" in spawn[1])
 
 
 def encode_path(path) -> str:
@@ -216,6 +254,9 @@ def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str
 def refuse(engine, req: dict) -> None:
     """A request for something this engine cannot do is a 400 with the reason, never a silent difference in the answer."""
     from serve.server_parts.core import top_logprobs
+    info = getattr(engine, "info", None) or {}
+    if info.get("hy4_control_vector") == 1 and info.get("hy4_control_vector_active") == 1 and req.get("experimental_speed_projection") is False:
+        raise ValueError("Hy4.1 control vector is fixed for this worker: restart without --cvec to disable it")
     if getattr(engine, "hy4_engine", False) is True and top_logprobs(req) is not None:
         raise ValueError(REFUSED["logprobs"])
 

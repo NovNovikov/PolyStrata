@@ -30,6 +30,14 @@ test('only the Expert settings that differ from their defaults are sent; the thi
   assert.deepEqual(BUDGETS, [2048, 8192, 32768]); assert.equal(nearestBudget(0), 0); assert.equal(nearestBudget(5000), 2048); assert.equal(nearestBudget(7000), 8192); assert.equal(nearestBudget('32768'), 32768);
 });
 
+test('Hy4.1 does not inherit the desktop ESP switch; explicit API fields stay explicit', () => {
+  const sampling = { temperature: 0.3, experimental_speed_projection: false };
+  const b = { model: 'hy4-flash-q5_k_m', messages: [] };
+  assert.deepEqual(shapeBody(b, { sampling }), { ...b, temperature: 0.3 });
+  assert.equal(shapeBody({ ...b, model: 'qwen' }, { sampling }).experimental_speed_projection, false);
+  assert.equal(shapeBody({ ...b, experimental_speed_projection: false }, { sampling }).experimental_speed_projection, false);
+});
+
 test('only this computer and private networks are shaped, never a cloud address', () => {
   for (const ok of ['http://127.0.0.1:8080/v1', 'http://localhost:11434/v1', 'http://192.168.1.20:8080', 'http://10.0.0.5/v1', 'http://172.20.1.1/v1', 'http://z440.local:8080', 'http://[::1]:9/v1']) assert.equal(isPrivateHost(ok), true, ok);
   for (const no of ['https://api.openai.com/v1', 'http://8.8.8.8/v1', 'http://172.32.0.1/v1', 'http://example.com', 'nonsense']) assert.equal(isPrivateHost(no), false, no);

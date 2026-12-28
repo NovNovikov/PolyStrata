@@ -1230,6 +1230,11 @@ class StrataEngine:
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
+        if "--cvec" in args and self.info.get("hy4_control_vector") != 1:
+            # An older native executable may ignore unknown flags and report READY
+            # anyway. Never serve a request on a silently different model.
+            self.close()
+            raise EngineDied("this engine did not load the requested Hy4.1 control vector; use the updated CUDA engine")
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
@@ -1607,10 +1612,11 @@ class StrataEngine:
                     self.__init__(*self.spawn)
                     break
                 except RuntimeError:
-                    try:
-                        self.proc.wait(timeout=60)
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
+                    if self.proc is not None:
+                        try:
+                            self.proc.wait(timeout=60)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
                     if i == tries - 1:
                         raise
                     print(f"[strata] the engine did not start (try {i + 1} of {tries}); again in "
@@ -4799,6 +4805,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         parallel = cfg.get("parallel")
         if isinstance(parallel, int) and not isinstance(parallel, bool) and parallel > 1 and "--parallel" not in args:
             args += ["--parallel", str(parallel)]
+        hy4_kind.validate_control_vector_args(cfg, args)
         engine_exe = exe or cfg.get("exe")
         args = conversation_cache_budget_args(args, engine_exe, announce, cwd=cfg.get("cwd"), min_mib=0)
         args = conversation_cache_min_tokens_args(args, engine_exe)
@@ -6693,6 +6700,12 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
+        # A fixed-profile Hy4 Web UI cannot edit the separate legacy toggle.
+        # Updating other settings there must not erase a Qwen/other-model choice.
+        key = "experimental_speed_projection"
+        if (isinstance(defaults, dict) and defaults and key not in defaults and key in self.shared and
+                hy4_kind.requested_control_vector(self.engine)):
+            defaults = {**defaults, key: self.shared[key]}
         self.shared = clean_shared_defaults(defaults, hy4=self.hy4, nemochonk=getattr(self, "nemochonk", False),
                                             muse=getattr(self, "muse", False))
         if self.shared_path:
@@ -7889,6 +7902,10 @@ class Service:
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
         )
         defaults = {**card, **self.sampling_defaults, **self.shared}
+        # A legacy toggle saved on another model is not a request to change
+        # this worker's fixed profile. Do not mutate the user's shared settings.
+        if hy4_kind.requested_control_vector(self.engine):
+            defaults.pop("experimental_speed_projection", None)
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
@@ -8617,8 +8634,10 @@ class Service:
                         if st.get("busy") and not timed_out:
                             last = request_stats(segments)          # only this request's own DONEs count
                             started = st.get("started", time.time())
-                            cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
+                            engine_info = getattr(self.engine, "info", {}) or {}
+                            cvec = engine_info.get("cvec", 0)
                             loaded = str(cvec) not in ("0", "", "None")
+                            fixed_control = engine_info.get("hy4_control_vector_active")
                             hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
                             # #588: the share the GPU read over PCIe (--pcie-frac) or another GPU computed - not in
                             # the hit rate's lookups, which is the VRAM share of the rest (None: an older engine)
@@ -8634,7 +8653,7 @@ class Service:
                             record = ({
                                 "id": request_id,
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
-                                if loaded else None,
+                                if loaded else None, "control_vector_active": fixed_control == 1 if fixed_control is not None else None,
                                 "lora": (sampling or {}).get("lora") is not False
                                 if str(lora_n) not in ("0", "", "None") else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,

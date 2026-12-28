@@ -22,6 +22,8 @@ struct ServeState {
     const std::string* pack = nullptr;
     const Geometry* g = nullptr;
     KvCache* cache = nullptr;
+    std::string control_vector_layers;  ///< actual ranges of the immutable profile; empty if not configured
+    float control_vector_scale = 1.f;
     ForwardOptions* fo = nullptr;          ///< the loop sets `history`, `want_logits` and `logits_last_only`
     std::string vision_shard;
     VisionMode vision_mode = VisionMode::Auto;

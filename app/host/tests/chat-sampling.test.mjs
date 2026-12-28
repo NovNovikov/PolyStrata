@@ -25,6 +25,11 @@ test('direct chat forwards only non-default response settings', async () => {
     assert.equal(body.experimental_speed_projection, false);
     assert.equal(body.max_tokens, 500);
     assert.equal(Object.hasOwn(body, 'top_p'), false);
+    await proxyCompletion({ baseUrl: 'http://example.test/v1', modelId: 'custom-hunyuan', hy4: true, message: 'Hello', onFrame() {} });
+    assert.equal(body.temperature, 0.2);
+    assert.equal(Object.hasOwn(body, 'experimental_speed_projection'), false);
+    await proxyCompletion({ baseUrl: 'http://example.test/v1', modelId: 'qwen', message: 'Hello', onFrame() {} });
+    assert.equal(body.experimental_speed_projection, false, 'another model still gets the saved switch');
   } finally {
     globalThis.fetch = previousFetch;
     get().expert = previousExpert;

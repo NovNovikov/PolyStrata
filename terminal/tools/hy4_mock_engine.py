@@ -16,7 +16,8 @@ import time
 
 KNOWN = {"--serve": 0, "--native": 1, "--model": 1, "--engram": 1, "--vision": 1, "--max-context": 1, "--chunk": 1, "--gpu": 1, "--draft": 1,
          "--vram-experts-gb": 1, "--session-reuse": 1, "--ram-experts-gb": 1, "--engram-cache-mib": 1, "--no-engram": 0, "--kv": 1,
-         "--script": 1, "--record": 1, "--delay": 1}
+         "--script": 1, "--record": 1, "--delay": 1, "--context": 1,
+         "--cvec": 1, "--cvec-scale": 1, "--cvec-layers": 1}
 SAMPLING = {"temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "seed"}
 IGNORED = {"pcie_frac", "spec_min_p", "prefill_pipe"}
 END_IDS = (120025, 120008)
@@ -65,7 +66,7 @@ def main(argv=None) -> int:
     if "--serve" not in opts:
         say("ERR this mock only serves")
         return 2
-    ctx = int(opts.get("--max-context", 8192))
+    ctx = int(opts.get("--context", opts.get("--max-context", 8192)))
     delay = float(opts.get("--delay", 0))
     scripts = []
     if "--script" in opts:
@@ -75,6 +76,10 @@ def main(argv=None) -> int:
     caps = caps_of(os.environ)
     say(f"INFO engine=mock-0 arch=hy4flash backend=mock build=SQ-64 layers=42 images={1 if caps.get('images') == '1' else 0} "
         f"drafter={'dfly2' if '--draft' in opts and opts['--draft'] == 'dfly2' else 'off'}")
+    if "--cvec" in opts and caps.get("cvec") == "1":
+        scale = opts.get("--cvec-scale", "1")
+        say(f"INFO hy4_control_vector=1 hy4_control_vector_active={int(float(scale) != 0)} "
+            f"hy4_control_vector_layers={opts.get('--cvec-layers', '1:41')} hy4_control_vector_scale={scale}")
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []

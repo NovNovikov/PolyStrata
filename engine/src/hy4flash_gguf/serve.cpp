@@ -88,7 +88,7 @@ double ms_since(const std::chrono::steady_clock::time_point& t) {
 /// `GEN <max_new> [key=value ...] <id,id,...>`. The ids are the LAST field, so the keys are everything
 /// between that and max_new - which is the main engine's grammar, not a convenience of this one.
 bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& keep_turn, bool& reuse_prompt, bool& ignore_eos,
-               std::vector<std::int32_t>& ids,
+               bool cvec_active, std::vector<std::int32_t>& ids,
                std::string& err) {
     std::vector<std::string> f;
     for (std::size_t i = 0; i < line.size();) {
@@ -111,6 +111,10 @@ bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& k
         else if (k == "ignore_eos") ignore_eos = v == "1";
         else if (k == "ckpt") keep_turn = std::atoi(v.c_str()) != 0;
         else if (k == "seed") sc.seed = std::strtoull(v.c_str(), nullptr, 10);
+        else if (k == "cvec" && cvec_active && v != "1") {
+            err = "Hy4.1 control vector is fixed for this worker: restart without --cvec to disable it";
+            return false;
+        }
         // every other key is the main engine's and not this one's: ignored rather than refused, so a
         // server that sends one does not lose the request.
     }
@@ -183,6 +187,12 @@ int serve_loop(const ServeState& s) {
         std::printf("INFO conversation_cache_mib=%d conversation_cache_slots=%d\n",
                     s.conversation_cache_mib, s.conversation_cache_slots);
     std::printf("INFO hy4_flash_raw_completion=1\n");
+    // Separate from the legacy cvec= capability: this profile has no
+    // per-request switch and must never advertise one to an older client.
+    if (!s.control_vector_layers.empty())
+        std::printf("INFO hy4_control_vector=1 hy4_control_vector_active=%d hy4_control_vector_layers=%s "
+                    "hy4_control_vector_scale=%.9g\n", s.fo->control_vector != nullptr,
+                    s.control_vector_layers.c_str(), s.control_vector_scale);
     std::printf("READY %d stop\n", s.max_context);
     std::fflush(stdout);
 
@@ -214,7 +224,7 @@ int serve_loop(const ServeState& s) {
         std::string err;
         bool keep_turn = true;
         bool reuse_prompt = true, ignore_eos = false;
-        if (!parse_gen(line, max_new, sc, keep_turn, reuse_prompt, ignore_eos, ids, err)) {
+        if (!parse_gen(line, max_new, sc, keep_turn, reuse_prompt, ignore_eos, s.fo->control_vector != nullptr, ids, err)) {
             std::printf("ERR %s\n", err.c_str());
             std::fflush(stdout);
             continue;

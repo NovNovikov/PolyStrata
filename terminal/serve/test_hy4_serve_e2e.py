@@ -340,6 +340,97 @@ class Hy4Serve(unittest.TestCase):
         prompt = self.tk.decode([int(x) for x in sent[-1].split(",")])
         self.assertIn("reasoning_effort:max", prompt)
 
+    def test_control_vector_startup_profile_and_rejected_request_toggle(self):
+        old = self.cfg_path.read_text(encoding="utf-8")
+        self.addCleanup(self.cfg_path.write_text, old, encoding="utf-8")
+        cfg = json.loads(old)
+        vector = self.dir / "test direction.gguf"
+        self.cfg_path.write_text(json.dumps({**cfg, "sampling": {"experimental_speed_projection": False},
+                                            "user_args": ["--cvec", str(vector), "--cvec-scale", "0.5",
+                                                          "--cvec-layers", "2:39"]}), encoding="utf-8")
+        self.start([self.ids_of("Hi." + END)], caps="cvec=1")
+        self.assertIn(f"--cvec {vector} --cvec-scale 0.5 --cvec-layers 2:39", self.started_line())
+        status, data = self.get("/metrics")
+        self.assertEqual(status, 200, data)
+        engine = json.loads(data)["engine"]
+        self.assertFalse(engine.get("cvec"), "must not advertise a per-request toggle")
+        self.assertEqual(engine["hy4_control_vector_active"], 1)
+        self.assertEqual(engine["hy4_control_vector_layers"], "2:39")
+        status, data = self.call("/settings", {"defaults": {"experimental_speed_projection": False, "temperature": 0.4}})
+        self.assertEqual(status, 200, data)
+        # Saving another setting with the fixed-profile Web UI omits the
+        # legacy switch, but does not erase the existing shared value.
+        status, data = self.call("/settings", {"defaults": {"temperature": 0.6}})
+        self.assertEqual(status, 200, data)
+        self.assertFalse(json.loads(data)["defaults"]["experimental_speed_projection"])
+        self.assertEqual(json.loads(data)["defaults"]["temperature"], 0.6)
+        body = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 10}
+        status, data = self.call("/v1/chat/completions", {**body, "experimental_speed_projection": False})
+        self.assertEqual(status, 400, data)
+        self.assertIn("fixed for this worker", data)
+        self.assertEqual(self.gens(), [])
+        status, data = self.call("/v1/chat/completions", body)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(len(self.gens()), 1)
+        status, data = self.call("/settings", {"defaults": None})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(json.loads(data)["defaults"], {})
+
+    def test_unified_cuda_config_keeps_user_control_vector_flags(self):
+        import shutil
+        old = self.cfg_path.read_text(encoding="utf-8")
+        self.addCleanup(self.cfg_path.write_text, old, encoding="utf-8")
+        cfg = json.loads(old)
+        exe = self.dir / ("strata.cmd" if os.name == "nt" else "strata")
+        shutil.copy2(cfg["exe"], exe)
+        model = self.dir / "Hy4.1-Flash-Q5_K_M.gguf"
+        model.write_bytes(b"fixture")
+        args = ["--native", str(model), "--context", "8192", "--script", str(self.script), "--record", str(self.record)]
+        self.cfg_path.write_text(json.dumps({**cfg, "exe": str(exe), "arch": "hy4-flash", "backend": "cuda",
+                                            "args": args, "gpu": [0], "user_args": ["--cvec", "test vector.gguf"]}),
+                                 encoding="utf-8")
+        self.start([self.ids_of("Hi." + END)], caps="cvec=1")
+        self.assertIn("--cvec test vector.gguf", self.started_line())
+        body = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 10}
+        status, data = self.call("/v1/chat/completions", {**body, "experimental_speed_projection": False})
+        self.assertEqual(status, 400, data)
+        self.assertIn("fixed for this worker", data)
+        self.assertEqual(self.gens(), [])
+        status, data = self.call("/v1/chat/completions", body)
+        self.assertEqual(status, 200, data)
+
+    def test_control_vector_rejects_parallel_slots_before_start(self):
+        self.stop()
+        old = self.cfg_path.read_text(encoding="utf-8")
+        self.addCleanup(self.cfg_path.write_text, old, encoding="utf-8")
+        cfg = json.loads(old)
+        for setting, flags, extra in (
+            ({"parallel": 2}, [], []),
+            ({}, ["--batch", "2"], []),
+            ({}, ["--slots", "2"], []),
+            ({}, [], ["--parallel", "2"]),
+        ):
+            with self.subTest(setting=setting, flags=flags, extra=extra):
+                self.cfg_path.write_text(json.dumps({**cfg, **setting,
+                    "user_args": ["--cvec", "test vector.gguf", *flags]}), encoding="utf-8")
+                result = subprocess.run([sys.executable, str(SERVER), "--engine", "strata", "--config",
+                                         str(self.cfg_path), "--port", str(self.port), *extra],
+                                        cwd=self.dir, env=clean_env(), capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("one request slot per worker", result.stdout + result.stderr)
+
+    def test_legacy_runner_may_not_silently_discard_control_vector(self):
+        self.stop()
+        old = self.cfg_path.read_text(encoding="utf-8")
+        self.addCleanup(self.cfg_path.write_text, old, encoding="utf-8")
+        cfg = json.loads(old)
+        self.cfg_path.write_text(json.dumps({**cfg, "user_args": ["--cvec", "old-runner.gguf"]}), encoding="utf-8")
+        result = subprocess.run([sys.executable, str(SERVER), "--engine", "strata", "--config", str(self.cfg_path),
+                                 "--port", str(self.port)],
+                                cwd=self.dir, env=clean_env(), capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not load the requested Hy4.1 control vector", result.stdout + result.stderr)
+
     def test_the_person_can_turn_the_drafter_off(self):
         cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         self.addCleanup(lambda: self.cfg_path.write_text(json.dumps(cfg), encoding="utf-8"))
