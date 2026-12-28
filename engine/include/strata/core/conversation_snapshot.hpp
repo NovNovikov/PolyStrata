@@ -46,6 +46,13 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, 
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
                             int64_t upto, bool include_index, std::string& error);
+// Disk save of checkpoints/live without a host copy: descriptors over the live pools (sizes from the session
+// geometry, reads via the running-state transfer, chunked by the caller).  Live pools read by the device
+// transfer; no CUDA calls or destination writes here.  Validation mirrors conversation_checkpoint_save
+// (targets, pointers, layer-split refusal is the writer's).  Caller synchronized; session untouched until
+// written.  (Stored checkpoints have their own builder in conversation_file.hpp: pure host code.)
+bool session_live_stream_source(SessionStateSource& out, const SessionState& session, const ModelGeometry& g,
+                                size_t tokens, std::string& error);
 // The bytes of each K/V part (k, v, k_scale, v_scale, pooled) a snapshot of `upto` tokens holds: no state read.
 bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
                                 std::array<uint64_t, 5>& sizes, std::string& error);
@@ -116,15 +123,21 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, S
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
                                   const ModelGeometry& g, std::string& error, bool queued = false);
 
-struct ConversationView {
-    const std::vector<int32_t>& ids;
-    const std::vector<ConversationImageKey>& images;
-    const std::vector<ConversationCheckpoint>& checkpoints;
-    bool cvec;
-#ifdef STRATA_WITH_LOOP
-    uint64_t loop_key = 0;
-#endif
-};
+bool session_stream_snapshot(SavedConversationStream& stream, std::vector<SessionKvSource>& kv,
+                             const ConversationView& view, const SessionState& session,
+                             const ModelGeometry& g, const QsaState& draft, std::string& error,
+                             size_t max_checkpoints = ~size_t(0));
+bool session_stream_snapshot(SavedConversationStream& stream, std::vector<SessionKvSource>& kv,
+                             const ConversationView& view, const SessionState& session,
+                             const ModelGeometry& g, const QsaState* draft, std::string& error,
+                             size_t max_checkpoints = ~size_t(0),
+                             const std::vector<int64_t>& materialized_anchors = {}, int64_t semantic_tail = -1);
+// AUTOSAVE is the actual recorded prompt checkpoint, not a crop of the final recurrent state.
+// The returned stream references live pools and stored checkpoints; they must remain untouched until written.
+bool session_prompt_stream_snapshot(SavedConversationStream& stream, std::vector<SessionKvSource>& kv,
+                                    const ConversationView& view, const SessionState& session,
+                                    const ModelGeometry& g, const QsaState* draft, int64_t prompt_end,
+                                    const std::vector<int64_t>& required, std::string& error);
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session,
                                  const ModelGeometry& g, const QsaState& draft, size_t& bytes, std::string& error);
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,

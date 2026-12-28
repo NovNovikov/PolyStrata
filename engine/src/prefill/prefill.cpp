@@ -104,6 +104,7 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#include "strata/kernels/lora.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/native_dense.hpp"
@@ -6794,12 +6795,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool fused_gdn = false;
                     bool gdn_y_bf16 = false;
+                    const bool out_lora = strata::kernels::lora().covers(strata::kernels::LoraTarget::kMixerOut, l);
 #if !defined(STRATA_GPU_METAL)
                     // gfx12 (STRATA_GDN_CHUNKED=1) or CUDA (STRATA_GDN_FUSE_QK=1): conv and recurrence together
 #ifdef STRATA_WITH_LOOP
-                    bool* const gdn_y_bf16_ptr = (!loop_on && ld_y == 0) ? &gdn_y_bf16 : nullptr;
+                    bool* const gdn_y_bf16_ptr = (!loop_on && ld_y == 0) && !out_lora ? &gdn_y_bf16 : nullptr;
 #else
-                    bool* const gdn_y_bf16_ptr = (ld_y == 0) ? &gdn_y_bf16 : nullptr;
+                    bool* const gdn_y_bf16_ptr = (ld_y == 0) && !out_lora ? &gdn_y_bf16 : nullptr;
 #endif
                     if (!kva_state_only)
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta,
@@ -6830,6 +6832,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
                     }
 #endif
+                    if (!kva_state_only)
+                        strata::kernels::lora_apply_f16(l, m.y_h, ld_y ? ld_y : ZV, T, m.bo, 0, m.cs);   // --lora (y_h: the normalized y)
                     ++gdn_index;
                     if (kva_state_only) {
                         // the layer consumed no expert: its stream entries must still be released, or the issuer
@@ -7301,10 +7305,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                     const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool qsa_o_bf16 = false;
+                    const bool out_lora = strata::kernels::lora().covers(strata::kernels::LoraTarget::kMixerOut, l);
 #ifdef STRATA_WITH_LOOP
-                    bool* const qsa_o_bf16_ptr = (!loop_on && ld_a == 0) ? &qsa_o_bf16 : nullptr;
+                    bool* const qsa_o_bf16_ptr = (!out_lora && !loop_on && ld_a == 0) ? &qsa_o_bf16 : nullptr;
 #else
-                    bool* const qsa_o_bf16_ptr = (ld_a == 0) ? &qsa_o_bf16 : nullptr;
+                    bool* const qsa_o_bf16_ptr = (!out_lora && ld_a == 0) ? &qsa_o_bf16 : nullptr;
 #endif
                     bool gated = false;
 #if defined(STRATA_USE_HIP)
@@ -7378,6 +7383,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #ifdef STRATA_WITH_LOOP
                     if (loop_on) strata::kernels::loop_lora_add_f16(m.attn_h, (int) (ld_a ? ld_a : kQW), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kQsaO, (int) T, m.cs);
 #endif
+                    strata::kernels::lora_apply_f16(l, m.attn_h, ld_a ? ld_a : ZV, T, m.bo, 0, m.cs);   // --lora
                     ++qsa_index;
                     if (!kv_prefetch_after(l + 1, qsa_index)) return false;
                 } else {
@@ -13154,9 +13160,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
                         bool fused_gdn = false;
                         bool gdn_y_bf16 = false;
+                    const bool out_lora = strata::kernels::lora().covers(strata::kernels::LoraTarget::kMixerOut, l);
 #if !defined(STRATA_GPU_METAL)
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, &gdn_y_bf16);
+                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, out_lora ? nullptr : &gdn_y_bf16);
 #endif
                         if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
                         pt.mark(kPfGdnRec, cs);
@@ -13164,6 +13171,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
                         pt.mark(kPfGdnOut, cs);
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, gdn_y_bf16 ? m.y_h : nullptr)) return false;
+                        strata::kernels::lora_apply_f16(l, m.y_h, ZV, T, m.bo, 0, cs);
                         ++gdn_index;
                     } else if (half == 0) {
                         // ======================= QSA (run_impl's, without its debug dumps) =======================
@@ -13307,9 +13315,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                         bool qsa_o_bf16 = false;
+                    const bool out_lora = strata::kernels::lora().covers(strata::kernels::LoraTarget::kMixerOut, l);
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
                                            strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                                        m.Qf, m.attn_h, ZV, T, cs, &qsa_o_bf16);
+                                                                                        m.Qf, m.attn_h, ZV, T, cs, out_lora ? nullptr : &qsa_o_bf16);
                         if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                             m.attn, T, cs)))
                             for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
@@ -13322,6 +13331,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         pt.mark(kPfQsa, cs);
                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, 0, qsa_o_bf16 ? m.attn_h : nullptr)) return false;
+                        strata::kernels::lora_apply_f16(l, m.attn_h, ZV, T, m.bo, 0, cs);
                         ++qsa_index;
                     } else {
                         // ======================= the FFN half: router + shared expert now, the experts later =========

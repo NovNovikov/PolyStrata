@@ -217,6 +217,34 @@ void make_pack(const std::filesystem::path& path, Shape s) {
     require(bool(f), "pack write failed");
 }
 
+// Exercise lifecycle against a real, fully populated pack/ring. An index-only
+// "dummy" pack can test preflight refusal, but cannot load on a CUDA device.
+void deferred_lifecycle(Dflash2Drafter& src) {
+    std::string err;
+    Dflash2Drafter dst;
+    require(dst.clone_alloc(src, err), err);
+
+    require(src.defer_rows(100, 3, err) != nullptr, err);
+    require(src.has_deferred() && src.deferred_hi() == 103, "source deferred range not recorded");
+    src.reset();
+    require(!src.has_deferred() && src.deferred_hi() == 0, "reset retained deferred rows from the old prefix");
+
+    require(dst.defer_rows(200, 4, err) != nullptr, err);
+    require(dst.has_deferred() && dst.deferred_hi() == 204, "destination deferred range not recorded");
+    require(dst.copy_state_from(src, err), err);
+    require(!dst.has_deferred() && dst.deferred_hi() == 0, "state copy retained destination's old deferred rows");
+
+    require(src.defer_rows(300, 2, err) != nullptr, err);
+    require(src.has_deferred() && src.deferred_hi() == 302, "source's new deferred range not recorded");
+    require(dst.defer_rows(400, 1, err) != nullptr, err);
+    require(dst.copy_state_from(src, err), err);
+    require(!dst.has_deferred() && dst.deferred_hi() == 0, "state copy transferred unflushed deferred rows");
+
+    require(dst.defer_rows(500, 2, err) != nullptr, err);
+    require(dst.has_deferred() && dst.deferred_hi() == 502, "new deferred range did not start cleanly");
+    std::puts("deferred-row reset and copy verified with the complete Qwen4 pack");
+}
+
 void graph(const std::filesystem::path& dir, Shape s) {
     const auto pack = dir / ("synthetic-df2-" + std::to_string(s.hidden) + ".pack");
     make_pack(pack, s);
@@ -246,7 +274,7 @@ void graph(const std::filesystem::path& dir, Shape s) {
     d.note_rows(tokens.data(), ctx, 0);
     int pos = ctx;
     uint64_t hash = 0;
-    for (int n = 1; n <= rows; ++n) {
+    for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16}) {
         int32_t draft[rows - 1];
         float prob[rows - 1];
         require(d.draft(taps.p, n, pos, 5, draft, prob, err), err);
@@ -256,6 +284,12 @@ void graph(const std::filesystem::path& dir, Shape s) {
         std::vector<float> output;
         require(d.debug_rows(output, err), err);
         hash = digest(output.data(), output.size() * sizeof(float), hash);
+        // Wide commits must not just draft: every newly accepted row must reach the drafters' ring.
+        std::vector<float> kv;
+        std::vector<int64_t> row_tags;
+        require(d.debug_ring(kv, row_tags, err), err);
+        for (int j = 0; j < n; ++j)
+            require(row_tags[(pos + j) % d.kRing] == pos + j, "draft did not ingest every context row");
         pos += n;
     }
     check(cudaDeviceSynchronize());
@@ -270,15 +304,49 @@ void graph(const std::filesystem::path& dir, Shape s) {
     require(before == after && tags[0] == 0, "rebuilt KV differs from original");
     check(cudaDeviceSynchronize());
     check(cudaGetLastError());
-    std::printf("graph %d:%d hidden=%d captures=8 replays=%lld rebuilt=%lld hash=%016llx cudaSuccess\n",
+    std::printf("graph %d:%d hidden=%d graph rows=1..8,12,16 replays=%lld rebuilt=%lld hash=%016llx cudaSuccess\n",
                 s.heads, s.kv, s.hidden, (long long)d.rounds, (long long)d.last_rebuilt, (unsigned long long)hash);
+    if (s.hidden == qwen4.hidden) deferred_lifecycle(d);
 }
 } // namespace
 
 int main(int argc, char** argv) {
+    // The target check is a CPU-only part of the production load path. A foreign
+    // pack still reports its mismatch when the test machine has no GPU.
+    if (argc > 1) {
+        try {
+            const auto path = std::filesystem::path(argv[1]) / "df2-foreign-target.pack";
+            const std::string index = "cfg hidden 2048\ncfg vocab 248320\ncfg taps 19,23,27,31,35\n";
+            const uint32_t header[3] = {0x50324644u, 1, (uint32_t) index.size()};
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(header), sizeof(header));
+            out.write(index.data(), index.size());
+            out.close();
+            require(bool(out), "could not write metadata fixture");
+            Dflash2Drafter df2;
+            std::string err;
+            const bool loaded = df2.load(path.string(), 0, err, {2560, 248320, 48, false});
+            std::filesystem::remove(path);
+            require(!loaded && err.find("pack hidden=2048") != std::string::npos &&
+                    df2.device() < 0 && df2.vram_bytes() == 0,
+                    "wrong-target pack reached CUDA instead of a metadata-only rejection: " + err);
+            std::puts("wrong-target pack rejected before CUDA");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "FAIL: %s\n", e.what());
+            return 1;
+        }
+    }
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+        (void) cudaGetLastError();
+        std::puts("dflash2_q4lite_test: no CUDA device, skipped");
+        return 77;
+    }
     try {
+        const bool tc = df2_uses_cuda_tc_attention();
         const char* env = std::getenv("STRATA_DF2_ATTN_TC");
-        const bool tc = !env || env[0] != '0';
+        if (env && env[0] == '1' && !tc)
+            std::puts("dflash2_q4lite_test: this CUDA image/device cannot run the tensor-core path; testing scalar fallback");
         for (Shape s : {flash, qwen4}) {
             for (bool causal : {false, true}) {
                 attention(s, 0, 2048, 2064, tc, causal);

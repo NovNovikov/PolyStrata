@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack the incoai DFlash2 drafter for Qwen3.8-Flash-Next (safetensors) into the engine's runtime file.
+"""Pack the Flash-Next or Qwen4-35B DFlash2 drafter (safetensors) into the engine's DF2P runtime file.
 
     python tools/dflash2_pack.py model.safetensors config.json out.pack [--q4_0] [--q4_0-selector]
     python tools/dflash2_pack.py --convert-selector in.pack out.pack      (a finished Q4_0 pack: its bf16 selector codebooks become Q4_0, nothing else changes)
@@ -122,8 +122,10 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         tensors.append({"name": name, "dtype": dtype, "shape": list(shape), "bytes": len(data)})
         blobs.append(data)
 
-    def mat(name, new=None):
+    def mat(name, new=None, shape=None):
         w = load_tensor(f, name)
+        if shape is not None and w.shape != shape:
+            raise ValueError(f"{name}: expected {shape} from hidden_size and target_layer_ids; got {w.shape}")
         assert w.ndim == 2
         if q4:
             add(new or name, "q4_0", w.shape, quant_q4_0(w))
@@ -135,7 +137,15 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         add(new or name, "f32", w.shape, np.ascontiguousarray(w, np.float32).tobytes())
 
     L = cfg["num_hidden_layers"]
-    mat("fc.weight")
+    hidden = cfg["hidden_size"]
+    taps = dc["target_layer_ids"]
+    if (type(hidden) is not int or hidden <= 0 or not isinstance(taps, list) or not taps
+            or any(type(tap) is not int or tap < 0 for tap in taps) or len(taps) != len(set(taps))
+            or (hidden == 2048 and taps != sorted(taps))):
+        raise ValueError("invalid hidden_size or target_layer_ids")
+    # The projection consumes one full hidden row per target tap, not a
+    # hard-coded Flash-Next width. Keep DF2P v1 byte-compatible with the tag.
+    mat("fc.weight", shape=(hidden, len(taps) * hidden))
     vec("hidden_norm.weight")
     vec("norm.weight")
     for l in range(L):

@@ -653,6 +653,32 @@ int main() {
         check(r_prog >= 1 && r_last_done >= (1u << 20), "progress: take_serial fires progress callbacks");
         sp.close();
     }
+    {   // New SSD peer-refresh/rewritten-tail matching must remain keyed by LoRA mode.
+        ConversationSpill sp;
+        std::string err;
+        const SessionFileIdentity id{4,5};
+        check(sp.open(root, uint64_t(64) << 20, err), "LoRA spill open");
+        SavedConversation off, on;
+        off.live.ids = on.live.ids = {1,2,3};
+        off.lora = false;
+        uint64_t off_serial = 0, on_serial = 0;
+        check(sp.put(off, id, err, &off_serial) && sp.put(on, id, err, &on_serial) && sp.size() == 2,
+              "spill stores both LoRA modes of the same prefix");
+        const std::vector<int64_t> prompt{1,2,3,4};
+#ifdef STRATA_WITH_LOOP
+        check(sp.best(prompt, {}, true, 0, false).serial == off_serial, "LoRA-off spill match");
+        check(sp.drop_superseded({1,2,3,4}, {}, true, 0, {}, true).size() == 1 &&
+              sp.best(prompt, {}, true, 0, false).serial == off_serial, "LoRA-on supersede leaves off on SSD");
+#else
+        check(sp.best(prompt, {}, true, false).serial == off_serial, "LoRA-off spill match");
+        check(sp.drop_superseded({1,2,3,4}, {}, true, {}, true).size() == 1 &&
+              sp.best(prompt, {}, true, false).serial == off_serial, "LoRA-on supersede leaves off on SSD");
+#endif
+        SavedConversation back;
+        check(sp.take_serial(off_serial, id, {}, back, err) && !back.lora,
+              "LoRA mode survives actual SSD read");
+        sp.close();
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

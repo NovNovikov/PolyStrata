@@ -106,6 +106,97 @@ int main() {
               && out.empty() && why == "low RAM", "still refused before copying when reclamation is insufficient");
     }
     {
+        std::vector<ConversationCheckpoint> chain{
+            checkpoint(100), checkpoint(200), checkpoint(300, true),
+            checkpoint(400), checkpoint(500), checkpoint(600)};
+        const std::vector<int64_t> anchors{100, 400};
+        const auto* anchor_storage = chain[3].gdn.data();
+        ConversationCache cache(1u << 20, 10);
+        park(cache, 10);
+        const uint64_t base = session_save_peak_bytes(nullptr, live);
+        const uint64_t needed = base + 2 * (chain[0].bytes() + chain[3].bytes());
+        check(session_save_required_peak_bytes(chain, live, anchors) == needed,
+              "reclaim estimates both required checkpoint copies, not just the legacy selection");
+        check(session_save_required_peak_bytes(chain, live, {100, 999}) == UINT64_MAX,
+              "reclaim cannot estimate a missing required checkpoint");
+        unsigned probes = 0;
+        const uint64_t one_fits = session_save_peak_bytes(&chain[3], live) + floor;
+        deny_alloc = true;
+        const auto r = session_save_reclaim(chain, cache, live, floor, [&]() -> std::optional<uint64_t> {
+            // At first RAM fits either anchor alone, but not the full set. Reclaim until both fit.
+            return ++probes < 5 ? one_fits : needed + floor;
+        }, anchors);
+        deny_alloc = false;
+        check(probes == 5 && r.checkpoints == 3 && r.parked == 1 && chain.size() == 3,
+              "reclaim continues until the entire required set fits, dropping the unrelated deepest checkpoint");
+        check(chain[0].ids.size() == 100 && chain[1].ids.size() == 300 && chain[1].pinned &&
+              chain[2].ids.size() == 400 && chain[2].gdn.data() == anchor_storage && !chain[2].pinned,
+              "all semantic anchors and explicit pins survive in order without copying or retagging");
+        std::vector<ConversationCheckpoint> out; std::string why;
+        check(session_save_checkpoints(chain, live, [&](uint64_t bytes, std::string&) { return bytes <= needed; },
+                                       out, why, 5, anchors) &&
+              out.size() == 2 && out.front().ids.size() == 400 && out.back().ids.size() == 100,
+              "both required anchors reach copying SAVE after reclaim, even when the explicit pin cannot fit");
+        const auto streamed = session_save_reclaim(chain, cache, live, floor, [&] {
+            return std::optional<uint64_t>(session_stream_peak_bytes(live) + floor);
+        }, anchors, true);
+        check(streamed.checkpoints == 0 && streamed.bytes == 0, "streaming does not reclaim for nonexistent copies");
+    }
+    {
+        // The last GEN planned 2, 4 and 20, but was cancelled at 9 (or failed to capture 4).
+        // Both normal SAVE paths must use the materialized list, not the failed/unfinished plan.
+        const std::vector<ConversationCheckpoint> chain{checkpoint(2), checkpoint(3, true), checkpoint(6)};
+        const auto marks = session_materialized_anchors(chain, {2,4,20}, 9);
+        check(marks == std::vector<int64_t>({2,3}),
+              "manual SAVE keeps captured point and pin, omits missing and unreached marks");
+        check(session_materialized_anchors(chain, {}, 9).empty() &&
+              session_materialized_anchors({checkpoint(6)}, {4,20}, 9).empty(),
+              "without any materialized marks the ordinary checkpoint cache remains eligible");
+        check(session_materialized_anchors({checkpoint(2),checkpoint(20)}, {2,20}, 9) == std::vector<int64_t>({2}),
+              "manual SAVE cannot select anything beyond its actual live prefix");
+        std::vector<ConversationCheckpoint> out;
+        std::string why;
+        check(session_save_checkpoints(chain, live, {}, out, why, 6, marks, 30, false) &&
+              out.size() == 2 && out[0].pinned && out[1].ids.size() == 2,
+              "copying manual SAVE takes the real subset despite an incomplete GEN plan");
+        const uint64_t room = session_save_peak_bytes(&chain[1], live);
+        check(session_save_checkpoints(chain, live, [&](uint64_t needed, std::string&) { return needed <= room; },
+                                      out, why, 6, marks, 30, false) &&
+              out.size() == 1 && out[0].pinned,
+              "copying manual SAVE can admit a smaller subset under RAM pressure");
+    }
+    {
+        std::vector<ConversationCheckpoint> chain{checkpoint(2),checkpoint(3,true),checkpoint(6),checkpoint(8)};
+        const auto marks=session_materialized_anchors(chain,{2,6,20},9);
+        const uint64_t room=session_save_peak_bytes(&chain[1],live)+floor; // first choice (pin), not the full set
+        ConversationCache cache(1u << 20,10);
+        park(cache,10);
+        const auto parked_bytes=cache.bytes();
+        unsigned probes=0;
+        const auto freed=session_save_reclaim(chain,cache,live,floor,[&] {
+            ++probes;
+            return std::optional<uint64_t>(room);
+        },marks,false,true,8);
+        check(!freed.parked && !freed.checkpoints && !freed.bytes && probes==1 &&
+              cache.size()==1 && cache.bytes()==parked_bytes && chain.size()==4,
+              "manual SAVE reclaims nothing when the first eligible copy fits but the full set doesn't");
+        std::vector<ConversationCheckpoint> out;
+        std::string why;
+        check(session_save_checkpoints(chain,live,[&](uint64_t needed,std::string&) { return needed <= room-floor; },
+                                      out,why,6,marks,8,false) &&
+              out.size()==1 && out[0].pinned,
+              "manual SAVE succeeds with the very same RAM baseline and no unrelated eviction");
+        // A materialized tail can be the first candidate without itself being a requested mark.
+        // Under genuine pressure reclaim must keep that candidate's storage too.
+        std::vector<ConversationCheckpoint> no_pin{checkpoint(2),checkpoint(3),checkpoint(6),checkpoint(8)};
+        ConversationCache empty(0,0);
+        const auto drops=session_save_reclaim(no_pin,empty,live,floor,[] {
+            return std::optional<uint64_t>(0);
+        },{2,6},false,true,8);
+        check(drops.checkpoints==1 && no_pin.size()==3 && no_pin.back().ids.size()==8,
+              "reclaim preserves the first candidate when it is the optional tail");
+    }
+    {
         std::vector<ConversationCheckpoint> chain;
         ConversationCache cache(0, 0);
         auto r = session_save_reclaim(chain, cache, live, floor, [] { return std::optional<uint64_t>(0); });

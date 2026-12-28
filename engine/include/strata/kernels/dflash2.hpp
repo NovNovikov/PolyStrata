@@ -45,7 +45,9 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 /// q and the planar-quantized output both have row width q_heads * 128.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
-/// Flash-Next geometry (also used by the SYCL backend; SYCL rejects causal mode).
+/// Query (and warm) the active CUDA device's tensor-core dispatch before graph capture.
+bool df2_uses_cuda_tc_attention();
+/// Flash-Next geometry (also used by the SYCL backend).
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
 /// True when the active device runs the CUDA sm_80+ BF16 TC attention path (so a BF16 KV ring is bit-exact and halves KV ring traffic).

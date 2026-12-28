@@ -34,6 +34,8 @@
 
 #include <vector>
 
+#include "strata/core/dflash2_target.hpp"
+
 namespace strata::core {
 
 class NativeHead;
@@ -50,8 +52,8 @@ public:
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
 
-    /// Reads the pack (tools/dflash2_pack.py) to the GPU `device` and allocates the ring and the buffers.
-    bool load(const std::string& pack_path, int device, std::string& err);
+    /// Checks the pack index against `target` before reading the weights to the GPU or allocating the ring.
+    bool load(const std::string& pack_path, int device, std::string& err, Dflash2Target target = {});
     /// The target's embedding and head (and the draft vocabulary file, "" or missing: the whole head).
     /// `head_device` >= 0 and not this card's: the head sits on another card (a layer split's last stage); the draft vocabulary's rows are gathered there and
     /// copied over once, so the drafter can sit on the first stage's card.

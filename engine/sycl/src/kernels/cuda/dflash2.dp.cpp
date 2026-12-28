@@ -234,6 +234,8 @@ constexpr int AS4 = 33;   // local row stride of the Q / K / V tiles in float4 (
 constexpr int PS4 = 9;    // stride of the transposed probabilities P[key][query] in float4 (36 floats)
 }
 
+bool df2_uses_cuda_tc_attention() { return false; }
+
 bool df2_bf16_ring_supported() {
     const char* e = std::getenv("STRATA_DF2_KV_BF16");
     if (e != nullptr && e[0] != '\0') return e[0] == '1';

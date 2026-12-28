@@ -99,7 +99,7 @@ constexpr uint64_t kGoldenHash = 0x70f812b350360d09ull;
 
 bool same_checkpoint(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
     return a.ids == b.ids && a.imgs == b.imgs && a.gdn == b.gdn && a.ple == b.ple && a.tails == b.tails &&
-           a.dead == b.dead && a.block_pos == b.block_pos && a.used == b.used && b.stage_parts.empty();
+           a.dead == b.dead && a.block_pos == b.block_pos && a.used == b.used && a.pinned == b.pinned && b.stage_parts.empty();
 }
 
 bool same(const SavedConversation& a, const SavedConversation& b) {
@@ -358,6 +358,283 @@ int main() {
         // K/V in the image and as sources at once is ambiguous: refused
         check(!session_file_write((dir / "both.bin").string(), original, sources, id, written, error),
               "image K/V plus sources refused");
+    }
+
+
+    // Restore pre-peek: compare against the state the current process already holds. With no
+    // compatible live state or with a needed checkpoint/pin missing, leave the regular read in charge.
+    {
+        auto disk = sample();   // the large K buffer forces the peek to seek across multiple file blocks
+        for (auto& c : disk.checkpoints) c.imgs = disk.live.imgs;
+        disk.live.pinned = disk.checkpoints[0].pinned = true;
+        disk.lora = false;
+#ifdef STRATA_WITH_LOOP
+        disk.loop_key = 0x1234;
+#endif
+        const fs::path p = dir / "held.bin";
+        size_t disk_bytes = 0;
+        check(session_file_write(p.string(), disk, id, disk_bytes, error), "held fixture written");
+        auto live = disk.live;
+        auto points = disk.checkpoints;
+        points.push_back(disk.live);
+        int admitted = 0, progress = 0;
+        SessionReadLimits limits;
+        limits.geometry = disk.geometry;
+        limits.layer_range = {disk.layer_lo, disk.layer_hi};
+        limits.max_tokens = 4096;
+        limits.max_checkpoints = 4;
+        limits.max_kv_layers = disk.kv.size();
+        limits.admit = [&](uint64_t, std::string&) { ++admitted; return false; };
+        limits.progress = [&](uint64_t, uint64_t) { ++progress; };
+        auto view = [&]() {
+#ifdef STRATA_WITH_LOOP
+            return ConversationView{live.ids, live.imgs, points, disk.cvec, disk.loop_key, disk.lora};
+#else
+            return ConversationView{live.ids, live.imgs, points, disk.cvec, disk.lora};
+#endif
+        };
+        auto held = [&](const fs::path& path, const SessionFileIdentity& identity, const ConversationView& active) {
+            size_t depth = 1, bytes = 1;
+            const bool yes = session_file_held(path.string(), identity, active, limits, depth, bytes);
+            if (yes) check(depth == disk.live.ids.size() && bytes == disk_bytes, "held returns disk depth and size");
+            else check(!depth && !bytes, "peek miss clears outputs");
+            return yes;
+        };
+        check(held(p, id, view()), "held at the same depth with both pins");
+        check(admitted == 0 && progress == 0, "held does not admit RAM or report a full transfer");
+        live.ids.push_back(9876);
+        live.imgs.push_back({int64_t(disk.live.ids.size()), 42});
+        check(held(p, id, view()), "deeper live with a materialized boundary is held; later image ignored");
+
+        points.back().pinned = false;
+        check(!held(p, id, view()), "missing pin on the file's live boundary must be restored");
+        points.pop_back();
+        check(!held(p, id, view()), "deeper live without the file's boundary must be restored");
+        points.push_back(disk.live);
+
+        points[0].pinned = false;
+        check(!held(p, id, view()), "missing disk chain pin must be restored");
+        points[0].pinned = true;
+        points[1].pinned = true;
+        check(!held(p, id, view()), "extra live pin despite a disk pin trailer must be restored");
+        points[1].pinned = false;
+        const auto mark = points[1];
+        points.erase(points.begin() + 1);
+        check(!held(p, id, view()), "missing unpinned semantic anchor must be restored");
+        {
+            SavedConversation back;
+            size_t read = 0;
+            auto normal = limits;
+            normal.admit = {};
+            normal.progress = {};
+            check(session_file_read(p.string(), id, back, read, error, normal) &&
+                  same(disk, back) && !back.lora && back.checkpoints[1].ids == mark.ids,
+                  "ordinary restore still supplies the missing semantic checkpoint and pins");
+        }
+        points.push_back(mark);
+        points.back().ids[0] ^= 1;
+        check(!held(p, id, view()), "wrong branch at the same semantic depth must be restored");
+        points.back() = mark;
+        points.back().imgs[0].hash ^= 1;
+        check(!held(p, id, view()), "wrong image at the same semantic depth must be restored");
+        points.back() = mark;
+        points.back().gdn.pop_back();
+        check(!held(p, id, view()), "incomplete running state cannot stand in for a saved checkpoint");
+        points.back() = mark;
+
+        auto changed = view(); changed.lora = !changed.lora;
+        check(!held(p, id, changed), "different effective LoRA flag must be restored");
+        auto changed_cvec = view(); changed_cvec.cvec = !changed_cvec.cvec;
+        check(!held(p, id, changed_cvec), "different effective control-vector flag must be restored");
+#ifdef STRATA_WITH_LOOP
+        auto changed_loop = view(); changed_loop.loop_key = 0;
+        check(!held(p, id, changed_loop), "different effective Loop key must be restored");
+#endif
+        live.imgs[0].hash ^= 1;
+        check(!held(p, id, view()), "different image below the boundary must be restored");
+        live.imgs[0].hash ^= 1;
+        live.imgs.erase(live.imgs.begin());
+        check(!held(p, id, view()), "missing image below the boundary must be restored");
+        live.imgs = disk.live.imgs;
+        live.ids[0] ^= 1;
+        check(!held(p, id, view()), "different token below the boundary must be restored");
+        live.ids = disk.live.ids;
+        live.ids.pop_back();
+        check(!held(p, id, view()), "file deeper than live must be restored");
+        live.ids.clear();
+        check(!held(p, id, view()), "a fresh engine must restore normally");
+        live = disk.live;
+
+        check(!held(p, {id.model ^ 1, id.config}, view()), "peek rejects foreign model");
+        check(!held(p, {id.model, id.config ^ 1}, view()), "peek rejects foreign configuration");
+        limits.layer_range->second++;
+        check(!held(p, id, view()), "peek rejects different layer range");
+        limits.layer_range->second--;
+        (*limits.geometry)[5]++;
+        check(!held(p, id, view()), "peek rejects different geometry");
+        (*limits.geometry)[5]--;
+        check(!held(dir / "missing-held.bin", id, view()), "peek misses a missing file");
+
+        const auto d = slurp(p);
+        const auto bad = dir / "bad-held.bin";
+        auto broken = d; broken.resize(63);
+        spit(bad, broken);
+        check(!held(bad, id, view()) && rejects(bad, id, "size"), "torn header uses normal refusal");
+        broken = d; broken[20] ^= 1;
+        spit(bad, broken);
+        check(!held(bad, id, view()) && rejects(bad, id, "header checksum"), "bad header uses normal refusal");
+        broken = d; broken.pop_back();
+        spit(bad, broken);
+        check(!held(bad, id, view()) && rejects(bad, id, "size"), "torn payload uses normal refusal");
+        broken = d; broken.back() ^= 1;
+        spit(bad, broken);
+        check(!held(bad, id, view()) && rejects(bad, id, "end marker"), "bad end marker uses normal refusal");
+        broken = d;
+        const uint64_t invalid = UINT64_MAX;
+        std::memcpy(broken.data() + broken.size() - 24, &invalid, 8);
+        spit(bad, broken);
+        check(!held(bad, id, view()) && rejects(bad, id, "pin index"), "bad pin index uses normal refusal");
+        broken = d; broken[broken.size() / 2] ^= 1;    // inside the big K buffer (which must never be mounted)
+        spit(bad, broken);
+        check(held(bad, id, view()) && rejects(bad, id, "payload checksum"),
+              "ignoring redundant state does not install its corrupted K/V; a real read still rejects it");
+
+        // Legacy v1 without optional trailers, and an exact live end without a redundant host checkpoint.
+        disk.live.pinned = disk.checkpoints[0].pinned = false;
+        disk.lora = true;
+#ifdef STRATA_WITH_LOOP
+        disk.loop_key = 0;
+#endif
+        points = disk.checkpoints;
+        check(session_file_write(p.string(), disk, id, disk_bytes, error) && held(p, id, view()),
+              "legacy file has a held exact live end without a host checkpoint or trailers");
+        points[0].pinned = true;
+        check(!held(p, id, view()), "legacy file without pins must remove a stale live pin");
+        points[0].pinned = false;
+        points.push_back(disk.live);
+        live.ids.push_back(9876);
+        check(held(p, id, view()), "deeper live may retain additional unpinned points");
+        points.back().pinned = true;
+        check(!held(p, id, view()), "legacy file live boundary must not retain an extra pin");
+        points.back().pinned = false;
+        points.push_back(live);
+        points.back().pinned = false;
+        check(held(p, id, view()), "extra unpinned point above the file depth is harmless");
+        points.back().pinned = true;
+        check(!held(p, id, view()), "extra pin above the saved depth must be restored");
+    }
+
+    // checkpoints/live streamed straight from their vectors (no host copy): byte-identical file
+    {
+        SavedConversation original = sample();
+        original.lora = false;
+        original.live.pinned = original.checkpoints[0].pinned = true;
+        for (auto& c : original.checkpoints) c.imgs = original.live.imgs;
+#ifdef STRATA_WITH_LOOP
+        original.loop_key = 123456;
+#endif
+        SavedConversationStream stream;
+        stream.geometry = original.geometry; stream.layer_lo = original.layer_lo;
+        stream.layer_hi = original.layer_hi; stream.cvec = original.cvec;
+        stream.lora = original.lora;
+#ifdef STRATA_WITH_LOOP
+        stream.loop_key = original.loop_key;
+#endif
+        auto stream_entry = [&](const ConversationCheckpoint& c) {
+            SavedConversationStreamCheckpoint e;
+            e.ids = &c.ids; e.imgs = &c.imgs; e.used = c.used; e.pinned = c.pinned;
+            check(session_checkpoint_stream_source(e.state, c, error), "checkpoint stream source");
+            return e;
+        };
+        stream.live = stream_entry(original.live);
+        for (const auto& c : original.checkpoints) stream.checkpoints.push_back(stream_entry(c));
+        std::vector<SessionKvSource> sources;
+        for (const auto& k : original.kv) {
+            SessionKvSource s;
+            s.format = k.format; s.cells = k.cells; s.heads = k.heads; s.head_dim = k.head_dim;
+            s.page_size = k.page_size; s.pooled_rows = k.pooled_rows; s.idx_dim = k.idx_dim;
+            const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+            for (size_t i = 0; i < 5; ++i) s.sizes[i] = parts[i]->size();
+            s.read = [parts](size_t part, size_t offset, void* dst, size_t n) {
+                return parts[part]->read(dst, offset, n);
+            };
+            sources.push_back(std::move(s));
+        }
+        const fs::path p = dir / "streamed-checkpoints.bin";
+        size_t n1 = 0, n2 = 0;
+        check(session_file_write_stream(p.string(), stream, sources, id, n1, error),
+              "streamed checkpoints write succeeds");
+        check(session_file_write((dir / "captured-checkpoints.bin").string(), original, id, n2, error),
+              "captured checkpoints write succeeds");
+        check(n1 == n2 && slurp(p) == slurp(dir / "captured-checkpoints.bin"),
+              "streamed checkpoints equal the captured write");
+        SavedConversation readback;
+        check(session_file_read(p.string(), id, readback, n1, error) &&
+              same(original, readback) && !readback.lora,
+              "pins survive captured and streamed files without changing LoRA state");
+#ifdef STRATA_WITH_LOOP
+        check(readback.loop_key == original.loop_key, "pin trailer coexists with Loop key");
+#endif
+        // A shared (COW) checkpoint's public vectors are empty: stream and held must
+        // use the immutable payload, without detaching it or silently omitting running state.
+        auto frozen = original;
+        ckpt_freeze_shared(frozen.live);
+        for (auto& c : frozen.checkpoints) ckpt_freeze_shared(c);
+        check(frozen.live.shared_payload && frozen.live.gdn.empty() &&
+              frozen.checkpoints[0].shared_payload && frozen.checkpoints[0].dead.empty(),
+              "fixture really uses shared checkpoint payloads");
+        auto shared_stream = stream;
+        shared_stream.live = stream_entry(frozen.live);
+        shared_stream.checkpoints.clear();
+        for (const auto& c : frozen.checkpoints) shared_stream.checkpoints.push_back(stream_entry(c));
+        const auto shared_path = dir / "shared-streamed-checkpoints.bin";
+        size_t shared_bytes = 0;
+        check(session_file_write_stream(shared_path.string(), shared_stream, sources, id, shared_bytes, error) &&
+              shared_bytes == n2 && slurp(shared_path) == slurp(p),
+              "COW streaming writes byte-identical complete payloads");
+        SavedConversation from_shared;
+        check(session_file_read(shared_path.string(), id, from_shared, shared_bytes, error) &&
+              same(original, from_shared) && !from_shared.lora,
+              "COW stream roundtrip restores all state vectors and pins");
+        auto shared_chain = frozen.checkpoints;
+        shared_chain.push_back(frozen.live);
+        auto deeper = frozen.live.ids;
+        deeper.push_back(9876);
+#ifdef STRATA_WITH_LOOP
+        const ConversationView held_view{deeper, frozen.live.imgs, shared_chain, frozen.cvec, frozen.loop_key, frozen.lora};
+#else
+        const ConversationView held_view{deeper, frozen.live.imgs, shared_chain, frozen.cvec, frozen.lora};
+#endif
+        size_t held_tokens = 0, held_bytes = 0;
+        check(session_file_held(shared_path.string(), id, held_view, {}, held_tokens, held_bytes) &&
+              held_tokens == original.live.ids.size() && held_bytes == shared_bytes,
+              "COW live chain holds the complete disk prefix and pins");
+        // Damaged pin indices are rejected even before the payload checksum is read.
+        auto malformed = slurp(p);
+        uint64_t bad = original.checkpoints.size() + 1;
+        std::memcpy(malformed.data() + malformed.size() - 24, &bad, 8);
+        const fs::path bad_pin = dir / "bad-pin.bin";
+        spit(bad_pin, malformed);
+        check(rejects(bad_pin, id, "invalid saved pin index"), "pin outside the saved chain rejected");
+        bad = 0;
+        std::memcpy(malformed.data() + malformed.size() - 24, &bad, 8);
+        spit(bad_pin, malformed);
+        check(rejects(bad_pin, id, "invalid saved pin index"), "duplicate pin index rejected");
+        // a failing stream source leaves no file
+        auto broken = stream;
+        broken.live.state.read = [](size_t, size_t, void*, size_t) { return false; };
+        const fs::path q = dir / "broken-stream.bin";
+        check(!session_file_write_stream(q.string(), broken, sources, id, n2, error),
+              "failing stream source fails the write");
+        check(!fs::exists(q) && no_temp(dir), "failed streamed write leaves no file");
+        // the preflight win: no checkpoint or live copies in the streamed peak
+        SessionSaveLive live{1000000, 1000, 1, 3};
+        const uint64_t captured = session_save_peak_bytes(&original.checkpoints[0], live);
+        const uint64_t streamed = session_stream_peak_bytes(live);
+        check(streamed < captured, "streamed preflight needs less than the captured one");
+        check(streamed == (16u << 20) + (uint64_t(1) << 20) + 1000 * 4 + (uint64_t)sizeof(ConversationImageKey) +
+                           3 * (sizeof(SessionKvSource) + 256),
+              "streamed preflight is buffer plus directory only");
     }
 
     // the configuration fingerprint: every field counts, doubles by their exact bits
@@ -678,6 +955,52 @@ int main() {
         check(session_phase_limit_s(0) == 60 && session_phase_limit_s(1198691396) == 60 + (1198691396 >> 22) &&
               session_phase_limit_s(UINT64_MAX) == 3600, "phase limit: 60 s + 1 s per 4 MiB, at most an hour");
     }
+    // Copying SAVE filters before spending RAM, and optional tail copies never crowd out the anchors.
+    {
+        const std::vector<ConversationCheckpoint> chain{
+            checkpoint(150, 2), checkpoint(140, 3), checkpoint(130, 4),
+            checkpoint(100, 5), checkpoint(80, 6), checkpoint(10, 7)};
+        const std::vector<int64_t> anchors{10, 80, 130};
+        const SessionSaveLive live{};
+        const uint64_t need = session_save_peak_bytes(nullptr, live) +
+                              2 * (chain[2].bytes() + chain[4].bytes() + chain[5].bytes());
+        const uint64_t with_tail = need + 2 * chain[0].bytes();
+        std::vector<ConversationCheckpoint> out;
+        std::vector<uint64_t> asked;
+        std::string why;
+        uint64_t budget = with_tail;
+        const auto admit = [&](uint64_t bytes, std::string& w) {
+            check(out.empty(), "semantic SAVE: all admission decisions precede the first copy");
+            asked.push_back(bytes);
+            if (bytes <= budget) return true;
+            w = "low RAM";
+            return false;
+        };
+        check(session_save_checkpoints(chain, live, admit, out, why, 6, anchors, 150) &&
+              asked == std::vector<uint64_t>{need, with_tail} && out.size() == 4 &&
+              same_checkpoint(out[0], chain[0]) && same_checkpoint(out[1], chain[2]) &&
+              same_checkpoint(out[2], chain[4]) && same_checkpoint(out[3], chain[5]),
+              "semantic SAVE: four-state budget saves the three anchors plus tail, not unrelated deeper states");
+        budget = need;
+        asked.clear();
+        check(session_save_checkpoints(chain, live, admit, out, why, 6, anchors, 150) &&
+              asked == std::vector<uint64_t>{need, with_tail} && out.size() == 3 &&
+              same_checkpoint(out[0], chain[2]) && same_checkpoint(out[1], chain[4]) &&
+              same_checkpoint(out[2], chain[5]), "semantic SAVE: drop optional tail before any required anchor");
+        asked.clear();
+        check(session_save_checkpoints(chain, live, admit, out, why, 3, anchors, 150) &&
+              asked == std::vector<uint64_t>{need} && out.size() == 3,
+              "semantic SAVE: reserve the file's slots for the required set");
+        budget = need - 1;
+        asked.clear();
+        check(!session_save_checkpoints(chain, live, admit, out, why, 6, anchors, 150) &&
+              asked == std::vector<uint64_t>{need} && out.empty() && why == "low RAM",
+              "semantic SAVE: insufficient RAM refuses before copying any part of the required set");
+        asked.clear();
+        check(!session_save_checkpoints(chain, live, admit, out, why, 6, {10, 81, 130}, 150) &&
+              asked.empty() && out.empty() && why == "a requested semantic checkpoint is missing",
+              "semantic SAVE: a missing anchor refuses before admission");
+    }
     // A: the SAVE's RAM preflight comes BEFORE the checkpoint is copied
     {
         std::vector<ConversationCheckpoint> chain;
@@ -713,8 +1036,8 @@ int main() {
         for (size_t i = 0; same_chain && i < chain.size(); ++i) same_chain = same_checkpoint(chain[i], before[i]);
         check(same_chain, "save: a refusal leaves the live checkpoints untouched");
         const auto agree = [&](uint64_t, std::string&) { return true; };
-        check(session_save_checkpoints(chain, live, agree, out, why) && out.size() == 1 &&
-              same_checkpoint(out[0], chain[1]), "save: admitted, the deepest checkpoint is copied");
+        check(session_save_checkpoints(chain, live, agree, out, why) && out.size() == chain.size() &&
+              same_checkpoint(out[0], chain[1]), "save: admitted, every checkpoint is copied, deepest first");
         check(session_save_checkpoints({}, live, agree, out, why) && out.empty(), "save: no checkpoints, none copied");
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(STRATA_NO_RLIMIT_TEST)
         // under a real address-space limit that cannot hold one more copy: the refusal comes first, no bad_alloc;
@@ -748,6 +1071,46 @@ int main() {
         check(fat[0].gdn.size() == (256u << 20) && fat[0].gdn[12345] == 0x22 &&
               slurp(old_file) == std::vector<char>(9, 'o'), "save: live state and the old file intact");
 #endif
+    }
+    // Two heads, partial last page. The underlying descriptor refuses any read of a future row,
+    // including the spare pooled row. Exercise every possible cross-boundary slice, not just full parts.
+    {
+        const std::array<uint8_t, 4> spare{250,251,252,253};
+        for (bool index : {false,true}) for (int end : {4,5,7,8}) {
+            SessionKvSource k;
+            const size_t page = 4, heads = 2, cells = (end + 3) / 4 * 4;
+            k.cells=cells; k.page_size=page; k.heads=heads; k.idx_dim=1;
+            k.pooled_rows=index ? end / 4 + 1 : 0;
+            k.sizes={cells*heads*3,cells*heads*2,cells*heads,0,size_t(k.pooled_rows)*4};
+            auto readable=[=](size_t p, size_t byte) {
+                if (p==4) return byte < k.sizes[4]-4;
+                const size_t row=byte/(k.sizes[p]/(heads*cells));
+                return row/(heads*page)*page+row%page < size_t(end);
+            };
+            k.read=[&](size_t p,size_t at,void* d,size_t n) {
+                for (size_t j=0;j<n;++j) {
+                    if (!readable(p,at+j)) return false;
+                    static_cast<uint8_t*>(d)[j]=static_cast<uint8_t>(1+p+at+j);
+                }
+                return true;
+            };
+            check(session_prefix_kv_source(k,end,index ? spare.data() : nullptr,index ? spare.size() : 0,error),
+                  "assemble prefix K/V descriptor");
+            for (size_t p=0;p<5;++p) {
+                bool exact=true;
+                for (size_t at=0;at<=k.sizes[p];++at) for (size_t n=0;n<=k.sizes[p]-at;++n) {
+                    std::vector<uint8_t> v(n);
+                    if (!k.read(p,at,v.data(),n)) { exact=false; break; }
+                    for (size_t j=0;j<n;++j) {
+                        const size_t pos=at+j;
+                        const uint8_t expected=readable(p,pos) ? uint8_t(1+p+pos) :
+                            p==4 ? spare[pos-(k.sizes[4]-4)] : uint8_t(0);
+                        if (v[j]!=expected) exact=false;
+                    }
+                }
+                check(exact,"no future bytes read: exact cell masks and historical spare row");
+            }
+        }
     }
     // Opt-in pressure reclamation does not change the selected file bytes, even with pin=N.
     for (bool pin : {false, true}) {

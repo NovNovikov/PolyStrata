@@ -285,6 +285,29 @@ void gdsf_eviction_policy() {
         return p;
     };
 
+    // Equal token prefixes in opposite LoRA modes cost separate prefills. A short unrelated
+    // entry, not either 100K conversation, must be the GDSF victim under memory pressure.
+    {
+        ConversationCache c(size_t(512) << 20, 3);
+        c.set_gdsf(true);
+        const auto long_ids = make_tokens(301, 100000);
+        auto off = make_conv(long_ids, 1u << 20);
+        off.lora = false;
+        check(c.put(std::move(off)) && c.put(make_conv(long_ids, 1u << 20)), "gdsf: park both LoRA modes");
+#ifdef STRATA_WITH_LOOP
+        const uint64_t off_serial = c.best(probe(long_ids), {}, true, 0, false).serial;
+#else
+        const uint64_t off_serial = c.best(probe(long_ids), {}, true, false).serial;
+#endif
+        const uint64_t on_serial = c.best(probe(long_ids), {}, true).serial;
+        const auto short_ids = make_tokens(302, 10);
+        check(c.put(make_conv(short_ids, 1u << 20)), "gdsf: park short unrelated conversation");
+        const uint64_t short_serial = c.best(probe(short_ids), {}, true).serial;
+        check(c.evict_oldest(), "gdsf: trigger memory-pressure eviction");
+        check(off_serial && on_serial && short_serial && c.find(off_serial) && c.find(on_serial) && !c.find(short_serial),
+              "gdsf: opposite LoRA modes do not cover each other's cached tokens");
+    }
+
     // 2. W2: 32K parent + 5x 2K subagent burst (slots = 4).
     // Default-OFF FIFO evicts the 32K parent on subagent 4; GDSF protects it across all 5 subagents.
     {
@@ -1848,6 +1871,28 @@ int main() {
 
         check(conversation_checkpoints_prefixing(checks, live, true).empty(),
               "#2518: an image prompt carries no checkpoints (its tokens do not match again)");
+    }
+    {   // GDSF and rewritten-tail superseding may not merge states with different adapter modes.
+        ConversationCache cache(1u << 20, 8);
+        auto off = image({1, 2, 3});
+        off.lora = false;
+        auto on = image({1, 2, 3});
+        check(cache.put(std::move(off)) && cache.put(std::move(on)) && cache.size() == 2,
+              "LoRA mode isolates GDSF/cache publication of otherwise identical prefixes");
+        const std::vector<int64_t> prompt{1, 2, 3, 4};
+#ifdef STRATA_WITH_LOOP
+        const auto m = cache.best(prompt, {}, true, 0, false);
+        check(m.tokens == 3 && cache.find(m.serial) && !cache.find(m.serial)->lora, "LoRA-off match selects its own state");
+        check(cache.drop_superseded({1,2,3,4}, {}, {}, true, nullptr, 0, true) == 1 &&
+              cache.size() == 1 && cache.best(prompt, {}, true, 0, false).tokens == 3,
+              "superseding LoRA-on leaves LoRA-off state unchanged");
+#else
+        const auto m = cache.best(prompt, {}, true, false);
+        check(m.tokens == 3 && cache.find(m.serial) && !cache.find(m.serial)->lora, "LoRA-off match selects its own state");
+        check(cache.drop_superseded({1,2,3,4}, {}, {}, true, nullptr, true) == 1 &&
+              cache.size() == 1 && cache.best(prompt, {}, true, false).tokens == 3,
+              "superseding LoRA-on leaves LoRA-off state unchanged");
+#endif
     }
     gdsf_eviction_policy();
     std::printf("conversation_cache_test: %d checks passed\n", checks);

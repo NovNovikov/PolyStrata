@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <cstring>
@@ -183,6 +185,69 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         ss.ple_prev[0] = ss.ple_prev[1] = -1;
         copy_calls = sync_calls = fail_copy = fail_sync = 0;
     };
+    if (!zero_qsa) {
+        // The pre-decode checkpoint at five tokens and the live device at nine deliberately differ.
+        // AUTO saves and reloads the former; normal SAVE represents the latter.
+        check(conversation_state_sizes(g,z,error),"restore geometry of fixture after deliberate invalid size probes");
+        std::vector<ConversationCheckpoint> checkpoints{checkpoint(2),checkpoint(3),checkpoint(5),checkpoint(7)};
+        checkpoints[1].pinned=true;   // independent of required marks; 7 must not appear
+        auto& end=checkpoints[2];
+        std::fill(end.gdn.begin(),end.gdn.end(),0x29);
+        std::fill(end.dead.begin(),end.dead.end(),0x11);
+        const ConversationView v{image.live.ids,image.live.imgs,checkpoints,false};
+        auto off=v; off.lora=false;
+#ifdef STRATA_WITH_LOOP
+        off.loop_key=0x44;
+#endif
+        const auto path=std::filesystem::temp_directory_path()/("strata-prompt-only-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+        const SessionFileIdentity id{555,777};
+        for (const QsaState* mtp : {static_cast<const QsaState*>(nullptr),static_cast<const QsaState*>(&draft.st)}) {
+            reset();
+            SavedConversationStream stream;
+            std::vector<SessionKvSource> sources;
+            check(!session_prompt_stream_snapshot(stream,sources,off,ss,g,mtp,6,{2},error),"AUTOSAVE refuses missing live prompt checkpoint");
+            check(!session_prompt_stream_snapshot(stream,sources,off,ss,g,mtp,5,{4},error),"AUTOSAVE refuses absent required anchor");
+            check(!session_prompt_stream_snapshot(stream,sources,off,ss,g,mtp,5,{7},error),"AUTOSAVE refuses required anchor in generated suffix");
+            check(stream.live.ids==nullptr && sources.empty(),"failed AUTOSAVE did not publish partial descriptors");
+            error.clear();
+            const bool saved=session_prompt_stream_snapshot(stream,sources,off,ss,g,mtp,5,{2,5},error);
+            if (!saved) std::fprintf(stderr,"prefix AUTOSAVE: %s\n",error.c_str());
+            check(saved,"AUTOSAVE historical prefix");
+            check(stream.live.ids==&end.ids && stream.checkpoints.size()==2 &&
+                  stream.checkpoints.front().ids==&checkpoints[1].ids && stream.checkpoints.front().pinned &&
+                  sources.size()==size_t(ss.qsa_alloc)+(mtp?1:0),"pinned and required chain; no live generation or phantom MTP");
+            size_t bytes=0;
+            check(session_file_write_stream(path.string(),stream,sources,id,bytes,error),"AUTOSAVE streamed file published");
+            SessionReadLimits limits;
+            SavedConversation got;
+            check(conversation_session_read_limits(limits,ss,g,mtp,96,2,error) &&
+                  session_file_read(path.string(),id,got,bytes,error,limits),"AUTOSAVE file within runtime read limits");
+            check(!got.lora && !got.cvec && got.live.ids==end.ids && got.live.gdn==end.gdn &&
+                  got.live.dead==end.dead && got.checkpoints[0].pinned,"historical state and identity, not current decode");
+#ifdef STRATA_WITH_LOOP
+            check(got.loop_key==off.loop_key,"historical snapshot retains Loop key");
+#endif
+            check(conversation_snapshot_validate(got,ss,g,mtp,error) &&
+                  conversation_snapshot_restore(got,ss,g,mtp,error)==ConversationRestore::restored,
+                  "restore real prefix snapshot under CPU-backed transfers");
+            check(gdn==end.gdn && ss.ple_prev[1]==5,"restored prefix recurrent state and history");
+            reset();
+            const auto marks=session_materialized_anchors(checkpoints,{2,4,20},off.ids.size());
+            check(session_stream_snapshot(stream,sources,off,ss,g,mtp,error,2,marks,30) &&
+                  stream.live.ids->size()==9 && sources.size()==size_t(ss.qsa_alloc)+(mtp?1:0) &&
+                  stream.checkpoints.size()==2 && stream.checkpoints[0].ids->size()==3 &&
+                  stream.checkpoints[0].pinned && stream.checkpoints[1].ids->size()==2,
+                  "normal streamed SAVE keeps actual live end and captured marks of incomplete GEN");
+            check(session_file_write_stream(path.string(),stream,sources,id,bytes,error) &&
+                  session_file_read(path.string(),id,got,bytes,error,limits) &&
+                  got.live.ids.size()==9 && got.checkpoints.size()==2 && got.checkpoints[0].pinned &&
+                  got.checkpoints[1].ids.size()==2,
+                  "manual streamed SAVE survives round trip with missing future/mid-prompt marks");
+        }
+        std::error_code ec;
+        std::filesystem::remove(path,ec);
+    }
     reset(); fail_sync = 1;
     check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::transfer_failed,
           "pre-transfer CUDA synchronization failure is fatal");

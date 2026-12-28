@@ -94,6 +94,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
+                          src/kernels/cuda/lora.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
                           src/kernels/cuda/fused_gdn.cu
@@ -576,6 +577,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME kv_host_dma_parity COMMAND kv_host_dma_parity)
     set_tests_properties(kv_host_dma_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
+  if(STRATA_BUILD_TESTS AND STRATA_NATIVE_EXPERTS)
+    add_executable(lora_lm_prefill_parity src/prefill/lora_lm_prefill_parity.cpp)
+    target_include_directories(lora_lm_prefill_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(lora_lm_prefill_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME lora_lm_prefill_parity COMMAND lora_lm_prefill_parity)
+    set_tests_properties(lora_lm_prefill_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  endif()
 
   # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
   # the torch port on a synthetic case (needs the pack and a case file, tools/dflash2/mk_parity_case.py), and the timing of its Q8 GEMM and attention
@@ -600,10 +608,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(dflash2_small_bench EXCLUDE_FROM_ALL src/core/dflash2_small_bench.cpp)
   target_include_directories(dflash2_small_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_small_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(dflash2_q4lite_test tests/core/dflash2_q4lite_test.cpp)
     target_include_directories(dflash2_q4lite_test PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(dflash2_q4lite_test PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})
+    foreach(_mode 0 1)
+      set(_scratch "${CMAKE_CURRENT_BINARY_DIR}/dflash2-q4lite-attn-${_mode}")
+      file(MAKE_DIRECTORY "${_scratch}")
+      add_test(NAME dflash2_q4lite_attn_${_mode} COMMAND dflash2_q4lite_test "${_scratch}")
+      set_tests_properties(dflash2_q4lite_attn_${_mode} PROPERTIES
+        ENVIRONMENT "STRATA_DF2_ATTN_TC=${_mode}" SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endforeach()
   endif()
   add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL src/core/dflash2_attn_bench.cpp)
   target_include_directories(dflash2_attn_bench PRIVATE ${_strata_gpu_include_directories})
@@ -1443,6 +1458,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(cvec_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME cvec_parity COMMAND cvec_parity)
+  # LoRA kernels versus double precision and the request switch through a captured graph.
+  add_executable(lora_parity src/kernels/lora_parity.cpp)
+  target_include_directories(lora_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(lora_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME lora_parity COMMAND lora_parity)
+  # The same kernels on the output head's slot at the Qwen4-35B-A3B head shape (2048 -> 248320, rank 37 + 8).
+  add_executable(lora_head_parity src/kernels/lora_head_parity.cpp)
+  target_include_directories(lora_head_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(lora_head_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME lora_head_parity COMMAND lora_head_parity)
+  set_tests_properties(lora_head_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
   # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
   # `--bench` adds previous/new timings on engine-like shapes.

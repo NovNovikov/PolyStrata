@@ -136,6 +136,7 @@ bool batch_wide_commit_groups_enabled() {
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#include "strata/kernels/lora.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
@@ -3046,7 +3047,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     // the megakernel reads the GGUF blocks: none left in a STRATA_Q8_INPLACE=1 matrix
                                     !strata::kernels::native_q8_0_is_inplace(wqkv->native_data) &&
                                     !strata::kernels::native_q8_0_is_inplace(wg->native_data) &&
-                                    !strata::kernels::native_q8_0_is_inplace(wout->native_data);
+                                    !strata::kernels::native_q8_0_is_inplace(wout->native_data) &&
+                                    !strata::kernels::lora().covers(strata::kernels::LoraTarget::kMixerOut, l);
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
@@ -3462,6 +3464,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
 #endif
+                strata::kernels::lora_apply(l, y_ + (size_t) tb * ZV, ZV, n, bo_ + tb * N, N, cs);   // --lora
                 }
             } else {
                 // ======================= QSA =======================
@@ -4574,6 +4577,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                   pass, l, LoopTarget::kQsaO, n, cs);
 #endif
+                strata::kernels::lora_apply(l, attn32_ + tb * NH * HD, NH * HD, n, bo_ + tb * N, N, cs);   // --lora
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -5633,6 +5637,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
+        // --lora on output.weight: the logits get s B (A mixed) added before the pick, so the heads that pick inside
+        // their own kernel (bit-plane, the peer split; both exact argmax shortcuts of the same logits) step aside
+        const int64_t head_slot = strata::kernels::lora().slot(strata::kernels::LoraTarget::kHead);
+        const bool head_lora = strata::kernels::lora().covers(head_slot);
+        if (head_lora && strata::kernels::lora().n_out[(size_t) head_slot] != n_vocab_) {
+            err = "verify: the LoRA head adapter has " + std::to_string((long long) strata::kernels::lora().n_out[(size_t) head_slot]) +
+                  " rows, the head " + std::to_string((long long) n_vocab_);
+            return false;
+        }
         const bool kqp_on = strata::core::kqp_cuda_active();
         // Early head demand classification (STRATA_KQP_CUDA=1 / STRATA_KQP_R9700=1 / STRATA_KQP_STRIX=1):
         // when sampling/penalties/bias require full logits, skip the bitplane argmax pass up front.
@@ -5659,10 +5672,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 need_full_logits = true;
             }
         }
-        const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
+        const bool use_bitplane = !head_lora && head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= kVerifyMaxT && bitplane_type_ok && !need_full_logits;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
-        const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
+        const bool single_pass_head = !head_lora && head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
         const bool mix_q8_all = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
         const int h_step = (single_pass_head && mix_q8_all && T <= kFusedGrWideT) ? T : kFusedGrMaxT;
@@ -5753,7 +5766,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
                                                  ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                                  : nullptr;
-                    if (head_->is_split() && T <= head_->max_split_t()) {
+                    if (!head_lora && head_->is_split() && T <= head_->max_split_t()) {
                         head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                                 nf_dst, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
@@ -5772,6 +5785,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
         }
+        if (head_lora)   // --lora: this chunk's logits += s B (A mixed)
+            strata::kernels::lora_apply(head_slot, head_mixed_ + (size_t) h0 * N, N, HT,
+                                        head_logits_ + (size_t) h0 * (size_t) n_vocab_, n_vocab_, cs);
       }   // the head's column chunks
         if (single_pass_head) {
             try {
@@ -5790,7 +5806,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (!rec_bitplane && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
+        if (!rec_bitplane && !( !head_lora && head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
             if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
                 argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
             } else {
@@ -10201,7 +10217,9 @@ void Verifier::ensure_full_logits(int T, bool sync) const {
     (void) T;
     (void) sync;
 #else
-    if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t()) return;
+    if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t() ||
+        strata::kernels::lora().covers(strata::kernels::LoraTarget::kHead))   // --lora on the head: the split head did not run
+        return;
     const OnDevice on_device(device_);
     head_->materialize_logits(head_logits_, T, cs_);
     if (sync) (void) cudaStreamSynchronize(cs_);

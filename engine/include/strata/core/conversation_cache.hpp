@@ -66,14 +66,13 @@ struct ConversationCheckpoint {
     // only writer of a checkpoint's GDN bytes besides a whole copy (which keeps them equal, so it keeps the tag).
     uint64_t dev_tag = 0;
     // A shared-prefix pin (the request key pin=N): this checkpoint is the read-only prefix many suffix queries branch
-    // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
-    // mark only: it is not in the session file, a request that pins the same prefix again sets it.
+    // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  Session files with explicit pins record them in an optional trailer; older files load unpinned.
     bool pinned = false;
     // --prefill-pipe on a layer split: the plan a prompt segment [from, to) is read in - its chunk (0: none), the loan
     // its buffers were laid out for (which experts the prompt reads in place and which it streams: that sets bits
     // too), the pipe value it was planned with, whether it is one chunk and whether the plan changed the buffers'
     // chunks.  A periodic checkpoint taken inside such a segment keeps it, so a read that goes on from there reads the
-    // rest in the same chunks with the same loan.  Run-time only, like `pinned` (a layer split saves no session files).
+    // rest in the same chunks with the same loan.  Run-time only (a layer split saves no session files).
     struct PromptPlan {
         int64_t chunk = 0, from = -1, to = -1, lend = 0;
         double pipe = 0.0;
@@ -242,6 +241,7 @@ struct SavedConversation {
 #ifdef STRATA_WITH_LOOP
     uint64_t loop_key = 0; // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash)
 #endif
+    bool lora = true;   // the LoRA adapter's setting (--lora; true when none is loaded)
     // STRATA_CONV_CACHE_GDSF metadata (only read/updated when GDSF is enabled; placed before pending/live_pending).
     uint64_t gdsf_touched = 0;
     uint32_t gdsf_hits = 0;
@@ -478,9 +478,11 @@ public:
     template<class Token>
 #ifdef STRATA_WITH_LOOP
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
-               uint64_t loop_key = 0) const {
+               uint64_t loop_key = 0,
+               bool lora = true) const {
 #else
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+               bool lora = true) const {
 #endif
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
@@ -488,9 +490,9 @@ public:
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = entries_[i];
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+            if (e.cvec != cvec || e.loop_key != loop_key || e.lora != lora) continue;
 #else
-            if (e.cvec != cvec) continue;
+            if (e.cvec != cvec || e.lora != lora) continue;
 #endif
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
@@ -507,15 +509,15 @@ public:
     template<class Token>
 #ifdef STRATA_WITH_LOOP
     bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
-               uint64_t loop_key = 0) const {
+               uint64_t loop_key = 0, bool lora = true) const {
 #else
-    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec, bool lora = true) const {
 #endif
         for (const auto& e : entries_) {
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+            if (e.cvec != cvec || e.loop_key != loop_key || e.lora != lora) continue;
 #else
-            if (e.cvec != cvec) continue;
+            if (e.cvec != cvec || e.lora != lora) continue;
 #endif
             if (conversation_covers(e.live, ids, images)) return true;
             for (const auto& c : e.checkpoints)
@@ -716,9 +718,9 @@ public:
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
 #ifdef STRATA_WITH_LOOP
-                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
+                           std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0, bool lora = true) {
 #else
-                           std::vector<size_t>* dropped_tokens = nullptr) {
+                           std::vector<size_t>* dropped_tokens = nullptr, bool lora = true) {
 #endif
         bool had_sup = false;
         uint32_t sup_hits = 0;
@@ -727,11 +729,12 @@ public:
 #ifdef STRATA_WITH_LOOP
                                                     , loop_key
 #endif
-                                                    );
+                                                    , lora);
         if (gdsf_ && had_sup && !ids.empty()) {
             TakenHint hint;
             hint.valid = true;
             hint.cvec = cvec;
+            hint.lora = lora;
 #ifdef STRATA_WITH_LOOP
             hint.loop_key = loop_key;
 #endif
@@ -752,9 +755,9 @@ public:
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
 #ifdef STRATA_WITH_LOOP
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
-                           uint64_t loop_key = 0) const {
+                           uint64_t loop_key = 0, bool lora = true) const {
 #else
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, bool lora = true) const {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
@@ -768,9 +771,9 @@ public:
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec != cvec || e.loop_key != loop_key || (guarded_ != 0 && serials_[i] == guarded_) ||
+            if (e.cvec != cvec || e.loop_key != loop_key || e.lora != lora || (guarded_ != 0 && serials_[i] == guarded_) ||
 #else
-            if (e.cvec != cvec || (guarded_ != 0 && serials_[i] == guarded_) ||
+            if (e.cvec != cvec || e.lora != lora || (guarded_ != 0 && serials_[i] == guarded_) ||
 #endif
                 !((deepest && !deepest->ids.empty() && held(*deepest)) ||
                   conversation_rewritten_tail_held(e, ids, images, checkpoints)))
@@ -788,16 +791,16 @@ public:
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
 #ifdef STRATA_WITH_LOOP
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
-                                uint64_t loop_key = 0) const {
+                                uint64_t loop_key = 0, bool lora = true) const {
 #else
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec, bool lora = true) const {
 #endif
         size_t longest = 0;
         for (const auto& e : entries_) {
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec != cvec || e.loop_key != loop_key) continue;
+            if (e.cvec != cvec || e.loop_key != loop_key || e.lora != lora) continue;
 #else
-            if (e.cvec != cvec) continue;
+            if (e.cvec != cvec || e.lora != lora) continue;
 #endif
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
@@ -818,10 +821,10 @@ public:
         uint32_t sup_hits = 0;
 #ifdef STRATA_WITH_LOOP
         drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
-                             &had_sup, &sup_hits, image.loop_key);
+                             &had_sup, &sup_hits, image.loop_key, image.lora);
 #else
         drop_superseded_impl(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, nullptr,
-                             &had_sup, &sup_hits);
+                             &had_sup, &sup_hits, image.lora);
 #endif
         if (!make_room(n, held)) return false;
         // Published as one transaction (upstream PR #5530, aktalascloud d2fb1b9e4c), as put_exchanged below: the serial goes
@@ -861,10 +864,10 @@ public:
         uint32_t sup_hits = 0;
 #ifdef STRATA_WITH_LOOP
         drop_superseded_impl(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr,
-                             &had_sup, &sup_hits, staged.loop_key);
+                             &had_sup, &sup_hits, staged.loop_key, staged.lora);
 #else
         drop_superseded_impl(staged.live.ids, staged.live.imgs, staged.checkpoints, staged.cvec, nullptr,
-                             &had_sup, &sup_hits);
+                             &had_sup, &sup_hits, staged.lora);
 #endif
         if (gdsf_) stamp_gdsf(staged, had_sup, sup_hits);
         entries_.back() = std::move(staged);
@@ -877,6 +880,7 @@ private:
     struct TakenHint {
         bool valid = false;
         bool cvec = true;
+        bool lora = true;
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
 #endif
@@ -918,6 +922,7 @@ private:
         TakenHint hint;
         hint.valid = true;
         hint.cvec = out.cvec;
+        hint.lora = out.lora;
 #ifdef STRATA_WITH_LOOP
         hint.loop_key = out.loop_key;
 #endif
@@ -944,7 +949,7 @@ private:
         uint32_t base_hits = sup_hits;
         if (!entry.live.ids.empty()) {
             for (auto& h : taken_ring_) {
-                if (!h.valid || h.cvec != entry.cvec) continue;
+                if (!h.valid || h.cvec != entry.cvec || h.lora != entry.lora) continue;
 #ifdef STRATA_WITH_LOOP
                 if (h.loop_key != entry.loop_key) continue;
 #endif
@@ -974,9 +979,9 @@ private:
                 if (j == idx) continue;
                 const auto& o = entries_[j];
 #ifdef STRATA_WITH_LOOP
-                if (o.cvec != e.cvec || o.loop_key != e.loop_key) continue;
+                if (o.cvec != e.cvec || o.loop_key != e.loop_key || o.lora != e.lora) continue;
 #else
-                if (o.cvec != e.cvec) continue;
+                if (o.cvec != e.cvec || o.lora != e.lora) continue;
 #endif
                 auto cover_with = [&](const ConversationCheckpoint& c) {
                     if (c.ids.empty() || c.ids.size() <= covered || c.ids.front() != first_tok) return;
@@ -1038,9 +1043,9 @@ private:
                                 const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
                                 std::vector<size_t>* dropped_tokens, bool* had_dropped, uint32_t* max_hits
 #ifdef STRATA_WITH_LOOP
-                                , uint64_t loop_key = 0) {
+                                , uint64_t loop_key = 0, bool lora = true) {
 #else
-                                ) {
+                                , bool lora = true) {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
@@ -1055,9 +1060,9 @@ private:
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
 #ifdef STRATA_WITH_LOOP
-            if (e.cvec == cvec && e.loop_key == loop_key && !(guarded_ != 0 && serials_[i] == guarded_) &&
+            if (e.cvec == cvec && e.loop_key == loop_key && e.lora == lora && !(guarded_ != 0 && serials_[i] == guarded_) &&
 #else
-            if (e.cvec == cvec && !(guarded_ != 0 && serials_[i] == guarded_) &&
+            if (e.cvec == cvec && e.lora == lora && !(guarded_ != 0 && serials_[i] == guarded_) &&
 #endif
                 ((deepest && !deepest->ids.empty() && held(*deepest)) || live_extended_by(e, ids, images) ||
                  conversation_rewritten_tail_held(e, ids, images, checkpoints))) {

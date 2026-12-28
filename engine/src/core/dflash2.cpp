@@ -118,7 +118,11 @@ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std:
 bool mapped(size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    if (cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess) return true;
+    cudaFreeHost(*h);
+    *h = nullptr;
+    *d = nullptr;
+    return false;
 }
 
 constexpr int GGML_Q4_0 = 2;
@@ -346,9 +350,7 @@ const Dflash2Drafter::Tensor& Dflash2Drafter::find(const std::string& name) cons
     throw std::runtime_error("dflash2: tensor " + name + " is missing from the pack");
 }
 
-bool Dflash2Drafter::load(const std::string& path, int device, std::string& err) {
-    device_ = device;
-    const OnDevice on_device(device_);
+bool Dflash2Drafter::load(const std::string& path, int device, std::string& err, Dflash2Target target) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) { err = "dflash2: cannot open " + path; return false; }
     struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
@@ -401,13 +403,9 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             total = std::max(total, t.off + t.bytes);
         }
     }
-    auto sorted_taps = taps_;
-    std::sort(sorted_taps.begin(), sorted_taps.end());
-    if ((!sorted_taps.empty() && sorted_taps.front() < 0) ||
-        std::adjacent_find(sorted_taps.begin(), sorted_taps.end()) != sorted_taps.end()) {
-        err = "dflash2: target tap layers must be distinct and nonnegative";
-        return false;
-    }
+    // A mismatched pack never allocates on the GPU. In particular, Flash-Next can
+    // still fall back to its MTP without carrying a foreign drafter's VRAM reserve.
+    if (!dflash2_target_matches(N_, vocab_, taps_, target, err)) return false;
     // The finish convolution holds three 1024-element tiles. The hidden, MLP and attention
     // widths are GEMM reduction dimensions (multiples of 512); projected outputs need 16 rows.
     if (tensors_.empty() || taps_.empty() || L_ < 1 || L_ > kMaxLayers ||
@@ -481,6 +479,61 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = e.what();
         return false;
     }
+    // Check the index before tiling or capturing: the GEMMs take their dimensions from
+    // the weight tensors while their destination buffers are sized from the pack geometry.
+    try {
+        auto matrix = [&](const std::string& name, int rows, int cols) {
+            const Tensor& t = find(name);
+            if ((t.dtype != "q8_0" && t.dtype != "q4_0") || t.rows != rows || t.cols != cols)
+                throw std::runtime_error("dflash2: unexpected matrix shape or type for " + name);
+        };
+        auto vector = [&](const std::string& name, int elements) {
+            const Tensor& t = find(name);
+            if (t.dtype != "f32" || t.rows * t.cols != elements)
+                throw std::runtime_error("dflash2: unexpected float tensor shape or type for " + name);
+        };
+        for (const Tensor& t : tensors_) {
+            const bool quant = t.dtype == "q4_0" || t.dtype == "q8_0";
+            const uint64_t ne = (uint64_t) t.rows * t.cols;
+            const bool book = t.name.find("_codebook") != std::string::npos;
+            if ((quant && !book && (t.cols % 512 || t.rows % 16)) ||
+                (quant && t.cols % 32) ||
+                t.bytes != (quant ? ne / 32 * (t.dtype == "q4_0" ? 18 : 34) : ne * (t.dtype == "bf16" ? 2 : 4)))
+                throw std::runtime_error("dflash2: invalid storage size or tile shape for " + t.name);
+        }
+        matrix("fc.weight", N_, (int) taps_.size() * N_);
+        vector("hidden_norm.weight", N_);
+        vector("norm.weight", N_);
+        for (int l = 0; l < L_; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            for (const char* conv : {"attention_conv.", "mlp_conv."}) {
+                matrix(p + conv + "kernel_projection.weight", conv_stride(), N_);
+                vector(p + conv + "base_kernel", 4 * N_);
+            }
+            vector(p + "input_layernorm.weight", N_);
+            vector(p + "post_attention_layernorm.weight", N_);
+            vector(p + "self_attn.q_norm.weight", HD_);
+            vector(p + "self_attn.k_norm.weight", HD_);
+            matrix(p + "self_attn.q_proj.weight", NH_ * HD_, N_);
+            matrix(p + "self_attn.k_proj.weight", NKV_ * HD_, N_);
+            matrix(p + "self_attn.v_proj.weight", NKV_ * HD_, N_);
+            matrix(p + "self_attn.o_proj.weight", N_, NH_ * HD_);
+            matrix(p + "mlp.gate_proj.weight", I_, N_);
+            matrix(p + "mlp.up_proj.weight", I_, N_);
+            matrix(p + "mlp.down_proj.weight", N_, I_);
+        }
+        matrix("candidate_selector.hidden_projection.weight", rank_, N_);
+        const auto& pred = find("candidate_selector.predecessor_codebook");
+        const auto& succ = find("candidate_selector.successor_codebook");
+        if ((pred.dtype != "bf16" && pred.dtype != "q4_0") || pred.dtype != succ.dtype ||
+            pred.rows != vocab_ || succ.rows != vocab_ || pred.cols != rank_ || succ.cols != rank_)
+            throw std::runtime_error("dflash2: selector codebooks disagree with the pack geometry");
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    device_ = device;
+    const OnDevice on_device(device_);
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "dflash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
@@ -626,6 +679,8 @@ const int32_t* Dflash2Drafter::stage_qsa_row(const int32_t* sel_row_dev, int sel
 }
 
 bool Dflash2Drafter::alloc(std::string& err) {
+    // CUDA can load kernel images lazily. Probe before the first graph starts capture.
+    (void) kernels::df2_uses_cuda_tc_attention();
     auto dev = [&](auto** p, size_t n) {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
         if (cudaMalloc((void**) p, n * sizeof(T)) != cudaSuccess) return false;

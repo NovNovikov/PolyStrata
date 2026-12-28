@@ -3258,6 +3258,45 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
     check("copy_rows");
 }
 
+#if !defined(__HIPCC__)
+template <typename Kernel>
+static bool df2_tc_image(Kernel kernel, int dev) {
+    int major = 0;
+    cudaFuncAttributes attr{};
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        (major >= 8 && cudaFuncGetAttributes(&attr, kernel) != cudaSuccess)) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    // A compute_75 PTX image JIT-compiled for sm_80 can report binaryVersion=80
+    // while containing only the pre-sm_80 stub; the PTX target must agree.
+    return major >= 8 && attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
+}
+
+static bool df2_tc_available() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    static strata::core::PerDeviceFlag<> image;
+    return image.get(dev, [](int d) {
+        return df2_tc_image(attn_part_tc_kernel<false>, d) && df2_tc_image(attn_part_tc_kernel<true>, d) && df2_tc_image(gemm_tc_kernel<false>, d) &&
+               df2_tc_image(gemm_batch_tc_kernel<false>, d);
+    });
+}
+#endif
+
+bool df2_uses_cuda_tc_attention() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    const bool ready = df2_tc_available();
+    static const bool tc_on = [] {
+        const char* e = std::getenv("STRATA_DF2_ATTN_TC");
+        return !(e && e[0] == '0');
+    }();
+    return tc_on && ready;
+#endif
+}
+
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch, bool causal) {
     df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kDf2Kv * kDf2Gqa, kDf2Kv, part, xq, xd, stream, tag, epoch, causal);
@@ -3267,7 +3306,7 @@ bool df2_bf16_ring_supported() {
     if (const char* e = std::getenv("STRATA_DF2_BF16_RING"); e && e[0] == '0') return false;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
-    return df2_attn_tc_env_ok() && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev);
+    return df2_attn_tc_env_ok() && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev) && df2_tc_available();
 #elif defined(__HIP_PLATFORM_AMD__)
     // FP32 KV ring (~2 MiB across 5 layers) fits 100% in gfx1201's 64 MiB L3 cache and avoids BF16 unpack ALU.
     const char* e = std::getenv("STRATA_DF2_BF16_RING");
@@ -3280,7 +3319,7 @@ bool df2_bf16_ring_supported() {
 int df2_attn_part_chunks(int kv_heads) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
-    if (df2_attn_split_opt_on() && df2_bf16_ring_supported() && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
+    if (df2_attn_split_opt_on() && df2_bf16_ring_supported() && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev) && df2_tc_available()) {
         return kv_heads <= 4 ? 65 : 33;
     }
 #else
@@ -3352,7 +3391,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     } else
 #elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
-    if (df2_attn_tc_env_ok() && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
+    if (df2_attn_tc_env_ok() && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev) && df2_tc_available()) {
         launch_pdl(attn_part_tc_kernel<false>, grid, dim3(128), 0, st, q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal);
         check("attn_part_tc");
         launch_pdl(attn_merge_kernel<true>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
@@ -3641,7 +3680,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     if (ncols > 8) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         int dev = 0;
-        if (g_gemm_variant == 0 && (rows & 15) == 0 && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
+        if (g_gemm_variant == 0 && (rows & 15) == 0 && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev) && df2_tc_available()) {
             const dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 63) / 64));
             if (mats[0].q4) {
                 gemm_batch_tc_kernel<true><<<grid, 128, 0, st>>>(segs, xqp, xd, n_in, ncols);
@@ -3698,7 +3737,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     }();
     if (g_gemm_variant == 0 && (rows & 15) == 0 && (prefer_tc || (tc_gemm_env && ncols >= 2 && rows >= 1024))) {
         int dev = 0;
-        if (df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
+        if (df2_current_dev(dev) && df2_dev_is_sm80_plus(dev) && df2_tc_available()) {
             if (mats[0].q4) {
                 launch_pdl(gemm_tc_kernel<true>, dim3(rows / 16), dim3(128), 0, st, segs, xqp, xd, n_in, ncols);
                 check("gemm4_tc");
