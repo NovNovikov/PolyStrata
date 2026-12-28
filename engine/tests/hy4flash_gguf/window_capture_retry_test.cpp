@@ -18,28 +18,38 @@ struct Runtime {
         // Exact production operation sequence; fail at any one CUDA state,
         // mailbox state, or barrier. The last check is the post-drain epoch.
         auto step = [&] { return call++ != fail; };
-        return state.can_retry(step, step, step, step, step, step);
+        return state.can_retry(step, step, step, step, step, step, step);
     }
 };
 
 int main() {
     const WindowCaptureRecovery recording_failure{true, true, true, false};
     Runtime ok;
-    check(ok.retry(recording_failure) && ok.call == 7, "invalidated and discarded unlaunched capture");
+    check(ok.retry(recording_failure) && ok.call == 9, "invalidated and discarded unlaunched capture");
     // All checks must succeed: sticky error clear, unchanged pre-drain, no
-    // capture, stream drained, device drained, no sticky error, unchanged post.
-    for (int i=0;i<7;++i) {
+    // capture, stream drained, device drained, no sticky error, unchanged post,
+    // graph retirement, final no sticky error.
+    for (int i=0;i<9;++i) {
         Runtime fault{0,i};
         check(!fault.retry(recording_failure) && fault.call==i+1, "fault must fail closed");
     }
-    for (int i=0;i<4;++i) {
+    for (int i=0;i<5;++i) {
         auto state=recording_failure;
         if (i==0) state.enabled=false;                 // full tier, peer, plain/MTP
         if (i==1) state.unlaunched_failure=false;       // completed recording
         if (i==2) state.recoverable_error=false;        // non-capture failure
         if (i==3) state.launch_attempted=true;          // may have mutated KV
+        if (i==4) state.cleanup_ok=false;             // source/exec destroy failed
         Runtime fault;
         check(!fault.retry(state) && fault.call==0, "non-eligible failure must never retry");
+    }
+    // The actual handle retirement utility retains ownership on failure.
+    using strata::hy4_flash::retire_capture_handle;
+    int dummy=7;
+    for (const char* source : {"abandoned capture", "uninstantiated graph", "cached graph exec", "cached graph source"}) {
+        int* graph=&dummy;
+        check(!retire_capture_handle(graph, [](int*) { return false; }) && graph==&dummy, source);
+        check(retire_capture_handle(graph, [](int*) { return true; }) && !graph, "released once");
     }
     using strata::hy4_flash::window_graph_requested;
     for (bool windows : {false,true})
@@ -94,5 +104,15 @@ int main() {
         }, []{});
         check(!ok && calls==(safe?2:1), "never retry failed launch/cancel, never recurse");
     }
-    std::puts("PASS 12 capture recovery cases, 24 graph policy cases, repeated/changing window lifecycle");
+    // The graph recording guard's ticket can be revoked by a late stream
+    // destruction failure; the exact wrapper must not retry in this case.
+    int failed_stream_calls=0;
+    check(!run_window_capture_retry(err,[&](WindowCaptureRetry* ticket) {
+        ++failed_stream_calls;
+        ticket->safe=true;
+        check(!ticket->finalize_cleanup(false) && !ticket->safe, "stream destroy failed");
+        return false;
+    }, []{check(false,"unexpected replay after failed stream destroy");}) && failed_stream_calls==1,
+    "late destruction failure blocks replay");
+    std::puts("PASS capture recovery, graph destruction, stream destruction, 24 graph policy cases, repeated/changing window lifecycle");
 }

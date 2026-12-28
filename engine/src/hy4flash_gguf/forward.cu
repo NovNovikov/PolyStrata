@@ -4093,12 +4093,26 @@ struct DenseResidency::Work {
     std::vector<void*> window_kv,window_pe;
     std::vector<const void*> window_dfly_addresses;
     std::vector<int> window_dfly_shape;
-    void invalidate_window_graphs() {
+    bool window_graph_cleanup_failed = false;
+    bool invalidate_window_graphs() {
+        bool ok = !window_graph_cleanup_failed;
         for(auto& row:window_graph)for(auto& graph:row) {
-            if(graph.exec)cudaGraphExecDestroy(graph.exec);
-            if(graph.source)cudaGraphDestroy(graph.source);
-            graph.exec=nullptr;graph.source=nullptr;graph.warm=false;
+            // Attempt both, retaining any handle whose destruction fails.
+            const bool exec_ok = retire_capture_handle(graph.exec, [](cudaGraphExec_t e) {
+                return cudaGraphExecDestroy(e) == cudaSuccess;
+            });
+            const bool source_ok = retire_capture_handle(graph.source, [](cudaGraph_t g) {
+                return cudaGraphDestroy(g) == cudaSuccess;
+            });
+            graph.warm=false;
+            ok = exec_ok && source_ok && ok;
         }
+        if (!ok) {
+            if (!window_graph_cleanup_failed)
+                std::fprintf(stderr, "HY4_FLASH_WINDOW_GRAPH graph cleanup failed; restart the worker\n");
+            window_graph_cleanup_failed = true;
+        }
+        return ok;
     }
     bool token_warm = false;
     uint64_t token_scratch_generation = 0;
@@ -4116,11 +4130,19 @@ struct DenseResidency::Work {
     uint64_t verify_scratch_generation = 0;
     std::vector<const void*> verify_addresses;
     std::vector<int> verify_shape;
-    void invalidate_verify_graphs() {
+    bool verify_graph_cleanup_failed = false;
+    bool invalidate_verify_graphs() {
+        bool ok = !verify_graph_cleanup_failed;
         for (auto& g : verify_graphs) {
-            if (g.exec) cudaGraphExecDestroy(g.exec);
-            g = {};
+            const bool retired = retire_capture_handle(g.exec, [](cudaGraphExec_t e) {
+                return cudaGraphExecDestroy(e) == cudaSuccess;
+            });
+            g.warm = false;
+            g.replay_reported = false;
+            ok = retired && ok;
         }
+        if (!ok) verify_graph_cleanup_failed = true;
+        return ok;
     }
     /// Capture only after dense uploads finish and device pointers are stable.
     bool warm = false;
@@ -4315,8 +4337,8 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             if(strata::hy4_flash::own::device_sync()!=cudaSuccess){err="prefill borrow: GPU consumers failed";return false;}
             const auto graph_start=std::chrono::steady_clock::now();
             wk.invalidate_token_graph();for(auto& graph:wk.attn_graph)if(graph){cudaGraphExecDestroy(graph);graph=nullptr;}
-            wk.invalidate_window_graphs();
-            wk.invalidate_verify_graphs();
+            if (!wk.invalidate_window_graphs()) {err="prefill borrow: window graph cleanup failed";return false;}
+            if (!wk.invalidate_verify_graphs()) {err="prefill borrow: verify graph cleanup failed";return false;}
             const auto graph_end=std::chrono::steady_clock::now();
             wk.spec_warm_nt=0;
             wk.async_primed=false;
@@ -6559,6 +6581,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         int exceptions = std::uncaught_exceptions();
         bool verify_barrier = false, completed = false;
         WindowCaptureRetry* retry = nullptr;
+        DenseResidency::Work* retry_work = nullptr;
         ~StreamGuard() {
             if (sc) sc->active_stream = prev_sc_stream;
             // Only the opt-in packed path arms this. Reuse the existing async abort protocol:
@@ -6578,7 +6601,14 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             // An exception can interrupt the shared-expert branch before its join. A failed verify
             // must drain that stream too, before the caller resets or releases captured buffers.
             if (verify_barrier && !completed && !(retry && retry->safe)) strata::hy4_flash::own::device_sync();
-            if (owns) cudaStreamDestroy(s);
+            if (owns) {
+                const auto destroyed = cudaStreamDestroy(s);
+                if (retry && retry->safe &&
+                    !retry->finalize_cleanup(destroyed == cudaSuccess && cudaPeekAtLastError() == cudaSuccess)) {
+                    if (retry_work) retry_work->window_graph_cleanup_failed = true;
+                    std::fprintf(stderr, "HY4_FLASH_WINDOW_GRAPH stream cleanup failed; restart the worker\n");
+                }
+            }
         }
     } guard{stream, owns_stream};
     guard.verify_barrier = opt.exact_columns || opt.dfly != nullptr;
@@ -6627,6 +6657,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     }
     Gguf& gg = res != nullptr ? res->file->gg : *own_gg;
     DenseResidency::Work& wk = res != nullptr ? *res->work : *own_work;
+    guard.retry_work = res ? &wk : nullptr;
+    if (wk.window_graph_cleanup_failed || wk.verify_graph_cleanup_failed) {err="previous graph cleanup failed; restart the worker";return false;}
     if(!wk.slices.drain_window()){err="window service drain failed";return false;}
     // Prompt reuse does not itself invalidate window captures. Address generation,
     // KV identity, Engram buffer growth and indexer-mode changes do so below.
@@ -6672,7 +6704,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         opt.dfly != nullptr && opt.dfly->mode == DflyCapture::Mode::verify_window && nt >= 1 && nt <= DflyDrafter::kMaxK + 1 &&
         res != nullptr && opt.cache != nullptr && kv_format(*opt.cache) != kKvF32 && !g_layer_major &&
         !opt.on_block && !opt.on_attn && !opt.on_routing && !opt.teacher_state && !pt && !opt.poison_scratch;
-    if (base_pos == 0) wk.invalidate_verify_graphs();
+    if (base_pos == 0 && !wk.invalidate_verify_graphs()) {err="verify graph cleanup at new prompt failed";return false;}
     static const int cpu_requested=[] {
         const char* e=std::getenv("STRATA_HY4_FLASH_CPU_MISS_MAX");return e?std::atoi(e):0;
     }();
@@ -7413,8 +7445,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             if(wk.async_engram_rows_cap[ei]<rb || wk.async_engram_valid_cap[ei]<vb) {
                 // A changed reservation must never leave captured pointers to an old buffer.
                 wk.invalidate_token_graph();
-                wk.invalidate_window_graphs();
-                wk.invalidate_verify_graphs();
+                if (!wk.invalidate_window_graphs()) {err="Engram resize: window graph cleanup failed";return false;}
+                if (!wk.invalidate_verify_graphs()) {err="Engram resize: verify graph cleanup failed";return false;}
                 for(auto& graph:wk.attn_graph)if(graph){cudaGraphExecDestroy(graph);graph=nullptr;}
                 if(wk.async_engram_rows_cap[ei]<rb){wk.async_engram_rows[ei]=Buf(rb);wk.async_engram_rows_cap[ei]=rb;}
                 if(wk.async_engram_valid_cap[ei]<vb){wk.async_engram_valid[ei]=Buf(vb);wk.async_engram_valid_cap[ei]=vb;}
@@ -7628,7 +7660,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, base_pos, nt).engaged;
     if (wk.idx != nullptr && !g_layer_major && idx_engaged != wk.idx_engaged) {
         wk.idx_engaged = idx_engaged;
-        wk.invalidate_window_graphs();
+        if (!wk.invalidate_window_graphs()) {err="indexer: window graph cleanup failed";return false;}
         wk.invalidate_token_graph();
         for (std::size_t bi = 0; bi < wk.attn_graph.size(); ++bi)
             if (wk.attn_graph[bi] != nullptr) {
@@ -7741,7 +7773,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if(wk.window_generation!=sc_pool.generation || wk.window_kv_stride!=kv_stride ||
            wk.window_kv_format!=kv_format(*opt.cache) || wk.window_kv!=opt.cache->kv_cmpr || wk.window_pe!=opt.cache->k_pe ||
            wk.window_dfly_addresses!=w_dfly_addr || wk.window_dfly_shape!=w_dfly_shape) {
-            wk.invalidate_window_graphs();wk.window_generation=sc_pool.generation;
+            if (!wk.invalidate_window_graphs()) {err="window graph address cleanup failed";return false;}
+            wk.window_generation=sc_pool.generation;
             wk.window_kv_format=kv_format(*opt.cache);
             wk.window_kv_stride=kv_stride;wk.window_kv=opt.cache->kv_cmpr;wk.window_pe=opt.cache->k_pe;
             wk.window_dfly_addresses=std::move(w_dfly_addr);wk.window_dfly_shape=std::move(w_dfly_shape);
@@ -7786,7 +7819,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         shape.insert(shape.end(), opt.dfly->sel_blocks.begin(), opt.dfly->sel_blocks.end());
         if (addresses != wk.verify_addresses || shape != wk.verify_shape ||
             wk.verify_scratch_generation != sc_pool.generation) {
-            wk.invalidate_verify_graphs();
+            if (!wk.invalidate_verify_graphs()) {err="verify graph address cleanup failed";return false;}
             wk.verify_addresses = std::move(addresses);
             wk.verify_shape = std::move(shape);
             wk.verify_scratch_generation = sc_pool.generation;
@@ -7806,7 +7839,25 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         bool window_trial = false;
         bool growth = false;
         WindowCaptureRecovery recovery;
+        cudaError_t capture_error = cudaSuccess;
+        DenseResidency::Work::WindowGraph* window_slot = nullptr;
         std::vector<uint32_t> epochs;
+        bool discard(cudaGraph_t& graph) noexcept {
+            const bool ok = retire_capture_handle(graph, [](cudaGraph_t g) {
+                return cudaGraphDestroy(g) == cudaSuccess;
+            });
+            if (!ok) {
+                recovery.cleanup_ok = false;
+                if (window_slot) {
+                    // This is a newly recorded graph, not the cached source.
+                    // Keep the failed handle owned for process teardown.
+                    if (!window_slot->source) window_slot->source = graph;
+                    work.window_graph_cleanup_failed = true;
+                }
+                std::fprintf(stderr, "HY4_FLASH_WINDOW_GRAPH recorded graph cleanup failed\n");
+            }
+            return ok;
+        }
         void end_recording() noexcept {
             scratch.window_recording = false;
             scratch.capture_growth = nullptr;
@@ -7815,12 +7866,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             end_recording();
             if (active) {
                 cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-                const auto queried = cudaStreamIsCapturing(stream, &status);
+                const auto queried = window_trial ? cudaStreamIsCapturing(stream, &status) : cudaSuccess;
                 cudaGraph_t abandoned = nullptr;
                 const auto ended = cudaStreamEndCapture(stream, &abandoned);
-                const auto destroyed = abandoned ? cudaGraphDestroy(abandoned) : cudaSuccess;
+                const bool destroyed = discard(abandoned);
+                capture_error = ended;
 #if !defined(STRATA_USE_HIP)
-                recovery.recoverable_error = destroyed == cudaSuccess &&
+                recovery.recoverable_error = destroyed &&
                     ((growth && (ended == cudaSuccess || ended == cudaErrorStreamCaptureInvalidated)) ||
                      (queried == cudaSuccess && status == cudaStreamCaptureStatusInvalidated &&
                       ended == cudaErrorStreamCaptureInvalidated));
@@ -7830,15 +7882,17 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             if (!retry) return;
             // Do not hide a preceding GPU execution error. Only CUDA capture errors
             // and explicitly rejected scratch growth are recoverable here.
-            const auto clear_error = [] {
-                const auto prior = cudaGetLastError();
+            const auto clear_error = [&] {
+                const auto prior = cudaPeekAtLastError();
 #if !defined(STRATA_USE_HIP)
-                return prior == cudaSuccess || prior == cudaErrorStreamCaptureInvalidated ||
-                       prior == cudaErrorStreamCaptureUnsupported || prior == cudaErrorMemoryAllocation ||
-                       prior == cudaErrorInvalidValue;
+                const bool known = prior == cudaSuccess || prior == cudaErrorStreamCaptureInvalidated ||
+                    prior == cudaErrorStreamCaptureUnsupported ||
+                    (capture_error != cudaSuccess && prior == capture_error);
 #else
-                return prior == cudaSuccess;
+                const bool known = prior == cudaSuccess;
 #endif
+                // Never erase a sticky execution error from an unrelated path.
+                return known && (prior == cudaSuccess || cudaGetLastError() == prior);
             };
             auto& ex=work.slices.window_exec;
             const auto unchanged = [&] {
@@ -7856,11 +7910,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             if (!recovery.can_retry(clear_error, unchanged, capture_ended,
                     [&] { return cudaStreamSynchronize(stream) == cudaSuccess; },
                     [] { return strata::hy4_flash::own::device_sync() == cudaSuccess; },
-                    [] { return cudaGetLastError() == cudaSuccess; })) return;
+                    [] { return cudaPeekAtLastError() == cudaSuccess; },
+                    [&] { return work.invalidate_window_graphs(); })) return;
             // No graph was launched and no mailbox advanced. Captured KV/indexer
-            // writes never ran. Preserve the target's committed prefix.
-            work.invalidate_window_graphs();
-            if (cudaGetLastError() != cudaSuccess) return;
+            // writes never ran, and all cached graph destruction succeeded.
+            // Preserve the target's committed prefix.
             work.dfly_window_graph_failed = true;
             retry->safe = true;
         }
@@ -7873,6 +7927,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             !peer_tier_active && !slices.peer.ready() && !sc_pool.borrowed_layout;
 #endif
         token_capture_guard.recovery.enabled = token_capture_guard.window_trial;
+        if (window_graph_path) token_capture_guard.window_slot = &wg;
         if (token_capture_guard.window_trial) {
             for (const auto& layer : wk.slices.window_exec.layers)
                 token_capture_guard.epochs.push_back(layer ? layer->served.load() : 0);
@@ -7880,6 +7935,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const auto began = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
         if (began != cudaSuccess) {
             token_capture_guard.recovery.unlaunched_failure = true;
+            token_capture_guard.capture_error = began;
             token_capture_guard.recovery.recoverable_error = began == cudaErrorStreamCaptureUnsupported;
             err = std::string("forward_prefill: token graph begin capture failed: ") + cudaGetErrorString(began);
             return false;
@@ -9104,10 +9160,11 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         token_capture_guard.active = false;
         token_capture_guard.end_recording();
         if (ended != cudaSuccess || !graph) {
-            if (graph) cudaGraphDestroy(graph);
+            const bool discarded = token_capture_guard.discard(graph);
             token_capture_guard.recovery.unlaunched_failure = true;
+            token_capture_guard.capture_error = ended;
 #if !defined(STRATA_USE_HIP)
-            token_capture_guard.recovery.recoverable_error = ended == cudaErrorStreamCaptureInvalidated;
+            token_capture_guard.recovery.recoverable_error = discarded && ended == cudaErrorStreamCaptureInvalidated;
 #endif
             err = std::string("forward_prefill: token graph end capture failed: ") + cudaGetErrorString(ended);
             return false;
@@ -9119,15 +9176,23 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const cudaError_t instantiated = cudaGraphInstantiate(destination, graph, nullptr, nullptr, 0);
         const auto instantiate_end = std::chrono::steady_clock::now();
         const char* loop_mode=std::getenv("STRATA_HY4_FLASH_DEVICE_LOOP");
-        if(window_graph_path&&opt.dfly==nullptr&&loop_mode&&std::atoi(loop_mode))wg.source=graph;
-        else cudaGraphDestroy(graph);
-        if (instantiated != cudaSuccess) {
-            if (verify_capturing) wk.invalidate_verify_graphs();
-            else if(window_graph_path)wk.invalidate_window_graphs();else wk.invalidate_token_graph();
+        const bool kept_source = instantiated == cudaSuccess && window_graph_path &&
+            opt.dfly==nullptr && loop_mode && std::atoi(loop_mode);
+        if (kept_source) wg.source=graph;
+        const bool discarded = kept_source || token_capture_guard.discard(graph);
+        if (instantiated != cudaSuccess || !discarded) {
+            bool retired = true;
+            if (verify_capturing) retired = wk.invalidate_verify_graphs();
+            else if(window_graph_path) retired = wk.invalidate_window_graphs();
+            else wk.invalidate_token_graph();
+            token_capture_guard.recovery.cleanup_ok = discarded && retired;
             token_capture_guard.recovery.unlaunched_failure = true;
-            token_capture_guard.recovery.recoverable_error = instantiated == cudaErrorMemoryAllocation ||
-                instantiated == cudaErrorInvalidValue || instantiated == cudaErrorStreamCaptureUnsupported;
-            err = std::string("forward_prefill: token graph instantiate failed: ") + cudaGetErrorString(instantiated);
+            token_capture_guard.capture_error = instantiated;
+            token_capture_guard.recovery.recoverable_error = discarded && retired &&
+                (instantiated == cudaErrorMemoryAllocation || instantiated == cudaErrorInvalidValue ||
+                 instantiated == cudaErrorStreamCaptureUnsupported);
+            err = !discarded || !retired ? "forward_prefill: token graph cleanup failed" :
+                std::string("forward_prefill: token graph instantiate failed: ") + cudaGetErrorString(instantiated);
             return false;
         }
         if (verify_capturing)
@@ -9232,7 +9297,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if (pt != nullptr) tick(pt->head, t_hd);
     if(!wk.slices.drain_async() || wk.slices.async_error()){err="async MoE supply failed; output not committed";logits_out.clear();return false;}
     if (verify_path && !verify_capturing && !verify_replay) {
-        if (wk.verify_scratch_generation != sc_pool.generation) wk.invalidate_verify_graphs();
+        if (wk.verify_scratch_generation != sc_pool.generation && !wk.invalidate_verify_graphs()) {
+            err="verify graph warmup cleanup failed";logits_out.clear();return false;
+        }
         wk.verify_scratch_generation = sc_pool.generation;
         verify_entry->warm = true;
     }
@@ -9243,7 +9310,9 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         // This was a real eager token, not a duplicate warmup that could mutate KV/history twice.
         // A newly encountered shape may have grown scratch inside the layer loop.
         // Retire earlier shapes before adopting that generation as the new baseline.
-        if(window_graph_path && wk.window_generation!=sc_pool.generation)wk.invalidate_window_graphs();
+        if(window_graph_path && wk.window_generation!=sc_pool.generation && !wk.invalidate_window_graphs()) {
+            err="window graph warmup cleanup failed";logits_out.clear();return false;
+        }
         pass_warm = true;
         if(window_graph_path)wk.window_generation=sc_pool.generation;
         wk.token_scratch_generation = sc_pool.generation;
@@ -9525,8 +9594,14 @@ DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::strin
         return DflyResetResult::restart_worker;
     }
     if (res.work != nullptr) {
-        res.work->invalidate_window_graphs();
-        res.work->invalidate_verify_graphs();
+        if (!res.work->invalidate_window_graphs()) {
+            err = "dfly_abort_reset: window graph cleanup failed; restart the worker";
+            return DflyResetResult::restart_worker;
+        }
+        if (!res.work->invalidate_verify_graphs()) {
+            err = "dfly_abort_reset: verify graph cleanup failed; restart the worker";
+            return DflyResetResult::restart_worker;
+        }
         if (res.work->borrow_failed || res.work->slices.async_error() ||
             res.work->slices.window_exec.failed.load()) {
             err = "dfly_abort_reset: failed expert service or forward state; restart the worker";
@@ -9536,7 +9611,10 @@ DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::strin
     if (res.work != nullptr && res.work->idx != nullptr) {
         if (!indexer_force_reset(*res.work->idx, err))
             return DflyResetResult::restart_worker;
-        (void) cudaStreamSynchronize(0);
+        if (cudaStreamSynchronize(0) != cudaSuccess) {
+            err = "dfly_abort_reset: indexer reset sync failed; restart the worker";
+            return DflyResetResult::restart_worker;
+        }
     }
     if (!kv_cache_reset(cache, nullptr) || cudaStreamSynchronize(0) != cudaSuccess) {
         err = "dfly_abort_reset: KV reset failed; restart the worker";

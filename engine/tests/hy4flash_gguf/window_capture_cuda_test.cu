@@ -52,7 +52,7 @@ int main() {
                         st==cudaStreamCaptureStatusNone;},
                     [&] {return cudaStreamSynchronize(stream)==cudaSuccess;},
                     [] {return cudaDeviceSynchronize()==cudaSuccess;},
-                    [] {return cudaGetLastError()==cudaSuccess;});
+                    [] {return cudaPeekAtLastError()==cudaSuccess;}, [] {return true;});
                 check(retry->safe,"real CUDA stream recovered");
                 graphs=false;
                 err="injected capture invalidation";
