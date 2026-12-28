@@ -1103,22 +1103,22 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                     std::fprintf(stderr, "[glimmer] semantic checkpoint bypassed: unsupported backend, slots, image or explicit pos0\n");
                 }
 #if !defined(STRATA_GLIMMER_SYCL)
-            if (cache_prefix_ptr != nullptr) {
-                engine.generate_with_prefix_cache(
-                    gen_ids, r.max_new, to_sample_options(r.smp),
-                    false, stats, on_delta_cb, gen_pos0, on_prefill_cb,
-                    pen_prompt_ptr, cache_prefix_ptr);
-            } else {
+                if (cache_prefix_ptr != nullptr) {
+                    engine.generate_with_prefix_cache(
+                        gen_ids, r.max_new, to_sample_options(r.smp),
+                        false, stats, on_delta_cb, gen_pos0, on_prefill_cb,
+                        pen_prompt_ptr, cache_prefix_ptr);
+                } else {
+                    engine.generate(
+                        gen_ids, r.max_new, to_sample_options(r.smp),
+                        r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
+                        on_prefill_cb, pen_prompt_ptr);
+                }
+#else
                 engine.generate(
                     gen_ids, r.max_new, to_sample_options(r.smp),
                     r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
                     on_prefill_cb, pen_prompt_ptr);
-            }
-#else
-            engine.generate(
-                gen_ids, r.max_new, to_sample_options(r.smp),
-                r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
-                on_prefill_cb, pen_prompt_ptr);
 #endif
             }
 

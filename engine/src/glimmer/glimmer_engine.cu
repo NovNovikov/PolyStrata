@@ -9051,10 +9051,10 @@ std::vector<int32_t> GlimmerEngine::generate_semantic(
             draft_needed = (impl_->draft_sw_win > 0)
                 ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + impl_->model.df_cfg.block_size - impl_->draft_sw_win)
                 : 0;
-            if (draft_needed < live_draft_floor) {
-                cached = 0;
-                live_reason = "draft";
-            }
+            // The upstream rollback path clamps draft attention to its
+            // available floor below. This does not invalidate target KV;
+            // checkpoint_can_capture still rejects an incomplete pair.
+            if (draft_needed < live_draft_floor) live_reason = "draft_clamped";
         }
     } else if (impl_->paged_batch_active && pos0_override < 0 && reuse_prefix) {
         // Preserve the upstream slot-0 page-count/retention checks for an

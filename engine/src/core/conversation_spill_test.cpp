@@ -239,6 +239,13 @@ int main() {
             // #11200: an equal-length snapshot is not extended and must keep its persistent SSD copy intact
             check(s.drop_superseded({1, 2, 3}, {}, true).empty() && s.size() == 2 && fs::exists(oldf) && fs::exists(oldm),
                   "drop: an equal-length identical snapshot is kept on SSD (#11200)");
+#ifdef STRATA_WITH_LOOP
+            const auto other_lora = s.drop_superseded({1, 2, 3, 4}, {}, true, 0, {}, false);
+#else
+            const auto other_lora = s.drop_superseded({1, 2, 3, 4}, {}, true, {}, false);
+#endif
+            check(other_lora.empty() && s.find(old.serial) && fs::exists(oldf),
+                  "drop: matching tokens with a different LoRA mode cannot supersede the persistent copy");
             // put() still deduplicates equal-length snapshots written to SSD directly
             check(s.put(img({50, 51}, 9), A, e2) && s.size() == 2, "put: equal-length SSD write replaces prior SSD copy");
             const auto gone = s.drop_superseded({1, 2, 3, 4, 5}, {}, true);
