@@ -907,3 +907,150 @@ def test_plan_pool_fits_where_the_peak_was_measured(name, kv, context, expected_
     if "A40" in name or "A6000" in name:
         # 45.0 GiB card, SWA ring fp16 peak is ~0.63 GiB lower than full-KV 13.87 GiB: at least 0.3 GiB of slack
         assert s.expert_vram + 13.24 <= 45.0 - 0.3
+
+
+def _dfly_window_config(exe, tmp_path, **overrides):
+    """The user's small partial resident tier and actual launch defaults."""
+    draft = tmp_path / "Hy4.1-flash-DFly2.1-Q8_0.gguf"
+    with draft.open("wb") as f:
+        f.truncate(907787200)  # sparse file, preserve the actual VRAM reservation size
+    s = S.LaunchSettings(family="hy4-flash", gpus=[0], dfly_model=str(draft),
+                         drafting="dfly2.1", mtp="off", resident_experts=True, context=131072, kv="int8",
+                         expert_vram=3.23, **overrides)
+    machine = Computer(ram_gb=128, engine_vendor="nvidia", gpus=[
+        {"index": 0, "vendor": "nvidia", "usable": True, "name": "NVIDIA GeForce RTX 4090", "vram_gb": 24}])
+    return s, machine, {"exe": str(exe), "backend": "cuda", "env": hy4_flash.serving_environment(True)}
+
+
+@pytest.mark.parametrize("marker", [b"HY4_FLASH_WINDOW_CPU enabled", b"HY4_FLASH_WINDOW_CPU_STATS layers="])
+def test_dfly_cpu_window_detects_old_and_peer_aware_native_markers(tmp_path, monkeypatch, marker):
+    monkeypatch.delenv("STRATA_DF_PDL", raising=False)
+    exe = tmp_path / "strata"
+    exe.write_bytes(GGUF_ENGINE + b"--draft dfly requires F16 or Q8_0 KV\0HY4_FLASH_WINDOW_SUPPLY initialized\0" + marker)
+    s, machine, cfg = _dfly_window_config(exe, tmp_path)
+    assert "window_cpu" in hy4_flash.runtime_capabilities(str(exe))
+    hy4_flash.apply_runtime_defaults(cfg, s, machine)
+    env = cfg["env"]
+    assert env["STRATA_HY4_FLASH_CPU_MISS_MAX"] == "16"
+    assert env["STRATA_HY4_FLASH_ASYNC_MOE"] == env["STRATA_HY4_FLASH_WINDOW"] == "1"
+    assert env["STRATA_DF_PDL"] == "0"
+
+
+def test_dfly_old_engine_fallback_does_not_drop_window_or_override_user(tmp_path, monkeypatch):
+    monkeypatch.delenv("STRATA_DF_PDL", raising=False)
+    exe = tmp_path / "old-strata"
+    exe.write_bytes(GGUF_ENGINE + b"--draft dfly requires F16 or Q8_0 KV\0HY4_FLASH_WINDOW_SUPPLY initialized")
+    s, machine, cfg = _dfly_window_config(exe, tmp_path)
+    hy4_flash.apply_runtime_defaults(cfg, s, machine)
+    assert cfg["env"]["STRATA_HY4_FLASH_CPU_MISS_MAX"] == "0"
+    assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "1"
+
+    # Explicit nonzero CPU cap cannot be downgraded just to enable a window.
+    s, machine, cfg = _dfly_window_config(exe, tmp_path, extra={"STRATA_HY4_FLASH_CPU_MISS_MAX": "8"})
+    cfg["env"]["STRATA_HY4_FLASH_CPU_MISS_MAX"] = "8"
+    hy4_flash.apply_runtime_defaults(cfg, s, machine)
+    assert cfg["env"]["STRATA_HY4_FLASH_CPU_MISS_MAX"] == "8"
+    assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "0"
+
+    # Upgrading from a cached broken auto-WINDOW=0 recomputes, unlike a user override.
+    exe.write_bytes(exe.read_bytes() + b"\0HY4_FLASH_WINDOW_CPU_STATS layers=")
+    s, machine, cfg = _dfly_window_config(exe, tmp_path)
+    cfg["env"]["STRATA_HY4_FLASH_WINDOW"] = "0"
+    cfg["hy4_flash_runtime_defaults"] = {"STRATA_HY4_FLASH_WINDOW": "0"}
+    hy4_flash.apply_runtime_defaults(cfg, s, machine)
+    assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "1"
+    s, machine, cfg = _dfly_window_config(exe, tmp_path)
+    cfg["env"]["STRATA_HY4_FLASH_WINDOW"] = "0"
+    cfg["user_env"] = ["STRATA_HY4_FLASH_WINDOW"]
+    cfg["hy4_flash_runtime_defaults"] = {"STRATA_HY4_FLASH_WINDOW": "0"}
+    hy4_flash.apply_runtime_defaults(cfg, s, machine)
+    assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "0"
+
+    # On a fully resident tier the native DFly loop needs no window; manual
+    # tuning is still untouched. On the non-CUDA backend no CUDA window is added.
+    s, machine, cfg = _dfly_window_config(exe, tmp_path)
+    s.expert_vram = 105.0
+    cfg["env"]["STRATA_HY4_FLASH_WINDOW"] = "0"
+    hy4_flash.apply_runtime_defaults(cfg, s, machine)
+    assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "0"
+    s, machine, cfg = _dfly_window_config(exe, tmp_path)
+    cfg["backend"] = "hip"
+    hy4_flash.apply_runtime_defaults(cfg, s, machine)
+    assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "0"
+    assert "STRATA_DF_PDL" not in cfg["env"]
+
+
+def test_dfly21_config_keeps_model_label_but_portable_native_cli(tmp_path):
+    draft = tmp_path / "Hy4.1-flash-DFly2.1-Q8_0.gguf"
+    draft.write_bytes(gguf_fixture(architecture="hy_v4_next_dfly", expert_type=8))
+    exe = tmp_path / "strata"
+    exe.write_bytes(GGUF_ENGINE + b"--draft dfly requires F16 or Q8_0 KV\0HY4_FLASH_KV_Q8 enabled")
+    exe.chmod(0o755)
+    s = S.LaunchSettings(family="hy4-flash", engine_path=str(exe), dfly_model=str(draft))
+    hy4_flash.defaults(s, computer())
+    with mock.patch.object(hy4_flash, "model_file", return_value=draft), mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
+         mock.patch.object(ec, "detect_backend", return_value=("cuda", "test")):
+        cfg = hy4_flash.config(s, tmp_path)
+    assert s.drafting == cfg["drafting"] == "dfly2.1"
+    assert cfg["args"][cfg["args"].index("--draft") + 1] == "dfly"
+
+
+def test_dfly_real_native_binary_caps_and_cli_without_gpu(tmp_path, monkeypatch):
+    """Opt-in against the built executables, not injected marker strings."""
+    import os
+    import subprocess
+    from pathlib import Path
+    raw = os.environ.get("STRATA_HY4_NATIVE_TEST_EXES", "")
+    if not raw:
+        pytest.skip("set STRATA_HY4_NATIVE_TEST_EXES to actual compiled strata and strata-hy4")
+    monkeypatch.delenv("STRATA_DF_PDL", raising=False)
+    for exe in map(Path, raw.split(os.pathsep)):
+        assert exe.is_file(), exe
+        caps = hy4_flash.runtime_capabilities(str(exe))
+        assert {"dfly", "window", "window_cpu"} <= caps, (exe, caps)
+        s, machine, cfg = _dfly_window_config(exe, tmp_path)
+        hy4_flash.apply_runtime_defaults(cfg, s, machine)
+        assert cfg["env"]["STRATA_HY4_FLASH_WINDOW"] == "1"
+        assert cfg["env"]["STRATA_HY4_FLASH_CPU_MISS_MAX"] == "16"
+        if exe.stem != "strata-hy4":
+            continue
+        def stderr(alias, *flags):
+            # The standalone native parser now validates DFly options before
+            # any geometry or GPU allocation, so this needs no model/card.
+            run = subprocess.run([str(exe), "--native", str(tmp_path / "missing.gguf"), "--draft", alias, *flags],
+                                 capture_output=True, text=True, timeout=15)
+            assert run.returncode == 2, (run.returncode, run.stdout, run.stderr)
+            return run.stderr
+        for alias in ("dfly", "dfly2.1", "dfly21", "dfly2"):
+            assert "needs --draft-model" in stderr(alias)
+            assert "two drafters" in stderr(alias, "--mtp")
+            assert "integer in 0..7" in stderr(alias, "--draft-model", "unused.gguf", "--draft-max", "8")
+            assert "only dfly is supported" not in stderr(alias, "--draft-model", "unused.gguf", "--draft-max", "0")
+        assert "only dfly is supported" in stderr("unknown-drafter")
+
+
+def test_dfly_direct_serve_repairs_only_tracked_bad_window(tmp_path, monkeypatch):
+    from serve.server import child_env
+    for key in ("STRATA_HY4_FLASH_WINDOW", "STRATA_HY4_FLASH_WINDOW_GRAPH", "STRATA_DF_PDL"):
+        monkeypatch.delenv(key, raising=False)
+    exe = tmp_path / "strata"
+    exe.write_bytes(GGUF_ENGINE + b"--draft dfly requires F16 or Q8_0 KV\0HY4_FLASH_WINDOW_SUPPLY initialized\0HY4_FLASH_WINDOW_CPU_STATS layers=")
+    s, _, cfg = _dfly_window_config(exe, tmp_path)
+    cfg.update(arch="hy4-flash", args=["--draft", "dfly2.1", "--draft-model", s.dfly_model, "--draft-max", "7"])
+    keys = ("STRATA_HY4_FLASH_WINDOW", "STRATA_HY4_FLASH_WINDOW_GRAPH")
+    cfg["env"].update(dict.fromkeys(keys, "0"))
+    cfg["hy4_flash_runtime_defaults"] = dict.fromkeys(keys, "0")
+    e = child_env(cfg)
+    assert all(e[k] == "1" for k in keys)
+    assert all(cfg["env"][k] == "0" for k in keys)  # not persisted
+    cfg["user_env"] = [keys[0]]
+    assert child_env(cfg)[keys[0]] == "0"
+    cfg["user_env"] = []
+    cfg["args"][-1] = "0"
+    assert child_env(cfg)[keys[0]] == "0"
+    cfg["args"][-1] = "7"
+    cfg["env"]["STRATA_DF_PDL"] = "1"
+    assert child_env(cfg)[keys[0]] == "0"
+    cfg["env"].pop("STRATA_DF_PDL")
+    cfg["hy4_flash_runtime_defaults"].pop(keys[0])
+    assert child_env(cfg)[keys[0]] == "0"  # not an auto value

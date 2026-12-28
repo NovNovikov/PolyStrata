@@ -58,6 +58,10 @@ def _read_capabilities(exe: str) -> set[str]:
                 ("sample", b"HY4_FLASH_GPU_SAMPLE enabled"),
                 ("window", b"HY4_FLASH_WINDOW_SUPPLY initialized"),
                 ("window_cpu", b"HY4_FLASH_WINDOW_CPU enabled"),
+                # Newer peer-aware executors format WINDOW_%s (CPU/PEER)
+                # instead of embedding the literal CPU startup message.
+                # This fixed CPU worker stats string is in that same executor.
+                ("window_cpu", b"HY4_FLASH_WINDOW_CPU_STATS layers="),
                 ("window_borrow", b"prefill borrow: verify window drain failed"),
                 ("device_residual", b"STRATA_HY4_FLASH_PREFILL_LM_R"),
                 ("draft", b"HY4_FLASH_MTP_GRAPH captured"),
@@ -221,8 +225,9 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
     """
     env = cfg.setdefault("env", {})
     previous = cfg.pop("hy4_flash_runtime_defaults", {})
+    user_env = set(cfg.get("user_env") or ())
     for key, value in previous.items():
-        if key not in s.extra and env.get(key) == value:
+        if key not in s.extra and key not in user_env and env.get(key) == value:
             base = serving_environment(s.mtp == "on" or bool(s.dfly_model))
             if key in base:
                 env[key] = base[key]
@@ -237,13 +242,13 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
     caps = runtime_capabilities(cfg.get("exe", "")) if len(selected) in (1, 2) and cfg.get("backend") == "cuda" else set()
     auto = {}
     def default(key: str, enabled: bool):
-        if key in s.extra:
+        if key in s.extra or key in user_env:
             # derive_config already applies explicit --set, including removals.
             return
         if key not in env:
             env[key] = auto[key] = "1" if enabled else "0"
     def on(key: str, fallback="0") -> bool:
-        return str(env.get(key, fallback)) not in ("0", "", "None")
+        return str(env.get(key, os.environ.get(key, fallback))) not in ("0", "", "None")
     default("STRATA_HY4_FLASH_GPU_SAMPLE", "sample" in caps)
     mtp = s.mtp == "on"
     mtp_shape_ok = mtp and "draft" in caps and mtp_model_layout(s.model_path)[0]
@@ -286,11 +291,18 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
             elif preferred == 512 or spare < PREFILL_1024_EXTRA_GIB - 0.005:
                 small_host_draft = mtp and mtp_host_experts(s) and s.expert_vram < MIN_EXPERT_VRAM_GIB
                 env[chunk_key] = auto[chunk_key] = "256" if small_host_draft else "512"
+    dfly = bool(s.dfly_model) and ("dfly" in caps or "dfly21" in caps)
+    # DFly's partial-expert verification needs a window, which is not compatible
+    # with PDL. Preserve explicit --set / existing config values.
+    if dfly and "STRATA_DF_PDL" not in os.environ:
+        default("STRATA_DF_PDL", False)
     cpu_key = "STRATA_HY4_FLASH_CPU_MISS_MAX"
-    if mtp and "window_cpu" not in caps and cpu_key not in s.extra and env.get(cpu_key, "0") != "0":
-        # An engine without CPU verify windows keeps MTP on the GPU rather than losing the window.
+    if ((mtp or dfly) and "window_cpu" not in caps and cpu_key not in s.extra and cpu_key not in user_env
+            and env.get(cpu_key) == environment()[cpu_key]):
+        # A legacy engine that cannot run CPU verify windows must keep default
+        # misses on the GPU, rather than disable the entire verify window.
         env[cpu_key] = auto[cpu_key] = "0"
-    compatible = ((mtp_shape_ok or (bool(s.dfly_model) and "dfly" in caps)) and (str(env.get(cpu_key, "0")) == "0" or "window_cpu" in caps)
+    compatible = ((mtp_shape_ok or dfly) and (str(env.get(cpu_key, "0")) == "0" or "window_cpu" in caps)
                   and on("STRATA_HY4_FLASH_ASYNC_MOE") and (s.dfly_model or s.resident_experts or on("STRATA_HY4_FLASH_PIN_EXPERT_MMAP"))
                   and not on("STRATA_DF_PDL") and
                   (not on("STRATA_HY4_FLASH_PREFILL_BORROW") or "window_borrow" in caps))
@@ -301,6 +313,48 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
     default("STRATA_HY4_FLASH_MTP_CACHE_ONLY", mtp_shape_ok)
     default("STRATA_HY4_FLASH_WINDOW_SKIP_EMPTY", h20 and "conditional" in caps and on("STRATA_HY4_FLASH_WINDOW_GRAPH"))
     cfg["hy4_flash_runtime_defaults"] = auto
+
+
+def repair_stale_dfly_window_environment(cfg: dict, env: dict) -> None:
+    """A direct serve of an old run JSON may bypass launch's new defaults.
+
+    Repair only auto values proven unchanged since launch wrote them. Nothing
+    is persisted and hand edits, --set, or environment overrides win.
+    """
+    if cfg.get("arch") != "hy4-flash" or cfg.get("backend") != "cuda":
+        return
+    args = [str(x) for x in cfg.get("args") or ()]
+    from strata_control import user_args
+    args = user_args.merge(args, user_args.capture(cfg))
+    if _flag_value(args, "--draft") not in ("dfly", "dfly2.1", "dfly21", "dfly2") or not _flag_value(args, "--draft-model"):
+        return
+    cap = _flag_value(args, "--draft-max") or _flag_value(args, "--draft-tokens")
+    if cap == "0":
+        return
+    old = cfg.get("hy4_flash_runtime_defaults") or {}
+    explicit = set(cfg.get("user_env") or ())
+    window = "STRATA_HY4_FLASH_WINDOW"
+    graph = "STRATA_HY4_FLASH_WINDOW_GRAPH"
+    def stale(key):
+        return old.get(key) == env.get(key) == "0" and key not in explicit and key not in os.environ
+    if not stale(window):
+        return
+    exe = cfg.get("exe")
+    if not exe:
+        return
+    path = Path(exe)
+    if not path.is_absolute():
+        path = Path(cfg.get("cwd") or ".") / path
+    caps = runtime_capabilities(str(path))
+    def on(key, default="0"):
+        return str(env.get(key, default)) not in ("0", "", "None")
+    if (("dfly" in caps or "dfly21" in caps) and "window" in caps
+            and (str(env.get("STRATA_HY4_FLASH_CPU_MISS_MAX", "0")) == "0" or "window_cpu" in caps)
+            and on("STRATA_HY4_FLASH_ASYNC_MOE", "1") and not on("STRATA_DF_PDL")
+            and (not on("STRATA_HY4_FLASH_PREFILL_BORROW") or "window_borrow" in caps)):
+        env[window] = "1"
+        if stale(graph) and on("STRATA_HY4_FLASH_GRAPHS", "1"):
+            env[graph] = "1"
 
 
 def available_vram_gib(card: dict) -> float:
@@ -966,8 +1020,7 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
         if vmode in ("cpu", "gpu"):
             args += ["--vision-mode", vmode]
     if s.dfly_model:
-        draft_kind = "dfly2.1" if s.drafting == "dfly2.1" else "dfly"
-        args += ["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens or 5)]
+        args += ["--draft", "dfly", "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens or 5)]
     elif mtp:
         args.append("--mtp")
         if s.draft_tokens is not None:
@@ -1213,7 +1266,7 @@ def config(s, src: Path) -> dict:
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
-            (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
+            (["--draft", "dfly", "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
               "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []))
     user_args = _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]
