@@ -77,6 +77,8 @@ struct DflyRequest {
     std::function<bool()> should_stop;
     /// After each whole prompt chunk before the last: the positions now in the cache and the prompt's length.
     std::function<void(int, int)> on_prompt_chunk;
+    // A semantic capture boundary may shorten a prefill chunk, never the final logits tail.
+    std::function<int(int, int)> prompt_chunk_end;
 };
 
 /// Reuse only a pool-aligned prefix shorter than the prompt. Replay the final prompt token to obtain its

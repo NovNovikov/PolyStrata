@@ -191,6 +191,7 @@ int prefill_chunk_max();
 // Borrow a device weight already owned by the target residency (embedding/head).
 const void* forward_weight(DenseResidency& dense, const std::string& name, int& type);
 struct IndexerCache* forward_indexer(DenseResidency& dense);
+bool forward_checkpoint_indexer(DenseResidency& dense, const Geometry& g, KvCache& cache, std::string& err);
 void forward_commit_device(DenseResidency& dense,const struct RoundVerdict* verdict,void* stream);
 void forward_commit_mirror(DenseResidency& dense,KvCache& cache,const struct RoundVerdict& verdict);
 /// Record expert cache heat only for the `accepted_rows` accepted after speculative window verification.

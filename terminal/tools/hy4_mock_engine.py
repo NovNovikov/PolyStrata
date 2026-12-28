@@ -17,7 +17,7 @@ import time
 KNOWN = {"--serve": 0, "--native": 1, "--model": 1, "--engram": 1, "--vision": 1, "--max-context": 1, "--chunk": 1, "--gpu": 1, "--draft": 1,
          "--vram-experts-gb": 1, "--session-reuse": 1, "--ram-experts-gb": 1, "--engram-cache-mib": 1, "--no-engram": 0, "--kv": 1,
          "--script": 1, "--record": 1, "--delay": 1, "--context": 1,
-         "--cvec": 1, "--cvec-scale": 1, "--cvec-layers": 1}
+         "--cvec": 1, "--cvec-scale": 1, "--cvec-layers": 1, "--hy4-checkpoint-dir": 1, "--hy4-checkpoint-mib": 1, "--hy4-checkpoint-count": 1}
 SAMPLING = {"temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "seed"}
 IGNORED = {"pcie_frac", "spec_min_p", "prefill_pipe"}
 END_IDS = (120025, 120008)
@@ -80,6 +80,8 @@ def main(argv=None) -> int:
         scale = opts.get("--cvec-scale", "1")
         say(f"INFO hy4_control_vector=1 hy4_control_vector_active={int(float(scale) != 0)} "
             f"hy4_control_vector_layers={opts.get('--cvec-layers', '1:41')} hy4_control_vector_scale={scale}")
+    if "--hy4-checkpoint-dir" in opts and caps.get("checkpoint") == "1":
+        say("INFO hy4_checkpoints=1")
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []
@@ -125,7 +127,7 @@ def main(argv=None) -> int:
         except (ValueError, IndexError):
             say("ERR bad GEN line")
             continue
-        bad = [k for k in keys if k not in SAMPLING and k not in IGNORED and not (k == "image" and caps.get("images") == "1")]
+        bad = [k for k in keys if k not in SAMPLING and k not in IGNORED and not (k == "image" and caps.get("images") == "1") and not (k in ("hck","cache_prompt") and caps.get("checkpoint") == "1")]
         if bad:
             say(f"ERR unsupported key {bad[0]}")
             continue

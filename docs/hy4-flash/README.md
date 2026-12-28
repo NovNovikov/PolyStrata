@@ -126,3 +126,5 @@ Use `--set KEY=VAL` to override the launcher's settings.
 For supported single-GPU configurations with a full host copy, the launcher considers available VRAM, chunk size and the expert pool budget. With borrowing enabled, it can allocate the allowance for larger prefill chunks to the decode expert pool. When prefill needs workspace, the engine temporarily reduces the number of GPU expert slots. On return to decode it restores pool capacity and refills slots. KV cache, dense weights and the drafter retain their own budgets.
 
 Append `--plan --output json` to your launch command and inspect `plan.hy4_flash_prefill.borrow` and `chunk`. Add `--set STRATA_HY4_FLASH_PREFILL_BORROW=0` to compare the budget with borrowing disabled. In the engine log, `HY4_FLASH_PREFILL_LOAN phase=prefill` and `phase=decode` record the actual loan and return. The `scratch` field is in bytes.
+
+- [Semantic disk checkpoints](SEMANTIC_CHECKPOINTS.md) for text and DFly.

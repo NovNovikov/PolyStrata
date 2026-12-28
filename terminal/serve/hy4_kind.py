@@ -174,7 +174,32 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     args = [a for a in args if a != "--prompt-cache-spread"]
     validate_control_vector_args(cfg, args)
-    return args
+    return semantic_args(cfg, args)
+
+
+def semantic_args(cfg, args):
+    cache = cfg.get("hy4_checkpoints")
+    if cache is None:
+        return args
+    if not isinstance(cache, dict) or set(cache) - {"directory", "max_mib", "max_files"}:
+        raise ValueError("hy4_checkpoints: expected directory, optional max_mib and max_files")
+    directory = cache.get("directory")
+    if not isinstance(directory, str) or not directory.strip():
+        raise ValueError("hy4_checkpoints.directory must be a nonempty path")
+    extra = ["--hy4-checkpoint-dir", directory]
+    for field, opt, limit in (("max_mib", "--hy4-checkpoint-mib", 1 << 22),
+                              ("max_files", "--hy4-checkpoint-count", 1024)):
+        if field in cache:
+            val = cache[field]
+            if type(val) is not int or not 0 <= val <= limit:
+                raise ValueError(f"hy4_checkpoints.{field} must be an integer in 0..{limit}")
+            extra += [opt, str(val)]
+    return [v for i in range(0,len(extra),2) if extra[i] not in args for v in extra[i:i+2]] + args
+
+
+def semantic_capable(engine):
+    return not getattr(engine,"batch",0) and str((getattr(engine,"info",None) or {}).get("hy4_checkpoints")) == "1"
+
 
 
 def validate_control_vector_args(cfg: dict, args: list[str]) -> None:

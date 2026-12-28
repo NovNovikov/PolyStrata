@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <charconv>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -88,7 +89,7 @@ double ms_since(const std::chrono::steady_clock::time_point& t) {
 /// `GEN <max_new> [key=value ...] <id,id,...>`. The ids are the LAST field, so the keys are everything
 /// between that and max_new - which is the main engine's grammar, not a convenience of this one.
 bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& keep_turn, bool& reuse_prompt, bool& ignore_eos,
-               bool cvec_active, std::vector<std::int32_t>& ids,
+               bool cvec_active, std::vector<int>& marks, bool& use_disk, std::vector<std::int32_t>& ids,
                std::string& err) {
     std::vector<std::string> f;
     for (std::size_t i = 0; i < line.size();) {
@@ -111,6 +112,23 @@ bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& k
         else if (k == "ignore_eos") ignore_eos = v == "1";
         else if (k == "ckpt") keep_turn = std::atoi(v.c_str()) != 0;
         else if (k == "seed") sc.seed = std::strtoull(v.c_str(), nullptr, 10);
+        else if (k == "hck") {
+            if (use_disk) { err="duplicate hck"; return false; }
+            use_disk=true;
+            if (v!="read") {
+                size_t at=0;
+                while (at<v.size()) {
+                    auto end=v.find(',',at); if (end==std::string::npos) end=v.size();
+                    int n=0; auto r=std::from_chars(v.data()+at,v.data()+end,n);
+                    if (r.ec!=std::errc{} || r.ptr!=v.data()+end || n<=0 || marks.size()>=5) {
+                        err="invalid hck checkpoint depths"; return false;
+                    }
+                    marks.push_back(n);
+                    at=end+1;
+                }
+                if (marks.empty() || v.back()==',') { err="empty hck depth"; return false; }
+            }
+        }
         else if (k == "cvec" && cvec_active && v != "1") {
             err = "Hy4.1 control vector is fixed for this worker: restart without --cvec to disable it";
             return false;
@@ -183,6 +201,8 @@ int serve_loop(const ServeState& s) {
         std::fprintf(stderr,"HY4_FLASH_MTP enabled draft_tokens=%d verification=sample_and_match\n",s.draft_tokens);
     }
     ConversationCache conversations(s.conversation_cache_mib, s.conversation_cache_slots);
+    DiskCheckpoints disk(s);
+    if (disk.enabled()) std::printf("INFO hy4_checkpoints=1\n");
     if (s.conversation_cache_mib > 0 && s.conversation_cache_slots > 0)
         std::printf("INFO conversation_cache_mib=%d conversation_cache_slots=%d\n",
                     s.conversation_cache_mib, s.conversation_cache_slots);
@@ -223,8 +243,9 @@ int serve_loop(const ServeState& s) {
         std::vector<std::int32_t> ids;
         std::string err;
         bool keep_turn = true;
-        bool reuse_prompt = true, ignore_eos = false;
-        if (!parse_gen(line, max_new, sc, keep_turn, reuse_prompt, ignore_eos, s.fo->control_vector != nullptr, ids, err)) {
+        bool reuse_prompt = true, ignore_eos = false, use_disk=false;
+        std::vector<int> marks;
+        if (!parse_gen(line, max_new, sc, keep_turn, reuse_prompt, ignore_eos, s.fo->control_vector != nullptr, marks, use_disk, ids, err)) {
             std::printf("ERR %s\n", err.c_str());
             std::fflush(stdout);
             continue;
@@ -265,19 +286,43 @@ int serve_loop(const ServeState& s) {
         // pictures, including subsequent generated tokens with the image position offset.
         Mtp* const request_mtp = picture ? nullptr : s.mtp;
 
+        use_disk=use_disk && disk.enabled() && reuse_prompt && !picture_request && line.find(" image=")==std::string::npos && !no_reuse;
+        if (picture_request && disk.enabled())
+            std::fprintf(stderr,"HY4_CHECKPOINT image request: disk disabled (no canonical Hy4 image rows)\n");
+        const int group=std::max(1,s.g->idx_kpool);
+        std::vector<int> priority;
+        if (use_disk && keep_turn) for (int n : marks) {
+            if (n >= int(ids.size())) { priority.clear(); use_disk=false; break; }
+            n -= n % group;
+            if (n>0 && std::find(priority.begin(),priority.end(),n)==priority.end()) priority.push_back(n);
+        }
+        bool quit = false;
+        bool stop_requested = false;
+        auto control = [&] {
+            std::string ctl;
+            while (in->poll_control(ctl)) {
+                stop_requested = true;
+                if (ctl == "QUIT") quit = true;
+            }
+            return stop_requested;
+        };
+        auto poll=[&]{ return !control(); };
         // ---- CONTINUE FROM THE LONGEST SHARED PREFIX.
+        const auto restore_start=std::chrono::steady_clock::now();
         std::size_t reuse = 0;
         const std::vector<std::int32_t> no_stops;
         const auto& stop_tokens = ignore_eos ? no_stops : s.stop_tokens;
         if (!no_reuse && reuse_prompt) {
             try {
                 reuse = conversations.resume(s, hidden.p, cached, ids, keep_turn);
+                if (use_disk) reuse=disk.restore(s,ids,int(reuse),poll);
             } catch (const std::exception& e) {
                 // A CUDA copy may have replaced part of the active image.
                 std::fprintf(stderr, "hy4-flash conversation transfer failed: %s\n", e.what());
                 return 2;
             }
         }
+        if(use_disk) std::fprintf(stderr,"HY4_CHECKPOINT restore_ms=%.3f reused=%zu\n",ms_since(restore_start),reuse);
         s.cache->len = (int) reuse;
         if (s.cache->elastic) kv_cache_shrink(*s.cache, (int) std::max<std::size_t>(256, reuse));
         if (reuse > 0) {
@@ -302,15 +347,12 @@ int serve_loop(const ServeState& s) {
         static const bool offload_stats=[] {const char* e=std::getenv("STRATA_HY4_FLASH_OFFLOAD_STATS");return e&&std::atoi(e)!=0;}();
         struct Cost {OffloadCounters c;uint64_t rows=0,passes=0;double wall_ms=0;};
         Cost prompt_cost,decode_cost;
-        bool quit = false;
-        bool stop_requested = false;
-        auto control = [&] {
-            std::string ctl;
-            while (in->poll_control(ctl)) {
-                stop_requested = true;
-                if (ctl == "QUIT") quit = true;
-            }
-            return stop_requested;
+        auto boundary = [&](int done,int end) {
+            for (int n : priority) if (n>done && n<end) end=n;
+            return end;
+        };
+        auto save_mark = [&](int n) {
+            if (use_disk) disk.save(s,ids,n,priority,poll);
         };
         auto catchup = [&](const std::vector<int32_t>& input, int base) {
             if (!request_mtp) return;
@@ -362,6 +404,11 @@ int serve_loop(const ServeState& s) {
             }
             return true;
         };
+        if (use_disk && reuse>0 && !stop_requested) {
+            try { disk.save_available(s,ids,int(reuse),priority,poll); } catch (const std::exception& e) {
+                std::fprintf(stderr,"HY4_CHECKPOINT save failed: %s\n",e.what()); return 2;
+            }
+        }
         long dfly_rounds = 0, dfly_one_row = 0, dfly_fallbacks = 0, dfly_kv0_chosen = 0;
         long dfly_drafted = 0, dfly_gated = 0;
         double dfly_propose_ms = 0, dfly_verify_ms = 0;
@@ -396,7 +443,9 @@ int serve_loop(const ServeState& s) {
                 return true;
             };
             req.should_stop = control;
+            req.prompt_chunk_end=boundary;
             req.on_prompt_chunk = [&](int done, int total) {
+                save_mark(done);
                 const double elapsed_ms = ms_since(t_prompt);
                 std::printf("PP %d %d %.0f %.1f\n", done, total, elapsed_ms,
                             1000.0 * (done - (double) reuse) / std::max(1.0, elapsed_ms));
@@ -449,10 +498,12 @@ int serve_loop(const ServeState& s) {
 
         // the prompt, in chunks, with only the tail producing logits
         std::size_t done = reuse;
-        while (!failed && ids.size() - done > (std::size_t) chunk) {
+        while (!failed && done < ids.size()) {
+            const auto end=std::size_t(boundary(int(done),int(std::min(ids.size(),done+std::size_t(chunk)))));
+            if (end>=ids.size()) break;
             if (control()) { finish="cancel"; break; }
             const std::vector<std::int32_t> part(ids.begin() + (long) done,
-                                                 ids.begin() + (long) done + chunk);
+                                                 ids.begin() + (long) end);
             std::vector<float> ignored;
             bool prefill_cancelled = false;
             if (!run_target(part,ignored,false,true,true,&prefill_cancelled)) {
@@ -460,7 +511,8 @@ int serve_loop(const ServeState& s) {
                 break;
             }
             catchup(part,(int)done);
-            done += (std::size_t) chunk;
+            done = end;
+            save_mark(int(done));
             // Keep the server informed while long prompts are still in prefill.
             const double elapsed_ms = ms_since(t_prompt);
             std::printf("PP %zu %zu %.0f %.1f\n", done, ids.size(), elapsed_ms,

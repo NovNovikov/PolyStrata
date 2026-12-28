@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::printf("usage: strata-hy4 --native MODEL.gguf --pack PACK_DIR [--context N] [--expert-vram GIB] [--vision-shard MMPROJ.gguf] [--vision-mode cpu|gpu] [--draft dfly2.1 --draft-model DFLY.gguf] [--cvec FILE.gguf[:SCALE]] [--cvec-scale F] [--cvec-layers FIRST:LAST] [--serve]\n"
+            std::printf("usage: strata-hy4 --native MODEL.gguf --pack PACK_DIR [--context N] [--expert-vram GIB] [--vision-shard MMPROJ.gguf] [--vision-mode cpu|gpu] [--draft dfly2.1 --draft-model DFLY.gguf] [--cvec FILE.gguf[:SCALE]] [--cvec-scale F] [--cvec-layers FIRST:LAST] [--hy4-checkpoint-dir DIR --hy4-checkpoint-mib N --hy4-checkpoint-count N] [--serve]\n"
                         "       strata-hy4 --cvec-check --cvec FILE.gguf [--cvec-layers FIRST:LAST]\n");
             return 0;
         }

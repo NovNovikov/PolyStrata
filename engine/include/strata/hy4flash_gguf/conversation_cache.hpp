@@ -2,12 +2,15 @@
 
 #include <cstdint>
 #include <list>
+#include <functional>
+#include <string>
 #include <memory>
 #include <vector>
 
 namespace strata::hy4_flash {
 
 struct ServeState;
+struct ControlVectorFile;
 
 // Host images of committed pool-aligned prefixes. A single serving thread owns
 // this store. The device allocations remain in place for captured CUDA graphs.
@@ -33,5 +36,26 @@ private:
     std::list<Image> entries_;
     size_t budget_, slots_, used_ = 0, evictions_ = 0;
 };
+
+// Single-worker disk checkpoint adapter, with bounded transfers and exact committed pool boundaries.
+class DiskCheckpoints {
+public:
+    explicit DiskCheckpoints(const ServeState&);
+    ~DiskCheckpoints();
+    DiskCheckpoints(const DiskCheckpoints&) = delete;
+    bool enabled() const;
+    int restore(const ServeState&, const std::vector<int32_t>&, int live,
+                const std::function<bool()>& poll);
+    void save_available(const ServeState&, const std::vector<int32_t>&, int live,
+                        const std::vector<int>& priority, const std::function<bool()>& poll);
+    void save(const ServeState&, const std::vector<int32_t>&, int depth,
+              const std::vector<int>& priority, const std::function<bool()>& poll);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+std::string checkpoint_vector_identity(const ControlVectorFile&);
+std::string checkpoint_models_fingerprint(const std::string& model, const std::string& draft, const std::string& vision);
+std::string checkpoint_identity(int argc, char** argv, const ServeState&, const std::string& vector_identity);
 
 } // namespace strata::hy4_flash

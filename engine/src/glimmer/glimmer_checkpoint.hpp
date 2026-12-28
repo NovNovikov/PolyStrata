@@ -371,6 +371,11 @@ public:
         return hits;
     }
 
+    void discard(const Entry& e) {
+        auto it = std::find_if(entries_.begin(), entries_.end(), [&](const Entry& x) { return x.path == e.path; });
+        if (it != entries_.end()) (void)erase(it);
+    }
+
     bool has(const std::string& name) const {
         return std::any_of(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.path.filename() == name; });
     }

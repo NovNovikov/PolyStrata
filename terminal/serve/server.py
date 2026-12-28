@@ -3557,6 +3557,14 @@ class StrataEngine:
                 and (not pictures or muse_kind.semantic_vision_capable(self))):
             head += " mck=" + (",".join(map(str, plan[1])) if plan[1] else "read")
             cancel._muse_checkpoint_plan = None
+        hy4_plan=getattr(cancel,"_hy4_checkpoint_plan",None)
+        if (hy4_kind.semantic_capable(self) and (sampling or {}).get("cache_prompt") is False
+                and (sampling or {}).get("_hy4_flash_raw") is None):
+            head+=" cache_prompt=0"
+        if (hy4_plan is not None and hy4_plan[0] is ids and not prefill_only and not embeddings
+                and not pictures and hy4_kind.semantic_capable(self) and (sampling or {}).get("cache_prompt") is not False):
+            head+=" hck="+(",".join(map(str,hy4_plan[1])) if hy4_plan[1] else "read")
+            cancel._hy4_checkpoint_plan=None
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -4806,6 +4814,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if isinstance(parallel, int) and not isinstance(parallel, bool) and parallel > 1 and "--parallel" not in args:
             args += ["--parallel", str(parallel)]
         hy4_kind.validate_control_vector_args(cfg, args)
+        args = hy4_kind.semantic_args(cfg,args)
         engine_exe = exe or cfg.get("exe")
         args = conversation_cache_budget_args(args, engine_exe, announce, cwd=cfg.get("cwd"), min_mib=0)
         args = conversation_cache_min_tokens_args(args, engine_exe)
@@ -7543,6 +7552,14 @@ class Service:
                 n = req["strata_prefix"].get("tokens", 0)
                 n = (n // chunk) * chunk if chunk > 0 else 0
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
+        if cancel is not None and (getattr(self, "hy4", False) or self.model_arch=="hy4-flash"):
+            cancel._hy4_checkpoint_plan = None
+            if (not gguf_images and not had_images and not getattr(self.embeddings,"hy4",None)
+                    and len(ids)>1 and hy4_kind.semantic_capable(self.engine)
+                    and (req or {}).get("cache_prompt") is not False):
+                marks=(() if (req or {}).get("strata_checkpoint") is False else
+                       muse_kind.semantic_marks(self,messages,tools,kwargs,ids))
+                cancel._hy4_checkpoint_plan=(ids,marks)
         if cancel is not None and getattr(self, "muse", False):
             cancel._muse_checkpoint_plan = None
             pictures = tuple(getattr(self.embeddings, "hy4", None) or ())

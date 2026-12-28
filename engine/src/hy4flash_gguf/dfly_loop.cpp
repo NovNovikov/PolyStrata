@@ -167,9 +167,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     const auto t_pf = std::chrono::steady_clock::now();
     const int chunk = prefill_chunk_max();
     int done = reuse;
-    while (N - done > chunk) {
+    while (done < N) {
+        int end=std::min(done+chunk,N);
+        if (req.prompt_chunk_end) end=req.prompt_chunk_end(done,end);
+        if (end>=N) break;
         if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // the cache holds [0, done)
-        const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + done + chunk);
+        const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + end);
         ForwardOptions co = fo;
         co.history = &history;
         co.want_logits = false;
@@ -183,7 +186,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             if (cancelled) return DflyFinish::cancel;
             return fail("dfly: prompt chunk at " + std::to_string(done) + ": " + err);
         }
-        done += chunk;
+        done = end;
         if (req.on_prompt_chunk) req.on_prompt_chunk(done, N);
     }
     if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // before any output, as the plain loops

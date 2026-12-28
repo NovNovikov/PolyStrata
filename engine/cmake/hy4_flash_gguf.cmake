@@ -117,6 +117,17 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(hy4_control_vector_cuda_test PRIVATE CUDA::cudart)
   add_test(NAME hy4_control_vector_cuda_test COMMAND hy4_control_vector_cuda_test)
   set_tests_properties(hy4_control_vector_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
+  # CPU-memory oracle links the real disk adapter, replacing only device
+  # transfers with host-memory operations. ELF GC removes unused runtime paths.
+  if(NOT WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(hy4_disk_checkpoint_cpu_test tests/hy4flash_gguf/disk_checkpoint_cpu_test.cpp
+                   src/hy4flash_gguf/conversation_cache.cpp)
+    target_include_directories(hy4_disk_checkpoint_cpu_test PRIVATE include src/hy4flash_gguf ${_strata_gpu_include_directories})
+    target_compile_options(hy4_disk_checkpoint_cpu_test PRIVATE -ffunction-sections -fdata-sections)
+    target_link_options(hy4_disk_checkpoint_cpu_test PRIVATE -Wl,--gc-sections)
+    add_test(NAME hy4_disk_checkpoint_cpu_test COMMAND hy4_disk_checkpoint_cpu_test)
+  endif()
+
   add_executable(router_sigmoid_parity tests/hy4flash_gguf/router_test.cpp)
   target_include_directories(router_sigmoid_parity PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(router_sigmoid_parity PRIVATE strata_hy4_flash_own ${_strata_gpu_runtime_target})

@@ -42,6 +42,8 @@ struct ServeState {
     const std::string* dfly_model = nullptr;
     int dfly_k_max = 3;
     DflyWindow dfly_window = DflyWindow::fixed;   ///< `--draft-window`: how much of the window a round uses
+    std::string checkpoint_dir, checkpoint_identity, checkpoint_model_identity;
+    int checkpoint_mib = 32768, checkpoint_count = 32;
     int conversation_cache_mib = 0;
     int conversation_cache_slots = 4;
 };

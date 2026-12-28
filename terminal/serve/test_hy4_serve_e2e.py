@@ -340,6 +340,44 @@ class Hy4Serve(unittest.TestCase):
         prompt = self.tk.decode([int(x) for x in sent[-1].split(",")])
         self.assertIn("reasoning_effort:max", prompt)
 
+    def test_disk_semantic_request_marks_and_edit(self):
+        old=self.cfg_path.read_text(encoding="utf-8")
+        self.addCleanup(self.cfg_path.write_text,old,encoding="utf-8")
+        cfg=json.loads(old)
+        self.cfg_path.write_text(json.dumps({**cfg,"hy4_checkpoints":{"directory": str(self.dir/"disk"),"max_mib":2048,"max_files":8}}))
+        self.start([self.ids_of("Hi." + END)] * 4,caps="checkpoint=1 images=1")
+        self.assertIn("--hy4-checkpoint-mib 2048",self.started_line())
+        msgs=[{"role":"system","content":"The stable instructions"},
+              {"role":"user","content":"First user turn"},
+              {"role":"assistant","content":"First assistant answer"},
+              {"role":"user","content":"Second user question"}]
+        def call(messages, **opts):
+            status,data=self.call("/v1/chat/completions",{"messages":messages,"max_tokens":10,**opts})
+            self.assertEqual(status,200,data)
+            sent=self.gens()[-1].split()
+            marks=next((x[4:] for x in sent if x.startswith("hck=")),None)
+            ids=list(map(int,sent[-1].split(",")))
+            return marks,ids
+        mark,ids=call(msgs)
+        self.assertIsNotNone(mark)
+        ds=list(map(int,mark.split(",")))
+        self.assertEqual(ds[0],len(ids)-1)
+        self.assertGreaterEqual(len(ds),2)
+        edited=[*msgs[:-1],{"role":"user","content":"Replaced second user question"}]
+        mark2,ids2=call(edited)
+        ds2=list(map(int,mark2.split(",")))
+        self.assertGreater(ds[1],0)
+        self.assertEqual(ds[1:],ds2[1:])
+        self.assertEqual(ids[:ds[1]],ids2[:ds[1]])
+        self.assertNotEqual(ids,ids2)
+        self.assertEqual(call(msgs,strata_checkpoint=False)[0],"read")
+        self.assertIsNone(call(msgs,cache_prompt=False)[0])
+        self.assertIn("cache_prompt=0",self.gens()[-1])
+        import base64
+        photo={"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(PNG).decode()}}
+        image_msgs=[*msgs[:-1],{"role":"user","content":[{"type":"text","text":"Describe"},photo]}]
+        self.assertIsNone(call(image_msgs)[0])
+
     def test_control_vector_startup_profile_and_rejected_request_toggle(self):
         old = self.cfg_path.read_text(encoding="utf-8")
         self.addCleanup(self.cfg_path.write_text, old, encoding="utf-8")

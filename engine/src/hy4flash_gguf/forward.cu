@@ -9456,6 +9456,20 @@ const void* forward_weight(DenseResidency& dense, const std::string& name, int& 
     type = weight.type;
     return weight.p;
 }
+bool forward_checkpoint_indexer(DenseResidency& dense, const Geometry& g, KvCache& cache, std::string& err) {
+    const char* setting = std::getenv("STRATA_HY4_FLASH_INDEXER");
+    if (g.idx_key_dim <= 0 || g.idx_kpool <= 0 || (setting && std::atoi(setting) == 0)) return true;
+    if (!dense.work) { err = "expert residency not initialized"; return false; }
+    if (dense.work->idx) return true;
+    std::vector<int32_t> has(static_cast<std::size_t>(cache.n_blocks));
+    for (int bi = 0; bi < cache.n_blocks; ++bi)
+        has[bi] = g.layers[bi].attention != Attention::Sliding;
+    auto c = std::make_unique<IndexerCache>();
+    if (!indexer_cache_init(*c, has, g.idx_key_dim, g.idx_kpool, cache.max_tokens, err)) return false;
+    dense.work->idx = std::move(c);
+    return true;
+}
+
 IndexerCache* forward_indexer(DenseResidency& dense) {
     return dense.work ? dense.work->idx.get() : nullptr;
 }

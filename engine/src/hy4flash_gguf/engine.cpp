@@ -10,6 +10,7 @@
 #include "strata/core/weights.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/control_vector.hpp"
+#include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/dfly_loop.hpp"
 #include "strata/hy4flash_gguf/forward.hpp"
@@ -793,6 +794,16 @@ int run_impl(int argc, char** argv) {
                              "positive budgets must be at least one byte\n");
         return 2;
     }
+    // Fingerprint before any model/drafter/projector is opened; a changed file
+    // during expensive startup must not label old mapped weights as the new model.
+    std::string model_identity_before_load;
+    if (has_flag(argc,argv,"--hy4-checkpoint-dir")) {
+        try {
+            const char* vision=flag_value(argc,argv,"--vision-shard");
+            model_identity_before_load=checkpoint_models_fingerprint(path,
+                draft_max>0?draft_model:std::string{},vision?vision:"");
+        } catch(const std::exception& e) {std::fprintf(stderr,"HY4_CHECKPOINT identity unavailable: %s\n",e.what());}
+    }
     const bool verify_shard2_flag = has_flag(argc, argv, "--verify-shard2");
 
     std::string guard, shape;
@@ -841,13 +852,15 @@ int run_impl(int argc, char** argv) {
     // Upload once, before the model's automatic GPU reservation. Nothing in a
     // request can modify this basis or the graph pointers that refer to it.
     std::optional<DeviceControlVector> cvec_device;
-    std::string cvec_layers;
+    std::string cvec_layers, cvec_identity;
     float cvec_scale = 1.f;
     if (cvec_file) {
         if (g.trunk_blocks != kControlLayers || g.hidden_dim != kControlWidth || g.hc_mult != kControlStreams) {
             std::fprintf(stderr, "hy4_flash: control vectors require 42 trunk blocks and 4 x 3072 HC streams\n");
             return 2;
         }
+        if (has_flag(argc,argv,"--hy4-checkpoint-dir"))
+            cvec_identity = checkpoint_vector_identity(*cvec_file);
         cvec_layers = cvec_file->layer_ranges();
         cvec_scale = cvec_file->scale;
         if (cvec_scale != 0.f) fo.control_vector = &cvec_device.emplace(*cvec_file);
@@ -1948,6 +1961,18 @@ int run_impl(int argc, char** argv) {
             std::fprintf(stderr, "hy4-flash conversation cache budgets require nonnegative integers\n");
             return 2;
         }
+        if (!cache_option("--hy4-checkpoint-mib", ss.checkpoint_mib) ||
+            !cache_option("--hy4-checkpoint-count", ss.checkpoint_count) ||
+            ss.checkpoint_count > 1024 || ss.checkpoint_mib > (1 << 22)) {
+            std::fprintf(stderr,"hy4-flash checkpoint limits invalid\n"); return 2;
+        }
+        if (has_flag(argc,argv,"--hy4-checkpoint-dir")) {
+            const char* dir=flag_value(argc,argv,"--hy4-checkpoint-dir");
+            if (!dir || !*dir || std::string(dir).rfind("--",0)==0) {
+                std::fprintf(stderr,"hy4-flash --hy4-checkpoint-dir needs a directory\n"); return 2;
+            }
+            ss.checkpoint_dir=dir;
+        }
         if (const char* shard = flag_value(argc, argv, "--vision-shard")) {
 #ifdef STRATA_HY4_FLASH_VISION
             ss.vision_shard = shard;
@@ -2011,6 +2036,15 @@ int run_impl(int argc, char** argv) {
             ss.dfly_window = draft_window;
         } else if (draft_kind != nullptr) {
             std::printf("  draft          dfly OFF: --draft-max 0; plain decoding\n");
+        }
+        if (!ss.checkpoint_dir.empty() && ss.checkpoint_mib && ss.checkpoint_count) {
+            try {
+                auto now=checkpoint_models_fingerprint(*ss.gguf,ss.dfly_model?*ss.dfly_model:std::string{},ss.vision_shard);
+                if (!now.empty() && now==model_identity_before_load) {
+                    ss.checkpoint_model_identity=std::move(now);
+                    ss.checkpoint_identity=checkpoint_identity(argc,argv,ss,cvec_identity);
+                } else std::fprintf(stderr,"HY4_CHECKPOINT disabled: model files changed during startup\n");
+            } catch(const std::exception& e) { std::fprintf(stderr,"HY4_CHECKPOINT identity unavailable: %s\n",e.what()); }
         }
         return serve_loop(ss);
     }
