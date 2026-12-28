@@ -1,3 +1,4 @@
+#include "strata/hy4flash_gguf/prefill_reserve.hpp"
 // hy4-flash model loading, inference and verification benchmarks.
 #include "strata/hy4flash_gguf/arch_tuning.hpp"
 #include "strata/hy4flash_gguf/engram_io.hpp"
@@ -32,6 +33,7 @@
 #include <array>
 #include <chrono>
 #include <charconv>
+#include <limits>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -794,6 +796,20 @@ int run_impl(int argc, char** argv) {
                              "positive budgets must be at least one byte\n");
         return 2;
     }
+    // An explicit pool size is a cap, not permission to consume the prefill
+    // reserve. Accept the common launcher spelling in MiB without changing
+    // users' explicit expert pool argument.
+    if (has_flag(argc,argv,"--vram-reserve-mib")) {
+        const char* v=flag_value(argc,argv,"--vram-reserve-mib");
+        if(!v){std::fprintf(stderr,"hy4_flash: --vram-reserve-mib needs MiB\n");return 2;}
+        uint64_t mib=0; const char* end=v+std::strlen(v);
+        auto parsed=std::from_chars(v,end,mib);
+        if(parsed.ec!=std::errc{} || parsed.ptr!=end || mib>(std::numeric_limits<std::size_t>::max()>>20) || !valid_prefill_headroom_mib(std::size_t(mib))) {
+            std::fprintf(stderr,"hy4_flash: invalid --vram-reserve-mib\n"); return 2;
+        }
+        fo.vram_headroom_bytes=std::size_t(mib)<<20;
+        fo.vram_headroom_explicit=true;
+    }
     // Fingerprint before any model/drafter/projector is opened; a changed file
     // during expensive startup must not label old mapped weights as the new model.
     std::string model_identity_before_load;
@@ -916,6 +932,7 @@ int run_impl(int argc, char** argv) {
 
     // Run a forward pass when input tokens are supplied.
     const bool serving = has_flag(argc, argv, "--serve");
+    fo.durable_prefill=serving;
     if (has_flag(argc, argv, "--mtp") && !serving) {
         std::fprintf(stderr,"hy4-flash MTP currently uses --serve; launch it with strata.py launch --mtp on\n");
         return 2;

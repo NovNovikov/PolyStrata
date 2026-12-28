@@ -644,6 +644,10 @@ int serve_loop(const ServeState& s) {
         } catch(const std::exception& e) {
             std::printf("ERR %s\n",e.what());std::fflush(stdout);
             cached.clear();failed=true;
+            if(forward_requires_restart(*s.fo->dense))return 3;
+        }
+        if(forward_requires_restart(*s.fo->dense)){
+            std::printf("ERR short prefill loan could not drain; restart the worker\n");std::fflush(stdout);return 3;
         }
         if (failed) { if(quit)return 0; continue; }
 

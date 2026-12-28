@@ -140,6 +140,10 @@ struct ForwardOptions {
     /// Extra VRAM headroom reserved before open_expert_tier when a companion drafter (e.g. DFly2.1)
     /// will be loaded after prepare_experts(). Cleared once the drafter is loaded to avoid double-counting.
     std::size_t draft_vram_reserve = 0;
+    /// Free VRAM kept beside planned prefill/graph scratch for resident single-GPU admission.
+    std::size_t vram_headroom_bytes = std::size_t(768) << 20;
+    bool vram_headroom_explicit = false;
+    bool durable_prefill = false;  ///< serving only; one-shot diagnostic calls keep their old route
     /// Optional cancellation callback polled inside multi-layer / multi-chunk prefill loops.
     /// Return true to abort prefill promptly and cleanly restore lent expert-pool and indexer state.
     std::function<bool()> cancel;
@@ -180,6 +184,8 @@ bool dfly_rewind(DenseResidency& res, struct KvCache& cache, const DflyCapture& 
 bool dfly_indexer_snapshot(const DenseResidency& res, std::vector<unsigned char>& out, std::string& err);
 
 enum class DflyResetResult { clean, restart_worker };
+/// Fatal prefill loan drain failure cannot be reset within a worker.
+bool forward_requires_restart(const DenseResidency& res);
 /// After ANY failure that may have left the device ahead of the host: wait for all device work, write the
 /// indexer's device pair to zero unconditionally (the ordinary rewind returns early when host == target),
 /// zero the host mirror and `cache.len`. `restart_worker` when the CUDA context cannot be trusted.

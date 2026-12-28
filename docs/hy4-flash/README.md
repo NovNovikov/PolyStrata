@@ -128,3 +128,37 @@ For supported single-GPU configurations with a full host copy, the launcher cons
 Append `--plan --output json` to your launch command and inspect `plan.hy4_flash_prefill.borrow` and `chunk`. Add `--set STRATA_HY4_FLASH_PREFILL_BORROW=0` to compare the budget with borrowing disabled. In the engine log, `HY4_FLASH_PREFILL_LOAN phase=prefill` and `phase=decode` record the actual loan and return. The `scratch` field is in bytes.
 
 - [Semantic disk checkpoints](SEMANTIC_CHECKPOINTS.md) for text and DFly.
+
+### Resident prefill VRAM admission
+
+On a single CUDA GPU (fixed KV reservation, normally 20 GiB or larger), the
+resident partial expert serving path tries to allocate the entire configured
+layer-major superchunk residual and the largest packed whole-layer expert
+staging bank before allocating the permanent expert tier. These buffers
+remain allocated across requests, DFly verification, and disk checkpoint
+restore. They are borrowed by layer-major calls and do not need a new
+allocation after decode warms its scratch and graphs. Small non-layer-major
+prefills can subdivide the idle layer bank into one or two compact expert
+staging rings, then drain and return it before the next request.
+If the pair allocation succeeds but the unpublished expert tier fails with
+a confirmed OOM, the allocator releases the whole uninitialized residency
+and attempts the original dynamic admission once.
+
+`--expert-vram` remains a cap; the allocator may choose fewer slots to leave
+room for the actual prefill buffers, still-unloaded dense/indexer/drafter
+weights, scratch, and `--vram-reserve-mib` (default 768 MiB).
+The old host/dynamic or streamed expert path remains available when the
+whole reservation cannot fit; this is reported, not silently forced.
+Explicit `STRATA_HY4_FLASH_PREFILL_LAYER_MAJOR=0`, diagnostic modes,
+one-shot non-serving calls, and `STRATA_HY4_FLASH_PREFILL_LM_R=host` bypass
+the persistent allocation; `vram` retains its existing allocation request.
+An explicit `--vram-reserve-mib` also applies in the dynamic fallback,
+beside its legacy scratch guard. Automatic and explicit ping-pong may allocate a second bank if live free
+VRAM covers it, the remaining (not yet allocated) planned scratch,
+remaining dense weights and the user's free target.
+
+The startup `HY4_PREFILL_RESERVE plan/committed` lines show exact bytes and
+whether both allocations were admitted. `HY4_PREFILL_ROUTE` reports the
+reserved-device, dynamic-device or host path with live free memory and
+required bytes. This is a conservative budget, not a guarantee of inference
+speed or a promise that an unrelated application cannot consume free VRAM.
