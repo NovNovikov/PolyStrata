@@ -11530,7 +11530,7 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         std::exit(1);
     }
     cudaStream_t st = (cudaStream_t) stream;
-    constexpr size_t down_smem = kDownDynXn ? (size_t) D * 4 : 0;
+    static constexpr size_t down_smem = kDownDynXn ? (size_t) D * 4 : 0;
     if (kDownDynXn) {
         static bool done[64] = {};   // the attribute belongs to each device, not the process (a layer split runs this on several cards)
         set_attr_once_per_device(done, [] {

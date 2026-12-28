@@ -889,8 +889,8 @@ void place_arena_numa_slices_win(void* base, uint64_t bytes, std::string& note) 
     }
     const char* extra_nodes = topo.nodes_seen > 2 ? "; more nodes seen, 0 and 1 placed" : "";
     const auto t0 = std::chrono::steady_clock::now();
-    constexpr int kWorkersPerNode = 8;
-    constexpr uint64_t kPage = 4096;
+    static constexpr int kWorkersPerNode = 8;
+    static constexpr uint64_t kPage = 4096;
     std::atomic<int> pin_failures = 0;   // touchers that could not be pinned to their node's group
     std::vector<std::thread> th;
     th.reserve(2 * kWorkersPerNode);

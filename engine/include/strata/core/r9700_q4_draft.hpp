@@ -945,8 +945,8 @@ inline void r9700_merge_2branch_tree32(int32_t root_tok,
                                        int32_t tokB, float pB, const strata::spec::TreePlan16& subB,
                                        const int32_t* extra_d1_tok, const float* extra_d1_p, int n_extra_d1,
                                        strata::spec::TreePlan16& out) {
-    constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
-    constexpr int kPoolMax = 96;
+    static constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
+    static constexpr int kPoolMax = 96;
     struct Cand { int32_t tok; int src_par; int depth; float reach; };
     Cand pool[kPoolMax];
     int n_pool = 0;
@@ -1034,8 +1034,8 @@ inline void r9700_merge_2branch_d2_tree32(int32_t root_tok,
                                           const int32_t* extra_d1_tok, const float* extra_d1_p, int n_extra_d1,
                                           const int32_t* extra_d2_tok, const float* extra_d2_p, int n_extra_d2,
                                           strata::spec::TreePlan16& out) {
-    constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
-    constexpr int kPoolMax = 96;
+    static constexpr int kMaxT = strata::spec::TreePlan16::kMaxT;
+    static constexpr int kPoolMax = 96;
     struct Cand { int32_t tok; int src_par; int depth; float reach; };
     Cand pool[kPoolMax];
     int n_pool = 0;
