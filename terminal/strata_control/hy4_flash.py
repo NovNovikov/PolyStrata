@@ -1020,7 +1020,8 @@ def _metal_config(s, src: Path, model, pack, mtp: bool) -> dict:
         if vmode in ("cpu", "gpu"):
             args += ["--vision-mode", vmode]
     if s.dfly_model:
-        args += ["--draft", "dfly", "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens or 5)]
+        draft_kind = "dfly2.1" if s.drafting == "dfly2.1" else "dfly"
+        args += ["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens or 5)]
     elif mtp:
         args.append("--mtp")
         if s.draft_tokens is not None:
@@ -1266,7 +1267,7 @@ def config(s, src: Path) -> dict:
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
-            (["--draft", "dfly", "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
+            (["--draft", draft_kind, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
               "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []))
     user_args = _extract_user_args(s)
     auto_args = [a for a in args if a not in user_args]

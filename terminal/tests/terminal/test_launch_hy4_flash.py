@@ -980,7 +980,8 @@ def test_dfly_old_engine_fallback_does_not_drop_window_or_override_user(tmp_path
     assert "STRATA_DF_PDL" not in cfg["env"]
 
 
-def test_dfly21_config_keeps_model_label_but_portable_native_cli(tmp_path):
+@pytest.mark.parametrize("backend", ["cuda", "hip", "sycl"])
+def test_dfly21_config_preserves_backend_drafter_spelling(tmp_path, backend):
     draft = tmp_path / "Hy4.1-flash-DFly2.1-Q8_0.gguf"
     draft.write_bytes(gguf_fixture(architecture="hy_v4_next_dfly", expert_type=8))
     exe = tmp_path / "strata"
@@ -989,10 +990,11 @@ def test_dfly21_config_keeps_model_label_but_portable_native_cli(tmp_path):
     s = S.LaunchSettings(family="hy4-flash", engine_path=str(exe), dfly_model=str(draft))
     hy4_flash.defaults(s, computer())
     with mock.patch.object(hy4_flash, "model_file", return_value=draft), mock.patch.object(hy4_flash, "missing_pack", return_value=[]), \
-         mock.patch.object(ec, "detect_backend", return_value=("cuda", "test")):
+         mock.patch.object(ec, "detect_backend", return_value=(backend, "test")):
         cfg = hy4_flash.config(s, tmp_path)
+    assert cfg["backend"] == backend
     assert s.drafting == cfg["drafting"] == "dfly2.1"
-    assert cfg["args"][cfg["args"].index("--draft") + 1] == "dfly"
+    assert cfg["args"][cfg["args"].index("--draft") + 1] == "dfly2.1"
 
 
 def test_dfly_real_native_binary_caps_and_cli_without_gpu(tmp_path, monkeypatch):
