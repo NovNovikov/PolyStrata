@@ -1134,24 +1134,13 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
                        top_k = u(A + "target_index_top_k"),
                        mask = u("tokenizer.ggml.mask_token_id");
         const bool is_v2 = (schema == dfly_schema::kSchemaV2_Dfly21);
-        const uint64_t n_corr = is_v2
-            ? (key(A + "logit_correction_length") != nullptr ? u(A + "logit_correction_length")
-               : (key(A + "hidden_correction_length") != nullptr ? u(A + "hidden_correction_length") : n_embd))
-            : u(A + "hidden_correction_length");
-        const uint64_t lc_rank = is_v2 ? u(A + "logit_correction_rank") : 0;
-        const uint64_t lc_slots = is_v2
-            ? (key(A + "logit_correction_num_slots") != nullptr
-                   ? u(A + "logit_correction_num_slots")
-                   : (block_size >= 2 ? block_size - 1 : 0))
-            : 0;
+        const auto correction = is_v2 ? dfly_schema::read_v2_correction(f, n_embd, block_size, bad)
+                                      : dfly_schema::V2Correction{};
+        const uint64_t n_corr = is_v2 ? correction.length : u(A + "hidden_correction_length");
+        const uint64_t lc_rank = correction.rank, lc_slots = correction.slots;
         const bool causal = u(A + "attention.causal", MetaType::BOOL) != 0;
         const bool has_conf = u(A + "has_confidence_head", MetaType::BOOL) != 0;
-        const bool has_lc = is_v2
-            ? (key(A + "has_logit_correction") != nullptr ? (u(A + "has_logit_correction", MetaType::BOOL) != 0) : (lc_rank > 0))
-            : false;
-        const bool conf_with_lc = is_v2
-            ? (key(A + "confidence_head_with_lc") != nullptr ? (u(A + "confidence_head_with_lc", MetaType::BOOL) != 0) : has_lc)
-            : false;
+        const bool has_lc = correction.enabled, conf_with_lc = correction.confidence_with_lc;
         const strata::MetaValue* sfa_mv = key(A + "sample_from_anchor");
         const bool sample_from_anchor = (sfa_mv != nullptr && sfa_mv->type == MetaType::BOOL) ? (sfa_mv->u != 0) : false;
         const float rope_base = fl(A + "rope.freq_base"), eps = fl(A + "attention.layer_norm_rms_epsilon");
@@ -1209,9 +1198,7 @@ bool DflyDrafter::load(const std::string& path, const Geometry& g, std::string& 
         // unknown keys of this architecture
         for (const auto& kv : f.metadata()) {
             if (kv.first.rfind(A, 0) != 0) continue;
-            bool ok = false;
-            for (const char* k : dfly_schema::kKnownArchKeys) ok = ok || kv.first == A + k;
-            need(ok, "unknown key " + kv.first);
+            need(dfly_schema::known_arch_key(kv.first.substr(A.size()), is_v2), "unknown key " + kv.first);
         }
         if (!bad.empty()) { err = P + bad.front() + (bad.size() > 1 ? " (+" + std::to_string(bad.size() - 1) + " more)" : ""); return false; }
 

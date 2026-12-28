@@ -2,7 +2,12 @@
 // Matches tools/hy4_flash/convert_dfly21.py and Hy4.1-flash-DFly2.1-Q8_0.gguf verbatim.
 #pragma once
 
+#include "strata/artifact/gguf_reader.hpp"
+
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace strata::hy4_flash::dfly_schema {
 
@@ -61,6 +66,77 @@ inline constexpr const char* kKnownArchKeys[] = {
     "rope_layout",
     "source_mrope_sections",
 };
+
+// The DFly2.1 converter shipped with PolyStrata 0.2.41 used these
+// five spellings. Only schema v2 accepts them, and all are interpreted or
+// checked below; they are not an exemption from architecture validation.
+inline constexpr const char* kLegacyV2ArchKeys[] = {
+    "attn_post_proj_norm", "enable_logit_correction", "logit_correction_intermediate_size",
+    "enable_hidden_correction", "use_mtp_fuse012",
+};
+
+inline bool known_arch_key(const std::string& field, bool is_v2) {
+    for (const char* k : kKnownArchKeys) if (field == k) return true;
+    if (is_v2) for (const char* k : kLegacyV2ArchKeys) if (field == k) return true;
+    return false;
+}
+
+struct V2Correction {
+    uint64_t length = 0, rank = 0, slots = 0;
+    bool enabled = false, confidence_with_lc = false;
+};
+
+// Normalize both schema-v2 converters' metadata before validating tensor
+// shapes. Do not silently use one value if both aliases disagree.
+inline V2Correction read_v2_correction(const strata::GgufFile& f, uint64_t embedding,
+                                       uint64_t block_size, std::vector<std::string>& bad) {
+    using strata::MetaType;
+    const auto read = [&](const char* field, MetaType type) -> std::optional<uint64_t> {
+        const std::string name = std::string(kPrefix) + field;
+        const auto* v = f.get(name);
+        if (!v) return std::nullopt;
+        if (v->type != type) {
+            bad.push_back("key " + name + " has the wrong type");
+            return std::nullopt;
+        }
+        return v->u;
+    };
+    const auto alias = [&](const char* canonical, const char* legacy, MetaType type) {
+        const auto a = read(canonical, type), b = read(legacy, type);
+        if (a && b && *a != *b)
+            bad.push_back(std::string("conflicting ") + kPrefix + canonical + " and " + kPrefix + legacy);
+        return a ? a : b;
+    };
+    const auto expect = [&](const char* field, std::optional<uint64_t> v, bool expected) {
+        if (v && (*v != 0) != expected)
+            bad.push_back(std::string(kPrefix) + field + " must be " + (expected ? "true" : "false") +
+                          " for DFly2.1");
+    };
+
+    V2Correction out;
+    const auto width = alias("logit_correction_length", "logit_correction_intermediate_size", MetaType::U32);
+    // The old converter emitted hidden_correction_length as a duplicate
+    // of its logit MLP width, despite disabling the hidden-correction path.
+    const auto hidden_width = read("hidden_correction_length", MetaType::U32);
+    if (f.get(std::string(kPrefix) + "logit_correction_intermediate_size") && width && hidden_width &&
+        *width != *hidden_width)
+        bad.push_back(std::string("conflicting ") + kPrefix + "logit_correction_intermediate_size and " +
+                      kPrefix + "hidden_correction_length");
+    out.length = width.value_or(hidden_width.value_or(embedding));
+    if (out.length == 0) bad.push_back("logit_correction_length must be > 0");
+    const auto rank = read("logit_correction_rank", MetaType::U32);
+    if (!rank && !f.get(std::string(kPrefix) + "logit_correction_rank"))
+        bad.push_back(std::string("missing key ") + kPrefix + "logit_correction_rank");
+    out.rank = rank.value_or(0);
+    out.slots = read("logit_correction_num_slots", MetaType::U32).value_or(block_size >= 2 ? block_size - 1 : 0);
+    out.enabled = alias("has_logit_correction", "enable_logit_correction", MetaType::BOOL).value_or(out.rank > 0) != 0;
+    out.confidence_with_lc = read("confidence_head_with_lc", MetaType::BOOL).value_or(out.enabled) != 0;
+    expect("has_hidden_correction", read("has_hidden_correction", MetaType::BOOL), false);
+    expect("enable_hidden_correction", read("enable_hidden_correction", MetaType::BOOL), false);
+    expect("attn_post_proj_norm", read("attn_post_proj_norm", MetaType::BOOL), true);
+    expect("use_mtp_fuse012", read("use_mtp_fuse012", MetaType::BOOL), true);
+    return out;
+}
 
 // DFly2.1 Schema v2 global tensor names (16 tensors; layers blk.0..4 have 16 tensors each -> 96 total)
 inline constexpr const char* kV2OutputNorm = "output_norm.weight";
