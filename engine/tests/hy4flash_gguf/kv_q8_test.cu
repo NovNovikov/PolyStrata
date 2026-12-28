@@ -423,9 +423,57 @@ void test_g1_conversation_cache() {
     std::printf("  G1 ConversationCache tests complete (fails=%d)\n", g_fail);
 }
 
+__global__ void delay_default_stream() {
+    const auto start=clock64();while(clock64()-start<20000000ull){}
+}
+void test_swa_snapshot_ordering() {
+    h::KvCache kv;std::string err;
+    CHECK(h::kv_cache_init_swa(kv,1,kLora,kRot,2048,h::kKvQ8,{1},512,err),"SWA ordering init: %s",err.c_str());
+    if(!kv.has_rings())return;
+    cudaStream_t compute=nullptr;CU(cudaStreamCreateWithFlags(&compute,cudaStreamNonBlocking));
+    fill_kv_pattern(kv,1000,11u,compute);
+    const int cap=kv.capacity_of(0),base=1000,count=4,keep=1002;
+    const size_t lat=h::kv_cache_lat_row_bytes(kLora,h::kKvQ8),pe=h::kv_cache_pe_row_bytes(kRot,h::kKvQ8);
+    std::vector<unsigned char> original_lat(size_t(cap)*lat),original_pe(size_t(cap)*pe),got_lat(original_lat.size()),got_pe(original_pe.size());
+    std::vector<int32_t> original_tags(size_t(cap),0),got_tags(size_t(cap),0);
+    CU(cudaMemcpy(original_lat.data(),kv.kv_cmpr[0],original_lat.size(),cudaMemcpyDeviceToHost));
+    CU(cudaMemcpy(original_pe.data(),kv.k_pe[0],original_pe.size(),cudaMemcpyDeviceToHost));
+    CU(cudaMemcpy(original_tags.data(),kv.ring_kv_pos[0],original_tags.size()*4,cudaMemcpyDeviceToHost));
+    // An independent compute stream can run immediately after the host API.
+    // Queue a deliberate delay before snapshot/rollback to make missing waits visible.
+    delay_default_stream<<<1,1>>>();CU(cudaGetLastError());
+    CHECK(h::kv_cache_swa_snapshot(kv,base,count,nullptr),"SWA snapshot");
+    CHECK(cudaStreamQuery(nullptr)==cudaSuccess,"snapshot returned before the default stream completed");
+    for(int p=base;p<base+count;++p) {
+        const int slot=p%cap;
+        CU(cudaMemsetAsync(static_cast<char*>(kv.kv_cmpr[0])+slot*lat,0x33,lat,compute));
+        CU(cudaMemsetAsync(static_cast<char*>(kv.k_pe[0])+slot*pe,0x44,pe,compute));
+        CU(cudaMemcpyAsync(kv.ring_kv_pos[0]+slot,&p,4,cudaMemcpyHostToDevice,compute));
+        CU(cudaStreamSynchronize(compute));
+    }
+    delay_default_stream<<<1,1>>>();CU(cudaGetLastError());
+    CHECK(h::kv_cache_swa_rollback(kv,keep,nullptr),"SWA rollback");
+    CHECK(cudaStreamQuery(nullptr)==cudaSuccess,"rollback returned before the default stream completed");
+    CU(cudaMemcpyAsync(got_lat.data(),kv.kv_cmpr[0],got_lat.size(),cudaMemcpyDeviceToHost,compute));
+    CU(cudaMemcpyAsync(got_pe.data(),kv.k_pe[0],got_pe.size(),cudaMemcpyDeviceToHost,compute));
+    CU(cudaMemcpyAsync(got_tags.data(),kv.ring_kv_pos[0],got_tags.size()*4,cudaMemcpyDeviceToHost,compute));
+    CU(cudaStreamSynchronize(compute));
+    for(int p=base;p<base+count;++p) {
+        const int slot=p%cap;
+        if(p<keep) {
+            CHECK(got_tags[slot]==p && got_lat[slot*lat]==0x33 && got_pe[slot*pe]==0x44,"accepted SWA row retained");
+        } else {
+            CHECK(got_tags[slot]==original_tags[slot] && std::equal(got_lat.begin()+slot*lat,got_lat.begin()+(slot+1)*lat,original_lat.begin()+slot*lat) &&
+                  std::equal(got_pe.begin()+slot*pe,got_pe.begin()+(slot+1)*pe,original_pe.begin()+slot*pe),"rejected SWA row restored bit exact");
+        }
+    }
+    CU(cudaStreamDestroy(compute));
+    std::puts("SWA production snapshot/rollback default→nonblocking ordering tested");
+}
 }  // namespace
 
 int main() {
+    int devices=0;if(cudaGetDeviceCount(&devices)!=cudaSuccess || !devices){std::puts("no CUDA device: SWA ordering oracle skipped");return 77;}
     int dev = 0, major = 0;
     cudaDeviceProp prop{};
     CU(cudaGetDevice(&dev));
@@ -496,6 +544,7 @@ int main() {
         CHECK(eq8.rel_rms < 3e-2, "q8 quantisation error %.3e", eq8.rel_rms);
     }
     test_g1_conversation_cache();
+    test_swa_snapshot_ordering();
     std::printf(g_fail ? "FAILED (%d)\n" : "OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

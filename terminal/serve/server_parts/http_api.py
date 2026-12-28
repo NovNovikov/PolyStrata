@@ -346,7 +346,7 @@ def shared_preserve(shared: dict) -> bool | None:
     return None
 
 
-def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = False) -> dict:
+def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = False, native_hy4: bool = False) -> dict:
     """The Chat settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -371,25 +371,33 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False, muse: bool = Fa
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}, hy4=hy4, muse=muse))
+            out.update(clean_shared_defaults({key: value}, hy4=hy4, muse=muse, native_hy4=native_hy4))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
 def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False, nemochonk: bool = False,
-                          muse: bool = False) -> dict:
+                          muse: bool = False, native_hy4: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
     if not isinstance(d, dict):
         raise ValueError("defaults must be an object")
+    from serve import hy4_kind
+
     out = {}
     for key, value in d.items():
+        if native_hy4 and key in SAMPLING_ALIASES:
+            key = SAMPLING_ALIASES[key]
+            if d.get(key) is not None:
+                continue  # the canonical spelling, when supplied, wins
         if value is None or value == "":
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "reasoning_effort":
+        if native_hy4 and key in hy4_kind.NATIVE_SAMPLING:
+            value = hy4_kind.native_sampling_value(key, value)
+        elif key == "reasoning_effort":
             if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "false", "disabled")):
                 value = "none"                                  # Off in the words a config or a client writes (the run-config check of the app accepts off): the one word the server keeps is none
             elif (hy4 or nemochonk) and value == "xhigh":
@@ -547,6 +555,8 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     always win - an explicit temperature=0 still means greedy, a field set to null falls back to the default.
     A bad value refuses to start the server (a typo'd config should not quietly change sampling); unknown keys
     are named at startup and ignored."""
+    from serve import hy4_kind
+    native_hy4 = hy4_kind.native_config(cfg) and cfg.get("backend") not in ("metal", "mlx")
     out = {}
     block = dict(cfg.get("sampling") or {})
     for alias, canon in SAMPLING_ALIASES.items():      # #1819: llama.cpp's names for the same two fields
@@ -559,7 +569,12 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
         if value is None:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key == "temperature":
+        if native_hy4 and key in hy4_kind.NATIVE_SAMPLING:
+            try:
+                out[key] = hy4_kind.native_sampling_value(key, value)
+            except ValueError as exc:
+                raise SystemExit(f"[strata] config sampling.{exc}") from None
+        elif key == "temperature":
             if not number or value < 0:
                 raise SystemExit(f"[strata] config sampling.temperature={value!r}: expected a number >= 0 (0 = greedy)")
             out[key] = float(value)

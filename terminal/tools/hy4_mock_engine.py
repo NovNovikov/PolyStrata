@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import json
 import os
+import struct
+from pathlib import Path
 import sys
 import threading
 import time
 
 KNOWN = {"--serve": 0, "--native": 1, "--model": 1, "--engram": 1, "--vision": 1, "--max-context": 1, "--chunk": 1, "--gpu": 1, "--draft": 1,
          "--vram-experts-gb": 1, "--session-reuse": 1, "--ram-experts-gb": 1, "--engram-cache-mib": 1, "--no-engram": 0, "--kv": 1,
-         "--script": 1, "--record": 1, "--delay": 1, "--context": 1,
+         "--script": 1, "--record": 1, "--delay": 1, "--context": 1, "--vision-shard": 1, "--greedy": 0,
          "--cvec": 1, "--cvec-scale": 1, "--cvec-layers": 1, "--hy4-checkpoint-dir": 1, "--hy4-checkpoint-mib": 1, "--hy4-checkpoint-count": 1}
 SAMPLING = {"temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "seed"}
 IGNORED = {"pcie_frac", "spec_min_p", "prefill_pipe"}
@@ -76,6 +78,12 @@ def main(argv=None) -> int:
     caps = caps_of(os.environ)
     say(f"INFO engine=mock-0 arch=hy4flash backend=mock build=SQ-64 layers=42 images={1 if caps.get('images') == '1' else 0} "
         f"drafter={'dfly2' if '--draft' in opts and opts['--draft'] == 'dfly2' else 'off'}")
+    native = caps.get("native") in ("1", "old")
+    if native:
+        say("INFO hy4_flash_raw_completion=1")
+    if caps.get("native") == "1":
+        say(f"INFO hy4_native_v=1 hy4_vision_bundle_hex=1 hy4_image_token={IMAGE_PAD_ID} "
+            f"hy4_vision={int('--vision-shard' in opts and caps.get('vision') == '1')}")
     if "--cvec" in opts and caps.get("cvec") == "1":
         scale = opts.get("--cvec-scale", "1")
         say(f"INFO hy4_control_vector=1 hy4_control_vector_active={int(float(scale) != 0)} "
@@ -110,7 +118,8 @@ def main(argv=None) -> int:
             line = lines.pop(0)
         if line.startswith("QUIT"):
             return 0
-        if not line.startswith("GEN "):
+        geni = line.startswith("GENI ") and native
+        if not line.startswith("GEN ") and not geni:
             say(f"ERR expected: GEN <max_new> [key=value ...] <ids>, got {line.split(' ', 1)[0].strip()}")
             continue
         stop.clear()
@@ -121,13 +130,34 @@ def main(argv=None) -> int:
         try:
             max_new = int(parts[1])
             ids = [int(x) for x in parts[-1].split(",")]
-            pairs = [p.split("=", 1) for p in parts[2:-1]]
+            pairs = [p.split("=", 1) for p in parts[2:-2 if geni else -1]]
             keys = dict(pairs)
+            if native and len(keys) != len(pairs):
+                raise ValueError("duplicate key")
+            if geni:
+                path = (bytes.fromhex(parts[-2].removeprefix("image_bundle_hex=")).decode("utf-8")
+                        if caps.get("native") == "1" else parts[-2])
+                image = Path(path).read_bytes()
+                if image[:4] != b"DSI1" or "hck" in keys:
+                    raise ValueError("invalid native image frame")
+                count = struct.unpack_from("<i", image, 4)[0]
+                offset = 8
+                for _ in range(count):
+                    start, w, h = struct.unpack_from("<qii", image, offset)
+                    span = (h // 32) * (w // 32 + 1)
+                    if ids[start:start + span] != [IMAGE_PAD_ID] * span:
+                        raise ValueError("missing image placeholder span")
+                    offset += 16 + 3 * w * h
+                if count <= 0 or offset != len(image):
+                    raise ValueError("invalid DSI1 contents")
             images = [v.replace("%20", " ").replace("%25", "%") for k, v in pairs if k == "image"]
-        except (ValueError, IndexError):
+        except (ValueError, IndexError, OSError, struct.error):
             say("ERR bad GEN line")
             continue
-        bad = [k for k in keys if k not in SAMPLING and k not in IGNORED and not (k == "image" and caps.get("images") == "1") and not (k in ("hck","cache_prompt") and caps.get("checkpoint") == "1")]
+        native_opts = {"temperature", "top_p", "top_k", "seed", "ckpt", "cache_prompt", "ignore_eos", "hck"}
+        if caps.get("native") == "1":
+            native_opts |= SAMPLING
+        bad = [k for k in keys if k not in native_opts] if native else [k for k in keys if k not in SAMPLING and k not in IGNORED and not (k == "image" and caps.get("images") == "1") and not (k in ("hck","cache_prompt") and caps.get("checkpoint") == "1")]
         if bad:
             say(f"ERR unsupported key {bad[0]}")
             continue

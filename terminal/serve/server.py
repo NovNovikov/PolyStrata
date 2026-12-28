@@ -3545,8 +3545,17 @@ class StrataEngine:
         self.lp_lines = LPLines(cancel)
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
+        native_hy4 = hy4_kind.native(self)
+        if native_hy4:
+            keys = hy4_kind.native_keys(self, sampling or {})
+            head = (f"GENI {int(max_new)}{keys} {hy4_kind.native_vision_arg(self, embeddings)}" if embeddings
+                    else f"GEN {int(max_new)}{keys}")
+        else:
+            keys = self.sampling_keys(sampling or {}, hy4=getattr(self, "hy4_engine", False),
+                                      inkling=getattr(self, "inkling_engine", False), ling32=getattr(self, "ling32_engine", False),
+                                      nemochonk=getattr(self, "nemochonk_engine", False), muse=getattr(self, "muse_engine", False),
+                                      split=getattr(self, "split_engine", False))
+            head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         # Bind marks only to the exact prepared token sequence, never a
         # retry/reasoning pass or an arbitrary request property.
         plan = getattr(cancel, "_muse_checkpoint_plan", None)
@@ -3558,7 +3567,7 @@ class StrataEngine:
             head += " mck=" + (",".join(map(str, plan[1])) if plan[1] else "read")
             cancel._muse_checkpoint_plan = None
         hy4_plan=getattr(cancel,"_hy4_checkpoint_plan",None)
-        if (hy4_kind.semantic_capable(self) and (sampling or {}).get("cache_prompt") is False
+        if (not native_hy4 and hy4_kind.semantic_capable(self) and (sampling or {}).get("cache_prompt") is False
                 and (sampling or {}).get("_hy4_flash_raw") is None):
             head+=" cache_prompt=0"
         if (hy4_plan is not None and hy4_plan[0] is ids and not prefill_only and not embeddings
@@ -4789,7 +4798,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             print(f"[strata] note: config args has --spec {cfg_spec}, overridden to --spec {final_spec} by {src} "
                   "(set --spec in user_args or via `strata launch --set spec=...` to pin it)", flush=True)
         return args
-    if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
+    if hy4_kind.is_hy4(cfg) and not hy4_kind.native_config(cfg):  # legacy shape runner, not the native GGUF launch path
         return hy4_kind.engine_args(cfg, exe, announce=announce)
     if inkling_kind.is_inkling(cfg):             # the Inkling-2-Mini engine takes its own flags (serve/inkling_kind.py)
         return inkling_kind.engine_args(cfg, exe, announce=announce)
@@ -4809,14 +4818,18 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     mine = user_args.capture(cfg)
     if mine:
         args = user_args.merge(args, mine)
-    if cfg.get("arch") == "hy4-flash":
+    if hy4_kind.native_config(cfg):
         parallel = cfg.get("parallel")
         if isinstance(parallel, int) and not isinstance(parallel, bool) and parallel > 1 and "--parallel" not in args:
             args += ["--parallel", str(parallel)]
         hy4_kind.validate_control_vector_args(cfg, args)
         args = hy4_kind.semantic_args(cfg,args)
         engine_exe = exe or cfg.get("exe")
-        args = conversation_cache_budget_args(args, engine_exe, announce, cwd=cfg.get("cwd"), min_mib=0)
+        # Existing standalone installations default to no RAM parking. The
+        # generic estimator reads a single GGUF shard, not the resident footprint
+        # of all expert shards, so don't implicitly add a large competing pool.
+        if not (hy4_kind.is_hy4_exe(engine_exe) or hy4_kind.is_hy4_exe(cfg.get("exe"))):
+            args = conversation_cache_budget_args(args, engine_exe, announce, cwd=cfg.get("cwd"), min_mib=0)
         args = conversation_cache_min_tokens_args(args, engine_exe)
         return args
     # "drafting": auto | mtp | dflash2 | off (strata_control/drafting.py; the Models screen and `strata launch --drafting` write it): which drafter
@@ -5580,7 +5593,7 @@ class RawCompletionParser:
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
-                 fit_max_tokens: bool = True):
+                 fit_max_tokens: bool = True, hy4_model: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         # the thinking of the latest replies, by their answer's text, each beside the end of the prompt it answered
@@ -5714,7 +5727,8 @@ class Service:
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
         self.stop_ids = end_token_ids(tokenizer)
-        self.hy4 = getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
+        # Model semantics are independent of the wire implementation and executable name.
+        self.hy4 = hy4_model or hy4_kind.native(engine) or getattr(engine, "hy4_engine", False) is True      # the Hy4-Flash engine: its end tokens, its tagged texts that stay text in a message
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
         self.ling32 = getattr(engine, "ling32_engine", False) is True    # the Ling-3.2-Air engine: its end tokens, its tagged texts that stay text in a message
         if self.ling32:
@@ -5781,7 +5795,7 @@ class Service:
             # left to end_token_ids, which looks for Qwen's <|im_end|> and would not find one.
             eos = (getattr(self.tok, "special_ids", None) or {}).get("eos", None)
             if eos is not None:
-                self.stop_ids = {int(eos)}
+                self.stop_ids = set(self.stop_ids) | {int(eos)}
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
         if family == "deepseek41":                            # DeepSeek-V4.1-Flash-1214: parallel DSML tool calls, thinking ON, EOS id 1
@@ -6128,6 +6142,9 @@ class Service:
         """Whether this server can read images: either a separate vision encoder (Flash-Next)
         or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
         if self.vision is not None:
+            if (isinstance(self.vision, Hy4FlashPictures) and hy4_kind.native_v1(self.engine)
+                    and str(self.engine.info.get("hy4_vision")) != "1"):
+                return False
             # A Strata engine started without --vision refuses every picture ("this engine was started without
             # --vision"): a start rule can take the switch out after the reader was made from the config's "vision"
             # section (Qwen4's: an engine or build that reads no pictures).  /health, /v1/models and the ready line
@@ -6143,7 +6160,7 @@ class Service:
                     if not any(flag in spawn[1] for flag in flags):
                         return False
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or getattr(self, "muse", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((getattr(self.engine, "hy4_engine", False) or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or getattr(self, "muse", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -6716,7 +6733,8 @@ class Service:
                 hy4_kind.requested_control_vector(self.engine)):
             defaults = {**defaults, key: self.shared[key]}
         self.shared = clean_shared_defaults(defaults, hy4=self.hy4, nemochonk=getattr(self, "nemochonk", False),
-                                            muse=getattr(self, "muse", False))
+                                            muse=getattr(self, "muse", False),
+                                            native_hy4=self.native_hy4_settings())
         if self.shared_path:
             try:
                 if self.shared:
@@ -7349,6 +7367,7 @@ class Service:
                 source = getattr(self.template, "source", None)
                 if isinstance(source, str) and "<think>" not in source and "[THINK]" not in source:
                     thinking = False
+        self.validate_native_sampling(req, thinking, cancel)
         if force and (not thinking or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -7359,7 +7378,8 @@ class Service:
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
         extra_img_tokens = 0
-        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or (getattr(self, "muse", False) and not isinstance(self.vision, MuseVision))):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / Muse Glimmer: in-process engine reads pictures directly (INFO images=1)
+        if images and ((self.hy4 and getattr(self.engine, "hy4_engine", False)
+                        and not isinstance(self.vision, Hy4FlashPictures) and not hy4_kind.native(self.engine)) or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or (getattr(self, "muse", False) and not isinstance(self.vision, MuseVision))):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / Muse Glimmer: in-process engine reads pictures directly (INFO images=1)
             kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else nemochonk_kind if getattr(self, "nemochonk", False) else muse_kind if getattr(self, "muse", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
@@ -7413,7 +7433,7 @@ class Service:
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
-            if self.vision is None:
+            if self.vision is None or (isinstance(self.vision, Hy4FlashPictures) and not self.has_vision()):
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
@@ -7425,7 +7445,17 @@ class Service:
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
             if isinstance(self.vision, (Hy4FlashPictures, ds_pictures.DsPictures)):
-                ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
+                options = ({"image_token": (getattr(self.engine, "info", None) or {}).get("hy4_image_token")}
+                           if isinstance(self.vision, Hy4FlashPictures) else {})
+                ids, self.embeddings.path = self.vision.build(
+                    ids, [Vision.load(src) if isinstance(src, str) else src for src in images], **options)
+                if isinstance(self.vision, Hy4FlashPictures):
+                    try:
+                        hy4_kind.native_vision_arg(self.engine, self.embeddings.path)
+                    except (ValueError, UnicodeError):
+                        Path(self.embeddings.path).unlink(missing_ok=True)
+                        self.embeddings.path = None
+                        raise
                 images = []
                 gguf_images = True
         if images and isinstance(self.vision, MuseVision):
@@ -7552,7 +7582,7 @@ class Service:
                 n = req["strata_prefix"].get("tokens", 0)
                 n = (n // chunk) * chunk if chunk > 0 else 0
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
-        if cancel is not None and (getattr(self, "hy4", False) or self.model_arch=="hy4-flash"):
+        if cancel is not None and (hy4_kind.native(self.engine) or getattr(self, "hy4", False) or self.model_arch=="hy4-flash"):
             cancel._hy4_checkpoint_plan = None
             if (not gguf_images and not had_images and not getattr(self.embeddings,"hy4",None)
                     and len(ids)>1 and hy4_kind.semantic_capable(self.engine)
@@ -7722,7 +7752,10 @@ class Service:
         if s.get("first_token") is None:
             pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
-            print(f"[strata] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
+            prefill = getattr(self.engine, "prefill_tok_s_mean", None) if hy4_kind.native(self.engine) else None
+            pace = (f", {prefill:,.1f} tok/s prefill" if pr and isinstance(prefill, (float, int))
+                    and math.isfinite(prefill) and prefill > 0 else "")
+            print(f"[strata] reading the prompt: {done} tokens{pace}, {el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(RATE_MIN_SPAN_S, now - s["first_token"])
             # #984: while a thinking budget applies, the thinking line shows it, not the request's max_tokens
@@ -7896,6 +7929,59 @@ class Service:
                 raise ValueError(
                     f"loop_passes: engine was started without --loop-adapter (only 1 is valid, got {lp})")
 
+    def _sampling_with_defaults(self, sampling, thinking, *, announce=False, saved=None):
+        config, shared = saved if saved is not None else (self.sampling_defaults, self.shared)
+        # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
+        # apps; the request's own fields win over all of them
+        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
+        # greedy requests (Qwen3.6, http_api.GREEDY_FOR_DRAFTS) stays greedy, so the MTP drafts are not silently disabled by the model card.
+        # Every other family keeps the card (#7070: Flash-Next / Gyro drafts sampled requests fine).
+        mtp_greedy = mtp_greedy_default(self.model_arch, self.has_mtp, sampling, shared, config)
+        if announce and mtp_greedy and not getattr(self, "_mtp_greedy_said", False):
+            self._mtp_greedy_said = True
+            print("[strata] a request that names no sampling runs greedy on this model so its MTP drafts can run; send temperature / top_p / top_k "
+                  "with the request, or a \"sampling\" block in the run config, for the model card's sampling", flush=True)
+        card = {} if mtp_greedy else model_card_sampling(
+            self.model_arch, thinking,
+            greedy=asks_greedy(sampling, shared, config),
+        )
+        if hy4_kind.native(self.engine):
+            # Leave native launch settings alone if neither the request nor a
+            # server sampling setting supplies these values. In particular a
+            # neutral model-card default must not overwrite an explicit CLI knob.
+            spawn = getattr(self.engine, "spawn", None)
+            args = spawn[1] if spawn else ()
+            card = {k: v for k, v in card.items()
+                    if ("--greedy" not in args
+                        and {"temperature": "--temp", "top_p": "--top-p", "top_k": "--top-k"}.get(k) not in args)}
+        defaults = {**card, **config, **shared}
+        # A legacy toggle saved on another model is not a request to change
+        # this worker's fixed profile. Do not mutate the user's shared settings.
+        if hy4_kind.requested_control_vector(self.engine):
+            defaults.pop("experimental_speed_projection", None)
+        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
+            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+            sampling = {**defaults, **req_values}
+        return sampling
+
+    def native_hy4_settings(self) -> bool:
+        return hy4_kind.native(self.engine) or getattr(self, "native_hy4_config", False)
+
+    def validate_native_sampling(self, req, thinking, cancel):
+        """Refuse unsupported effective options before an HTTP stream starts."""
+        if req is None or not hy4_kind.native(self.engine):
+            return
+        info = getattr(self.engine, "info", None) or {}
+        if req.get("experimental_speed_projection") is True and str(info.get("hy4_control_vector_active")) != "1":
+            raise ValueError("Hy4.1 control vector is not active: restart with --cvec to enable it")
+        hy4_kind.native_normalize(self.engine, req)
+        saved = getattr(cancel, "_hy4_sampling_defaults", None)
+        if saved is None:
+            saved = (dict(self.sampling_defaults), dict(self.shared))
+        hy4_kind.refuse(self.engine, self._sampling_with_defaults(req, thinking, saved=saved) or {})
+        if cancel is not None:
+            cancel._hy4_sampling_defaults = saved
+
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
              declared_only=False, deferred=False, *, raw=False) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
@@ -7904,28 +7990,8 @@ class Service:
             (sampling or {}).get(k) is not None for k in
             ("reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens")) else None)
         req_explicit_loop_passes = isinstance(sampling, dict) and sampling.get("loop_passes") is not None
-        # the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
-        # apps; the request's own fields win over all of them
-        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling, a family whose engine drafts only
-        # greedy requests (Qwen3.6, http_api.GREEDY_FOR_DRAFTS) stays greedy, so the MTP drafts are not silently disabled by the model card.
-        # Every other family keeps the card (#7070: Flash-Next / Gyro drafts sampled requests fine).
-        mtp_greedy = mtp_greedy_default(self.model_arch, self.has_mtp, sampling, self.shared, self.sampling_defaults)
-        if mtp_greedy and not getattr(self, "_mtp_greedy_said", False):
-            self._mtp_greedy_said = True
-            print("[strata] a request that names no sampling runs greedy on this model so its MTP drafts can run; send temperature / top_p / top_k "
-                  "with the request, or a \"sampling\" block in the run config, for the model card's sampling", flush=True)
-        card = {} if mtp_greedy else model_card_sampling(
-            self.model_arch, thinking,
-            greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
-        )
-        defaults = {**card, **self.sampling_defaults, **self.shared}
-        # A legacy toggle saved on another model is not a request to change
-        # this worker's fixed profile. Do not mutate the user's shared settings.
-        if hy4_kind.requested_control_vector(self.engine):
-            defaults.pop("experimental_speed_projection", None)
-        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**defaults, **req_values}
+        sampling = self._sampling_with_defaults(
+            sampling, thinking, announce=True, saved=getattr(cancel, "_hy4_sampling_defaults", None))
         if self.loop_direct_t1 and not thinking and not req_explicit_loop_passes:
             loaded_passes = int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0)
             if loaded_passes >= 2:
@@ -8725,12 +8791,18 @@ class Service:
                             if hit_msg and pcie_share:
                                 hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             rate_txt = f"{rate:.1f} tok/s" if rate is not None else "no speed"
+                            prefill_msg = ""
+                            if hy4_kind.native(self.engine) and finish in ("length", "stop"):
+                                pp = request_timings(seen, n, last)
+                                if pp and pp["prompt_per_second"] is not None:
+                                    prefill_msg = (f", prefill {pp['prompt_n']:,} tokens at {pp['prompt_per_second']:,.1f} tok/s"
+                                                   f" ({pp['cache_n']:,} reused)")
                             # #10201: who ended it, which request it was and when - the reporter's log had no clock and no
                             # way to tell a client that hung up from a request the server ended
                             why = getattr(cancel, "_strata_cancel_why", None) if cancel.is_set() else None
                             why_msg = f": {why}" if why else ""
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
-                                  f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg} "
+                                  f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg}{prefill_msg} "
                                   f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
                             if not raw and finish == "length" and (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False)) and not (looped or repeated):  # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
@@ -10610,6 +10682,7 @@ def make_handler(svc: Service):
             self._watch_client(cancel)
             svc.validate_loop_request(req)
             svc.load()
+            svc.validate_native_sampling(req, thinking, cancel)
             model = svc.model_for(req)
             cid, created = "cmpl-" + uuid.uuid4().hex[:24], int(time.time())
             max_new = max_new if max_new > 0 else None
@@ -11710,6 +11783,9 @@ def _autocorrect_shape_config(cfg: dict) -> None:
     shape-engine `.strata`/`.gguf` file while `arch` / `exe` were left as the generic `strata-engine`."""
     if not isinstance(cfg, dict):
         return
+    if hy4_kind.native_config(cfg):
+        cfg["arch"] = "hy4-flash"  # the same GGUF launch policy and template for both entry points
+        return
     if not cfg.get("arch") and muse_kind.is_muse(cfg):
         cfg["arch"] = muse_kind.ARCH
     if not cfg.get("arch") and dsv41_kind.is_dsv41(cfg):
@@ -11826,6 +11902,18 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         except Exception:                               # noqa: BLE001
             pass
         return False
+    if is_hy4 and model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
+        try:
+            import strata_tokenizer as ST
+            from gguf_reader import GGUFFile
+            if not GGUFFile(model_path).metadata.get("tokenizer.chat_template"):
+                raise ValueError("the GGUF has no embedded chat template")
+            ST.extract_dir(model_path, tpath)
+            if (tpath / "vocab.json").is_file() and (tpath / "chat_template.jinja").is_file():
+                print(f"[strata] extracted missing tokenizer from {model_path.name} -> {tpath}", flush=True)
+                return True
+        except Exception:
+            pass  # companion HF tokenizer and model template, below, are still valid
     # 0. Muse Glimmer: the GGUF carries the whole tokenizer; the engine writes the serve directory itself (ship/serve format)
     if is_muse and model_path is not None and model_path.is_file():
         try:
@@ -12351,11 +12439,15 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
     svc = Service(engine, tok, chat_template,
+                  hy4_model=bool(a.engine == "strata" and hy4_kind.is_hy4(cfg)),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+    svc.native_hy4_config = hy4_kind.native_config(cfg) and cfg.get("backend") not in ("metal", "mlx")
     svc.launch_attestation = launch_attestation
-    if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
+    spawn = getattr(engine, "spawn", None)
+    launch_args = spawn[1] if spawn else cfg.get("args", [])
+    if a.engine == "strata" and "--vision-shard" in launch_args:
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
     svc.offline = a.offline
     # Opt-in OpenCC Simplified<->Traditional output & tool-display filter: --opencc / config "opencc" / $STRATA_OPENCC / opencc.txt.
@@ -12381,9 +12473,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk else "hy4-flash" if svc.model_arch == "hy4-flash"
+        svc.set_family("hy4-flash" if hy4_kind.native_config(cfg) else "hy4" if svc.hy4 else "inkling2" if svc.inkling else "ling32" if svc.ling32 else "nemochonk" if svc.nemochonk
                        else "muse" if svc.muse else "qwen4" if (qwen4_kind.is_qwen4(cfg) or getattr(svc.template, "_is_qwen4", False)) else None)
-        if svc.hy4:
+        if svc.hy4 and svc.family != "hy4-flash":
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
             svc._force_text = inkling_dialect.force_text
@@ -12653,7 +12745,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, muse=svc.muse)   # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(svc.shared_path, hy4=svc.hy4, muse=svc.muse,
+                                          native_hy4=svc.native_hy4_settings())   # #4933: one unknown key no longer clears the rest
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)

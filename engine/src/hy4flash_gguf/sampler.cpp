@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace strata::hy4_flash {
 namespace {
@@ -53,7 +53,12 @@ bool sampler_config_from_args(int argc, char** argv, SamplerConfig& out, std::st
     if (out.temperature < 0.0f) { err = "--temp cannot be negative"; return false; }
     if (out.top_k < 0) { err = "--top-k cannot be negative"; return false; }
     if (out.top_p < 0.0f || out.top_p > 1.0f) { err = "--top-p must be in [0, 1]"; return false; }
-    if (out.repeat_last < 0) { err = "--repeat-last cannot be negative"; return false; }
+    if (!std::isfinite(out.temperature) || !std::isfinite(out.top_p) ||
+        !std::isfinite(out.repeat_penalty) || out.repeat_penalty <= 0.f) {
+        err = "sampler startup requires finite temperature/top-p and a positive finite repeat penalty";
+        return false;
+    }
+    if (out.repeat_last < -1) { err = "--repeat-last must be -1 or nonnegative"; return false; }
     return true;
 }
 
@@ -84,24 +89,29 @@ std::int64_t Sampler::pick(const float* logits, std::int64_t n_vocab,
         if (!std::isfinite(logits[v])) return -1;
         if (v != cfg_.excluded_token && logits[v] > logits[best]) best = v;
     }
-    if (cfg_.greedy() && cfg_.repeat_penalty == 1.f) return best;
+    const std::size_t window = cfg_.penalty_window(history.size());
+    if (cfg_.greedy() && window == 0) return best;
 
     cand_.clear();
     cand_.reserve((std::size_t) n_vocab);
     for (std::int64_t v = 0; v < n_vocab; ++v)
         if (v != cfg_.excluded_token) cand_.emplace_back(logits[v], (std::int32_t) v);
 
-    // ---- the repetition penalty, over the last `repeat_last` positions
-    if (cfg_.repeat_penalty != 1.0f && cfg_.repeat_last > 0 && !history.empty()) {
-        const std::size_t from =
-            history.size() > (std::size_t) cfg_.repeat_last ? history.size() - (std::size_t) cfg_.repeat_last : 0;
-        std::unordered_set<std::int32_t> seen(history.begin() + (long) from, history.end());
-        for (auto& c : cand_)
-            if (seen.count(c.second) != 0) {
-                // llama.cpp's rule: DIVIDE a positive logit and MULTIPLY a negative one. Dividing a
-                // negative logit would make it larger, i.e. reward the repetition.
+    // Apply repetition once per seen token, then subtract its frequency/presence
+    // penalties. Only committed history inside the requested window contributes.
+    if (window > 0) {
+        std::unordered_map<std::int32_t, int> counts;
+        for (auto i = history.end() - window; i != history.end(); ++i)
+            if (*i >= 0 && *i < n_vocab && *i != cfg_.excluded_token) ++counts[*i];
+        for (const auto& [id, visits] : counts) {
+            const bool after_excluded = cfg_.excluded_token >= 0 && id > cfg_.excluded_token;
+            auto& c = cand_[std::size_t(id) - after_excluded];
+            if (cfg_.repeat_penalty != 1.f)
                 c.first = c.first > 0.0f ? c.first / cfg_.repeat_penalty : c.first * cfg_.repeat_penalty;
-            }
+            const float freq = (float) visits * cfg_.frequency_penalty;
+            c.first -= freq + cfg_.presence_penalty;
+            if (!std::isfinite(c.first)) return -1;
+        }
     }
 
     if (cfg_.greedy()) {
@@ -113,7 +123,10 @@ std::int64_t Sampler::pick(const float* logits, std::int64_t n_vocab,
     // ---- temperature
     const float temp = cfg_.temperature <= 0.0f ? 1.0f : cfg_.temperature;
     if (temp != 1.0f)
-        for (auto& c : cand_) c.first /= temp;
+        for (auto& c : cand_) {
+            c.first /= temp;
+            if (!std::isfinite(c.first)) return -1;
+        }
 
     // ---- top-k: a partial sort is enough, and it keeps the descending order the next two steps want
     const std::size_t k = cfg_.top_k > 0 ? std::min<std::size_t>((std::size_t) cfg_.top_k, cand_.size())
@@ -138,14 +151,15 @@ std::int64_t Sampler::pick(const float* logits, std::int64_t n_vocab,
     if (!(sum > 0.0)) return best;   // every candidate underflowed: the argmax is the only defensible pick
     for (auto& c : cand_) c.first = (float) ((double) c.first / sum);
 
-    if (cfg_.top_p < 1.0f) {
+    if (cfg_.min_p > 0.0f || cfg_.top_p < 1.0f) {
+        const float minimum = cfg_.min_p * cand_[0].first;
         double acc = 0.0;
         std::size_t keep = 0;
         for (; keep < cand_.size(); ++keep) {
+            if (keep != 0 && cand_[keep].first < minimum) break;
             acc += (double) cand_[keep].first;
-            if (acc >= (double) cfg_.top_p) { ++keep; break; }
+            if (cfg_.top_p < 1.0f && acc >= (double) cfg_.top_p) { ++keep; break; }
         }
-        if (keep == 0) keep = 1;   // top_p of 0 still has to choose something
         cand_.resize(keep);
         double renorm = 0.0;
         for (const auto& c : cand_) renorm += (double) c.first;

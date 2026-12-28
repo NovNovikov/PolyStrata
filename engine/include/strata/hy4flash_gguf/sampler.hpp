@@ -1,7 +1,9 @@
-// Host sampler for a single row of logits. Apply repetition penalty, temperature,
-// top-k and top-p before drawing a token. Greedy mode returns the argmax.
+// Host sampler for a single row of logits. Apply history penalties, temperature,
+// top-k, top-p and min-p before drawing a token. Greedy mode returns the argmax.
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -21,14 +23,25 @@ struct SamplerConfig {
     /// when positive and MULTIPLIED when negative, which is llama.cpp's rule and not the same as dividing
     /// a negative logit.
     float repeat_penalty = 1.0f;
+    /// -1: the entire history. 0: no history penalties. Otherwise the last N tokens.
     int repeat_last = 64;
+    float min_p = 0.0f;
+    float frequency_penalty = 0.0f;
+    float presence_penalty = 0.0f;
+
+    bool history_penalties() const {
+        return repeat_last != 0 && (repeat_penalty != 1.0f || frequency_penalty != 0.0f || presence_penalty != 0.0f);
+    }
+    std::size_t penalty_window(std::size_t history) const {
+        return !history_penalties() ? 0 : repeat_last < 0 ? history : std::min(history, (std::size_t) repeat_last);
+    }
     /// The draw's seed. The same seed, prompt and parameters give the same tokens; 0 asks for a random one,
     /// which is reported so a run can be repeated.
     std::uint64_t seed = 0;
     /// Raw HTTP ignore_eos suppresses the model EOS in the target distribution.
     std::int32_t excluded_token = -1;
 
-    /// True when every parameter is off, i.e. this is the argmax.
+    /// No random draw; history penalties may still change the argmax.
     bool greedy() const {
         return temperature <= 0.0f;
     }

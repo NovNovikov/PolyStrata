@@ -77,8 +77,11 @@ struct DflyRequest {
     std::function<bool()> should_stop;
     /// After each whole prompt chunk before the last: the positions now in the cache and the prompt's length.
     std::function<void(int, int)> on_prompt_chunk;
-    // A semantic capture boundary may shorten a prefill chunk, never the final logits tail.
+    // Prepare interior SWA captures for each prefill invocation, or shorten
+    // it on legacy fallback. Finish each image only after the forward succeeds.
     std::function<int(int, int)> prompt_chunk_end;
+    PrefillCheckpointCapture* prompt_capture = nullptr;
+    std::function<void(int)> on_prompt_tail;
 };
 
 /// Reuse only a pool-aligned prefix shorter than the prompt. Replay the final prompt token to obtain its

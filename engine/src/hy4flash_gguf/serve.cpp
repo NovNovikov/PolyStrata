@@ -1,6 +1,8 @@
 // src/hy4flash_gguf/serve.cpp - see include/strata/hy4flash_gguf/serve.hpp.
 #include "strata/hy4flash_gguf/serve.hpp"
+#include "strata/hy4flash_gguf/serve_protocol.hpp"
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
+#include "strata/hy4flash_gguf/prefill_checkpoint.hpp"
 #if defined(STRATA_HY4_FLASH_GPU_SAMPLER)
 #include "strata/hy4flash_gguf/gpu_sampler.hpp"
 #endif
@@ -86,70 +88,6 @@ double ms_since(const std::chrono::steady_clock::time_point& t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-/// `GEN <max_new> [key=value ...] <id,id,...>`. The ids are the LAST field, so the keys are everything
-/// between that and max_new - which is the main engine's grammar, not a convenience of this one.
-bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& keep_turn, bool& reuse_prompt, bool& ignore_eos,
-               bool cvec_active, std::vector<int>& marks, bool& use_disk, std::vector<std::int32_t>& ids,
-               std::string& err) {
-    std::vector<std::string> f;
-    for (std::size_t i = 0; i < line.size();) {
-        while (i < line.size() && line[i] == ' ') ++i;
-        const std::size_t s = i;
-        while (i < line.size() && line[i] != ' ') ++i;
-        if (i > s) f.emplace_back(line.substr(s, i - s));
-    }
-    if (f.size() < 3) { err = "GEN needs a token count and ids"; return false; }
-    max_new = std::atoi(f[1].c_str());
-    if (max_new < 1) { err = "GEN max_new must be at least 1"; return false; }
-    for (std::size_t i = 2; i + 1 < f.size(); ++i) {
-        const std::size_t eq = f[i].find('=');
-        if (eq == std::string::npos) continue;   // an unknown positional field: ignored, as the main engine does
-        const std::string k = f[i].substr(0, eq), v = f[i].substr(eq + 1);
-        if (k == "temperature") sc.temperature = (float) std::atof(v.c_str());
-        else if (k == "top_p") sc.top_p = (float) std::atof(v.c_str());
-        else if (k == "top_k") sc.top_k = std::atoi(v.c_str());
-        else if (k == "cache_prompt") reuse_prompt = v != "0";
-        else if (k == "ignore_eos") ignore_eos = v == "1";
-        else if (k == "ckpt") keep_turn = std::atoi(v.c_str()) != 0;
-        else if (k == "seed") sc.seed = std::strtoull(v.c_str(), nullptr, 10);
-        else if (k == "hck") {
-            if (use_disk) { err="duplicate hck"; return false; }
-            use_disk=true;
-            if (v!="read") {
-                size_t at=0;
-                while (at<v.size()) {
-                    auto end=v.find(',',at); if (end==std::string::npos) end=v.size();
-                    int n=0; auto r=std::from_chars(v.data()+at,v.data()+end,n);
-                    if (r.ec!=std::errc{} || r.ptr!=v.data()+end || n<=0 || marks.size()>=5) {
-                        err="invalid hck checkpoint depths"; return false;
-                    }
-                    marks.push_back(n);
-                    at=end+1;
-                }
-                if (marks.empty() || v.back()==',') { err="empty hck depth"; return false; }
-            }
-        }
-        else if (k == "cvec" && cvec_active && v != "1") {
-            err = "Hy4.1 control vector is fixed for this worker: restart without --cvec to disable it";
-            return false;
-        }
-        // every other key is the main engine's and not this one's: ignored rather than refused, so a
-        // server that sends one does not lose the request.
-    }
-    ids.clear();
-    const std::string& last = f.back();
-    for (std::size_t i = 0; i < last.size();) {
-        const std::size_t c = last.find(',', i);
-        const std::string t = last.substr(i, c == std::string::npos ? std::string::npos : c - i);
-        if (!t.empty()) ids.push_back((std::int32_t) std::strtol(t.c_str(), nullptr, 10));
-        if (c == std::string::npos) break;
-        i = c + 1;
-    }
-    if (ids.empty()) { err = "GEN had no ids"; return false; }
-    if (sc.top_p <= 0.0f) sc.top_p = 1.0f;   // the server omits it rather than sending 0
-    return true;
-}
-
 }  // namespace
 
 int serve_loop(const ServeState& s) {
@@ -206,7 +144,8 @@ int serve_loop(const ServeState& s) {
     if (s.conversation_cache_mib > 0 && s.conversation_cache_slots > 0)
         std::printf("INFO conversation_cache_mib=%d conversation_cache_slots=%d\n",
                     s.conversation_cache_mib, s.conversation_cache_slots);
-    std::printf("INFO hy4_flash_raw_completion=1\n");
+    std::printf("INFO hy4_flash_raw_completion=1 hy4_native_v=1 hy4_vision_bundle_hex=1 hy4_vision=%d hy4_image_token=120120\n",
+                !s.vision_shard.empty());
     // Separate from the legacy cvec= capability: this profile has no
     // per-request switch and must never advertise one to an older client.
     if (!s.control_vector_layers.empty())
@@ -245,7 +184,9 @@ int serve_loop(const ServeState& s) {
         bool keep_turn = true;
         bool reuse_prompt = true, ignore_eos = false, use_disk=false;
         std::vector<int> marks;
-        if (!parse_gen(line, max_new, sc, keep_turn, reuse_prompt, ignore_eos, s.fo->control_vector != nullptr, marks, use_disk, ids, err)) {
+        std::string picture_path;
+        if (!parse_gen(line, max_new, sc, keep_turn, reuse_prompt, ignore_eos, s.fo->control_vector != nullptr,
+                       marks, use_disk, ids, picture_path, err)) {
             std::printf("ERR %s\n", err.c_str());
             std::fflush(stdout);
             continue;
@@ -253,9 +194,9 @@ int serve_loop(const ServeState& s) {
         if (std::any_of(ids.begin(),ids.end(),[&](int32_t id){return id<0 || id>=s.vocab;})) {
             std::printf("ERR token outside vocabulary\n");std::fflush(stdout);continue;
         }
-        if ((int) ids.size() + max_new > s.max_context) {
-            std::printf("ERR the prompt and its %d new tokens need %d of %d context positions\n", max_new,
-                        (int) ids.size() + max_new, s.max_context);
+        if (ids.size() + (std::size_t) max_new > (std::size_t) s.max_context) {
+            std::printf("ERR the prompt and its %d new tokens need %zu of %d context positions\n", max_new,
+                        ids.size() + (std::size_t) max_new, s.max_context);
             std::fflush(stdout);
             continue;
         }
@@ -268,10 +209,7 @@ int serve_loop(const ServeState& s) {
                 continue;
             }
 #ifdef STRATA_HY4_FLASH_VISION
-            const auto last = line.rfind(' ');
-            const auto before = line.rfind(' ', last - 1);
-            picture = encode_pictures(s.vision_shard, line.substr(before + 1, last - before - 1), ids, err,
-                                      s.vision_mode);
+            picture = encode_pictures(s.vision_shard, picture_path, ids, err, s.vision_mode);
             if (!picture) {
                 std::printf("ERR image: %s\n", err.c_str());
                 std::fflush(stdout);
@@ -286,7 +224,7 @@ int serve_loop(const ServeState& s) {
         // pictures, including subsequent generated tokens with the image position offset.
         Mtp* const request_mtp = picture ? nullptr : s.mtp;
 
-        use_disk=use_disk && disk.enabled() && reuse_prompt && !picture_request && line.find(" image=")==std::string::npos && !no_reuse;
+        use_disk=use_disk && disk.enabled() && reuse_prompt && !picture_request && !no_reuse;
         if (picture_request && disk.enabled())
             std::fprintf(stderr,"HY4_CHECKPOINT image request: disk disabled (no canonical Hy4 image rows)\n");
         const int group=std::max(1,s.g->idx_kpool);
@@ -347,12 +285,13 @@ int serve_loop(const ServeState& s) {
         static const bool offload_stats=[] {const char* e=std::getenv("STRATA_HY4_FLASH_OFFLOAD_STATS");return e&&std::atoi(e)!=0;}();
         struct Cost {OffloadCounters c;uint64_t rows=0,passes=0;double wall_ms=0;};
         Cost prompt_cost,decode_cost;
+        PrefillCheckpointCapture capture;
         auto boundary = [&](int done,int end) {
-            for (int n : priority) if (n>done && n<end) end=n;
-            return end;
+            return use_disk ? disk.plan_prefill(s,ids,done,end,priority,capture) : end;
         };
         auto save_mark = [&](int n) {
-            if (use_disk) disk.save(s,ids,n,priority,poll);
+            if (use_disk) disk.save_prefill(s,ids,n,priority,capture,poll);
+            capture.clear();
         };
         auto catchup = [&](const std::vector<int32_t>& input, int base) {
             if (!request_mtp) return;
@@ -373,6 +312,7 @@ int serve_loop(const ServeState& s) {
             ForwardOptions co=*s.fo;
             co.picture = picture.get();
             co.history=&history;co.want_logits=want;co.logits_last_only=last;
+            if (produced==0 && capture.active()) co.checkpoint_capture=&capture;
             bool cancelled = false;
             if (allow_cancel) {
                 co.cancel = control;
@@ -421,7 +361,7 @@ int serve_loop(const ServeState& s) {
             req.max_new = max_new;
             req.k_max = s.dfly_k_max;
             req.window = s.dfly_window;
-            req.stop_tokens = &s.stop_tokens;
+            req.stop_tokens = &stop_tokens;
             req.sampler = sc;
             req.draft_path = *s.dfly_model;
             req.tail_last_row_only = true;   // run_target's prompt rule: the last row's logits only
@@ -444,6 +384,8 @@ int serve_loop(const ServeState& s) {
             };
             req.should_stop = control;
             req.prompt_chunk_end=boundary;
+            req.prompt_capture=use_disk ? &capture : nullptr;
+            req.on_prompt_tail=save_mark;
             req.on_prompt_chunk = [&](int done, int total) {
                 save_mark(done);
                 const double elapsed_ms = ms_since(t_prompt);
@@ -527,7 +469,7 @@ int serve_loop(const ServeState& s) {
         while (produced < max_new && std::strcmp(finish,"cancel")!=0) {
             if (control()) { finish="cancel"; break; }
 #if defined(STRATA_HY4_FLASH_GPU_SAMPLER)
-            if(request_mtp && device_loop && produced>0 && sc.repeat_penalty==1.f) {
+            if(request_mtp && device_loop && produced>0 && !sc.history_penalties()) {
                 DeviceLoopState loop_result;std::string loop_error;bool cancelled=false;
                 const auto loop_start=std::chrono::steady_clock::now();
                 const bool ran=forward_device_loop(*s.fo->dense,*s.cache,*s.g,*request_mtp,*gpu_sampler,history,hidden.p,
@@ -579,6 +521,8 @@ int serve_loop(const ServeState& s) {
                 }
                 catchup(step,base);
                 if(produced==0) {
+                    save_mark(s.cache->len);
+                    if (control()) { finish="cancel"; break; }
                     prompt_ms=ms_since(t_prompt);
                     static const bool loan_metrics=[] {const char* e=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");return e&&std::atoi(e)!=0;}();
                     if(loan_metrics) std::fprintf(stderr,"HY4_FLASH_PREFILL_LOAN prompt_complete\n");
@@ -647,7 +591,7 @@ int serve_loop(const ServeState& s) {
             if(forward_requires_restart(*s.fo->dense))return 3;
         }
         if(forward_requires_restart(*s.fo->dense)){
-            std::printf("ERR short prefill loan could not drain; restart the worker\n");std::fflush(stdout);return 3;
+            std::printf("ERR forward state is poisoned; restart the worker\n");std::fflush(stdout);return 3;
         }
         if (failed) { if(quit)return 0; continue; }
 

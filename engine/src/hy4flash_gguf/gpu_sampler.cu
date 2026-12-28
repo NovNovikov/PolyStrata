@@ -19,25 +19,37 @@ struct Buf {
     void reserve(size_t n){if(n<=bytes)return;if(p)checked(cudaFree(p));p=nullptr;bytes=0;checked(cudaMalloc(&p,n));bytes=n;}
     template<class T>T* as(){return static_cast<T*>(p);}
 };
-__global__ void prepare_k(const float* logits,float* keys,int* ids,int n,const int* history,int hn,SamplerConfig c,int* bad) {
+// Count the requested window once, rather than scan it for every vocabulary
+// entry. This makes a full-context penalty window practical as well as exact.
+__global__ void count_history_k(const int* history, int hn, int n, int* counts) {
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < hn; j += blockDim.x * gridDim.x) {
+        const int id = history[j];
+        if (id >= 0 && id < n) atomicAdd(counts + id, 1);
+    }
+}
+__device__ float adjusted(float x, SamplerConfig c, int visits) {
+    if (visits > 0) {
+        if (c.repeat_penalty != 1.f)
+            x = x > 0.f ? __fdiv_rn(x, c.repeat_penalty) : __fmul_rn(x, c.repeat_penalty);
+        x = __fsub_rn(x, __fadd_rn(__fmul_rn(float(visits), c.frequency_penalty), c.presence_penalty));
+    }
+    return x;
+}
+__global__ void prepare_k(const float* logits,float* keys,int* ids,int n,const int* counts,SamplerConfig c,int* bad) {
     for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<n;i+=blockDim.x*gridDim.x) {
-        float x=logits[i];if(!isfinite(x))atomicExch(bad,1);
-        if(c.repeat_penalty!=1.f)for(int j=0;j<hn;++j)if(history[j]==i) {
-            x=x>0.f?__fdiv_rn(x,c.repeat_penalty):__fmul_rn(x,c.repeat_penalty);break;
-        }
-        if(c.temperature>0.f && c.temperature!=1.f)x=__fdiv_rn(x,c.temperature);
+        float x=adjusted(logits[i], c, counts && i != c.excluded_token ? counts[i] : 0);
+        if(i!=c.excluded_token && c.temperature>0.f && c.temperature!=1.f)x=__fdiv_rn(x,c.temperature);
+        if(!isfinite(x))atomicExch(bad,1);
         keys[i]=(i==c.excluded_token)?-CUDART_INF_F:x;ids[i]=i;
     }
 }
-__global__ void greedy_k(const float* logits,int n,const int* history,int hn,SamplerConfig c,int* out) {
+__global__ void greedy_k(const float* logits,int n,const int* counts,SamplerConfig c,int* out) {
     __shared__ float score[256];__shared__ int ids[256],invalid[256];
     float best=-CUDART_INF_F;int id=n,bad=0;
     for(int i=threadIdx.x;i<n;i+=blockDim.x) {
-        float v=logits[i];if(!isfinite(v))bad=1;
+        float v=adjusted(logits[i], c, counts && i != c.excluded_token ? counts[i] : 0);
+        if(!isfinite(v))bad=1;
         if(i==c.excluded_token)continue;
-        if(c.repeat_penalty!=1.f)for(int j=0;j<hn;++j)if(history[j]==i) {
-            v=v>0.f?__fdiv_rn(v,c.repeat_penalty):__fmul_rn(v,c.repeat_penalty);break;
-        }
         if(v>best || (v==best && i<id)){best=v;id=i;}
     }
     score[threadIdx.x]=best;ids[threadIdx.x]=id;invalid[threadIdx.x]=bad;__syncthreads();
@@ -50,7 +62,7 @@ __global__ void greedy_k(const float* logits,int n,const int* history,int hn,Sam
         }
         __syncthreads();
     }
-    if(!threadIdx.x)*out=invalid[0]?-1:ids[0];
+    if(!threadIdx.x)*out=invalid[0] || ids[0]>=n?-1:ids[0];
 }
 __global__ void exp_k(const float* sorted,float* probs,double* scan_in,int k) {
     for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<k;i+=blockDim.x*gridDim.x)
@@ -61,10 +73,21 @@ __global__ void normalize_k(float* probs,double* input,const double* prefix,int 
     for(int i=blockIdx.x*blockDim.x+threadIdx.x;i<k;i+=blockDim.x*gridDim.x)
         input[i]=i<n?(double)(probs[i]=(float)((double)probs[i]/sum)):0.;
 }
-__global__ void cutoff_k(const double* prefix,int k,float top_p,int* keep) {
+__global__ void cutoff_k(const double* prefix,const float* probs,int k,float top_p,float min_p,int* keep) {
     if(threadIdx.x||blockIdx.x)return;
-    int lo=0,hi=k;while(lo<hi){int mid=(lo+hi)/2;if(prefix[mid]<(double)top_p)lo=mid+1;else hi=mid;}
-    *keep=min(k,lo+1);
+    int lo=1, hi=k;
+    if(min_p>0.f) {
+        const float minimum=min_p*probs[0];
+        while(lo<hi){int mid=(lo+hi)/2;if(probs[mid]>=minimum)lo=mid+1;else hi=mid;}
+        hi=lo;
+    }
+    if(top_p<1.f) {
+        const int limit=hi;
+        lo=0;
+        while(lo<hi){int mid=(lo+hi)/2;if(prefix[mid]<(double)top_p)lo=mid+1;else hi=mid;}
+        hi=min(limit,lo+1);
+    }
+    *keep=hi;
 }
 // Parallel double scans avoid a single GPU thread walking the full vocabulary.
 // Reduction grouping can change last bits vs the CPU; this path is opt-in.
@@ -87,7 +110,7 @@ struct UnsortedPart {
     double sum_exp;
     int bad;
 };
-__global__ void unsorted_block_stats_k(const float* logits, float* keys, int n, const int* history, int hn,
+__global__ void unsorted_block_stats_k(const float* logits, float* keys, int n, const int* counts,
                                        SamplerConfig c, UnsortedPart* parts) {
     const int b = (int) blockIdx.x;
     const int tid = (int) threadIdx.x;
@@ -96,20 +119,10 @@ __global__ void unsorted_block_stats_k(const float* logits, float* keys, int n, 
     float t_max = -CUDART_INF_F;
     int t_bad = 0;
     for (int i = lo + tid; i < hi; i += 256) {
-        float x = logits[i];
-        if (!isfinite(x)) {
-            t_bad = 1;
-            x = -CUDART_INF_F;
-        } else {
-            if (c.repeat_penalty != 1.f) {
-                for (int j = 0; j < hn; ++j) if (history[j] == i) {
-                    x = x > 0.f ? __fdiv_rn(x, c.repeat_penalty) : __fmul_rn(x, c.repeat_penalty);
-                    break;
-                }
-            }
-            if (c.temperature > 0.f && c.temperature != 1.f) x = __fdiv_rn(x, c.temperature);
-            if (i == c.excluded_token) x = -CUDART_INF_F;
-        }
+        float x = adjusted(logits[i], c, counts && i != c.excluded_token ? counts[i] : 0);
+        if (i != c.excluded_token && c.temperature > 0.f && c.temperature != 1.f) x = __fdiv_rn(x, c.temperature);
+        if (!isfinite(x)) t_bad = 1;
+        if (!isfinite(x) || i == c.excluded_token) x = -CUDART_INF_F;
         keys[i] = x;
         if (x > t_max) t_max = x;
     }
@@ -296,7 +309,7 @@ __global__ void accept_prefix_k(const int* picks,const int* drafts,int rows,int 
 }
 struct GpuSampler::Impl {
     cudaStream_t stream=nullptr;SamplerConfig config;
-    Buf keys[2],ids[2],probs,sort_tmp,scan_tmp,scan_in,prefix,keep,history,rng,result,bad,pick_parts,unsorted_parts;
+    Buf keys[2],ids[2],probs,sort_tmp,scan_tmp,scan_in,prefix,keep,history,counts,rng,result,bad,pick_parts,unsorted_parts;
     Buf row_picks,drafts,stops,snapshots,verdict;
     std::vector<int32_t> staged_history;
     bool pending=false;
@@ -332,7 +345,7 @@ void GpuSampler::configure(const SamplerConfig& c) {
 int32_t GpuSampler::pick(const float* logits,int n,const std::vector<int32_t>& h) {
     auto& s=*impl_;if(!logits||n<=0)return -1;
     if(s.pending)throw std::runtime_error("GPU sampler: finish pending verification first");
-    const int hn=s.config.repeat_penalty!=1.f ? std::min<int>(std::max(0,s.config.repeat_last),h.size()):0;
+    const int hn=(int) s.config.penalty_window(h.size());
     if(hn){s.history.reserve(hn*4);checked(cudaMemcpyAsync(s.history.p,h.data()+h.size()-hn,hn*4,cudaMemcpyHostToDevice,s.stream));}
     s.enqueue(logits,n,s.history.as<int>(),hn);
     checked(cudaGetLastError());int32_t out=-1;
@@ -340,27 +353,39 @@ int32_t GpuSampler::pick(const float* logits,int n,const std::vector<int32_t>& h
 }
 void GpuSampler::Impl::enqueue(const float* logits,int n,const int32_t* hist,int hn) {
     auto& s=*this;
-    if(s.config.temperature<=0.f && s.config.repeat_penalty==1.f) {
+    const int available=n-(s.config.excluded_token>=0 && s.config.excluded_token<n ? 1 : 0);
+    if(available==0) {
+        checked(cudaMemsetAsync(s.result.p,0xff,sizeof(int),s.stream));
+        return;
+    }
+    const int* visits=nullptr;
+    if(hn>0) {
+        s.counts.reserve((size_t)n*sizeof(int));
+        checked(cudaMemsetAsync(s.counts.p,0,(size_t)n*sizeof(int),s.stream));
+        count_history_k<<<std::min(256,1+(hn-1)/256),256,0,s.stream>>>(hist,hn,n,s.counts.as<int>());
+        visits=s.counts.as<int>();
+    }
+    if(s.config.temperature<=0.f && visits==nullptr) {
         s.pick_parts.reserve(64*sizeof(PickPart));device_pick(logits,n,s.pick_parts.as<PickPart>(),nullptr,s.result.as<int>(),s.stream,s.config.excluded_token);
-    } else if(s.config.temperature<=0.f)greedy_k<<<1,256,0,s.stream>>>(logits,n,hist,hn,s.config,s.result.as<int>());
-    else if(!s.force_sort && s.config.top_k<=0 && s.config.top_p>=1.f) {
+    } else if(s.config.temperature<=0.f)greedy_k<<<1,256,0,s.stream>>>(logits,n,visits,s.config,s.result.as<int>());
+    else if(!s.force_sort && s.config.top_k<=0 && s.config.top_p>=1.f && s.config.min_p<=0.f) {
         s.keys[0].reserve((size_t)n*4);
         s.unsorted_parts.reserve(kUnsortedBlocks*sizeof(UnsortedPart));
         unsorted_block_stats_k<<<kUnsortedBlocks,256,0,s.stream>>>(
-            logits,s.keys[0].as<float>(),n,hist,hn,s.config,s.unsorted_parts.as<UnsortedPart>());
+            logits,s.keys[0].as<float>(),n,visits,s.config,s.unsorted_parts.as<UnsortedPart>());
         unsorted_select_k<<<1,256,0,s.stream>>>(
             s.keys[0].as<float>(),s.unsorted_parts.as<UnsortedPart>(),n,kUnsortedBlocks,
             s.config.excluded_token,s.rng.as<uint64_t>(),s.result.as<int>());
     } else {
         for(int i=0;i<2;++i){s.keys[i].reserve(n*4);s.ids[i].reserve(n*4);}s.probs.reserve(n*4);
         checked(cudaMemsetAsync(s.bad.p,0,4,s.stream));
-        prepare_k<<<(n+255)/256,256,0,s.stream>>>(logits,s.keys[0].as<float>(),s.ids[0].as<int>(),n,hist,hn,s.config,s.bad.as<int>());
+        prepare_k<<<(n+255)/256,256,0,s.stream>>>(logits,s.keys[0].as<float>(),s.ids[0].as<int>(),n,visits,s.config,s.bad.as<int>());
         size_t bytes=0;
         checked(cub::DeviceRadixSort::SortPairsDescending(nullptr,bytes,s.keys[0].as<float>(),s.keys[1].as<float>(),s.ids[0].as<int>(),s.ids[1].as<int>(),n,0,32,s.stream));
         s.sort_tmp.reserve(bytes);
         // CUB stable sort preserves ascending token ID among equal finite keys.
         checked(cub::DeviceRadixSort::SortPairsDescending(s.sort_tmp.p,bytes,s.keys[0].as<float>(),s.keys[1].as<float>(),s.ids[0].as<int>(),s.ids[1].as<int>(),n,0,32,s.stream));
-        const int k=s.config.top_k>0?std::min(n,s.config.top_k):n;
+        const int k=s.config.top_k>0?std::min(available,s.config.top_k):available;
         s.scan_in.reserve(k*8);s.prefix.reserve(k*8);s.keep.reserve(4);
         size_t scan_bytes=0;
         checked(cub::DeviceScan::InclusiveSum(nullptr,scan_bytes,s.scan_in.as<double>(),s.prefix.as<double>(),k,s.stream));
@@ -368,11 +393,12 @@ void GpuSampler::Impl::enqueue(const float* logits,int n,const int32_t* hist,int
         auto scan=[&]{checked(cub::DeviceScan::InclusiveSum(s.scan_tmp.p,scan_bytes,s.scan_in.as<double>(),s.prefix.as<double>(),k,s.stream));};
         exp_k<<<(k+255)/256,256,0,s.stream>>>(s.keys[1].as<float>(),s.probs.as<float>(),s.scan_in.as<double>(),k);scan();
         normalize_k<<<(k+255)/256,256,0,s.stream>>>(s.probs.as<float>(),s.scan_in.as<double>(),s.prefix.as<double>(),k,nullptr);scan();
-        if(s.config.top_p<1.f) {
-            cutoff_k<<<1,1,0,s.stream>>>(s.prefix.as<double>(),k,s.config.top_p,s.keep.as<int>());
+        const bool truncate=s.config.top_p<1.f || s.config.min_p>0.f;
+        if(truncate) {
+            cutoff_k<<<1,1,0,s.stream>>>(s.prefix.as<double>(),s.probs.as<float>(),k,s.config.top_p,s.config.min_p,s.keep.as<int>());
             normalize_k<<<(k+255)/256,256,0,s.stream>>>(s.probs.as<float>(),s.scan_in.as<double>(),s.prefix.as<double>(),k,s.keep.as<int>());scan();
         }
-        draw_k<<<1,1,0,s.stream>>>(s.prefix.as<double>(),s.ids[1].as<int>(),k,s.config.top_p<1.f?s.keep.as<int>():nullptr,s.rng.as<uint64_t>(),s.bad.as<int>(),s.result.as<int>());
+        draw_k<<<1,1,0,s.stream>>>(s.prefix.as<double>(),s.ids[1].as<int>(),k,truncate?s.keep.as<int>():nullptr,s.rng.as<uint64_t>(),s.bad.as<int>(),s.result.as<int>());
     }
     checked(cudaGetLastError());
 }
@@ -380,7 +406,7 @@ const RoundVerdict* GpuSampler::begin_verify(const float* logits,int n,const std
     const std::vector<int32_t>& h,int base,int remaining,const std::vector<int32_t>& stop) {
     auto& s=*impl_;const int rows=(int)draft.size()+1;
     if(s.pending||!logits||n<=0||rows>8||remaining<1||base<0)throw std::runtime_error("GPU sampler: invalid verify input/state");
-    const int stride=std::max(1,s.config.repeat_penalty!=1.f?std::max(0,s.config.repeat_last):0);
+    const int stride=std::max(1,(int)s.config.penalty_window(h.size()+rows-1));
     s.reserve(n,rows*stride);s.row_picks.reserve(8*4);s.drafts.reserve(7*4);
     s.stops.reserve(std::max<size_t>(1,stop.size())*4);s.snapshots.reserve(9*8);s.verdict.reserve(sizeof(RoundVerdict));
     s.staged_history.assign(rows*stride,-1);
@@ -393,7 +419,7 @@ const RoundVerdict* GpuSampler::begin_verify(const float* logits,int n,const std
     if(!stop.empty())checked(cudaMemcpyAsync(s.stops.p,stop.data(),stop.size()*4,cudaMemcpyHostToDevice,s.stream));
     checked(cudaMemcpyAsync(s.snapshots.p,s.rng.p,8,cudaMemcpyDeviceToDevice,s.stream));
     for(int r=0;r<rows;++r) {
-        const int hn=s.config.repeat_penalty!=1.f?std::min<int>(stride,h.size()+r):0;
+        const int hn=(int)s.config.penalty_window(h.size()+r);
         s.enqueue(logits+(size_t)r*n,n,s.history.as<int>()+(r+1)*stride-hn,hn);
         checked(cudaMemcpyAsync(s.row_picks.as<int>()+r,s.result.p,4,cudaMemcpyDeviceToDevice,s.stream));
         checked(cudaMemcpyAsync(s.snapshots.as<uint64_t>()+r+1,s.rng.p,8,cudaMemcpyDeviceToDevice,s.stream));
@@ -410,7 +436,7 @@ RoundVerdict GpuSampler::finish_verify() {
 }
 void GpuSampler::prepare_loop(int n,int rows,const std::vector<int32_t>& stop) {
     auto& s=*impl_;
-    if(s.pending||s.config.repeat_penalty!=1.f)throw std::runtime_error("GPU loop sampler currently requires neutral repetition penalty");
+    if(s.pending||s.config.history_penalties())throw std::runtime_error("GPU loop sampler currently requires neutral history penalties");
     s.reserve(n,1);s.row_picks.reserve(8*4);s.snapshots.reserve(9*8);s.verdict.reserve(sizeof(RoundVerdict));
     s.stops.reserve(std::max<size_t>(1,stop.size())*4);s.loop_stops=stop.size();
     if(!stop.empty())checked(cudaMemcpyAsync(s.stops.p,stop.data(),stop.size()*4,cudaMemcpyHostToDevice,s.stream));

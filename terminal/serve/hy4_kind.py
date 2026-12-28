@@ -29,18 +29,33 @@ def _base(exe) -> str:
     return str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
+def native_config(cfg: dict | None) -> bool:
+    """The config identity for startup/lazy load; the running worker publishes INFO."""
+    if not isinstance(cfg, dict):
+        return False
+    args = cfg.get("args") or []
+    model = next((args[i + 1] for i, a in enumerate(args)
+                  if a in ("--native", "--model") and i + 1 < len(args)), None)
+    if _base(model).endswith(".strata"):
+        return False
+    if cfg.get("arch") in ("hy4-flash", "hy_v4_flash"):
+        return True
+    return _base(model).endswith(".gguf") and (
+        cfg.get("arch") == ARCH or is_hy4_exe(cfg.get("exe")) or "--vision-shard" in args)
+
+
 def is_hy4(cfg: dict | None) -> bool:
     """A run config for the Hy4-Flash engine: its arch, or its program."""
     if not isinstance(cfg, dict):
         return False
-    if cfg.get("arch") == ARCH:
+    if cfg.get("arch") in (ARCH, "hy4-flash", "hy_v4_flash") or native_config(cfg):
         return True
     exe = str(cfg.get("exe") or "")
     return exe == REFERENCE or _base(exe).startswith(EXE_PREFIX)
 
 
 def is_hy4_exe(exe) -> bool:
-    return _base(exe).startswith(EXE_PREFIX)
+    return str(exe or "") == REFERENCE or _base(exe).startswith(EXE_PREFIX)
 
 
 def is_hy4_model_path(path) -> bool:
@@ -276,14 +291,119 @@ def write_images(sources, load, normalize, cancel=None, folder=None) -> list[str
     return out
 
 
+def native(engine) -> bool:
+    """The native GGUF worker and the .strata shape runner can have the same executable name."""
+    info = getattr(engine, "info", None) or {}
+    return str(info.get("hy4_flash_raw_completion")) == "1" or str(info.get("hy4_native_v")) == "1"
+
+
+def native_v1(engine) -> bool:
+    return str((getattr(engine, "info", None) or {}).get("hy4_native_v")) == "1"
+
+
+def native_vision_arg(engine, path) -> str:
+    path = str(path)
+    if str((getattr(engine, "info", None) or {}).get("hy4_vision_bundle_hex")) == "1":
+        return "image_bundle_hex=" + path.encode("utf-8").hex()
+    if any(c.isspace() or c == "\0" for c in path):
+        raise ValueError("this older Hy4.1 engine needs a picture bundle path without spaces; update the engine")
+    return path
+
+
+# One constraint table for direct requests, saved sampling defaults and the
+# native wire format. The legacy shape engine keeps its original limits.
+NATIVE_SAMPLING = {
+    # HTTP name: native field, lowest, highest, old-worker neutral, whole number
+    "temperature": ("temperature", 0, 3.4028234663852886e38, None, False),
+    "top_p": ("top_p", 0, 1, None, False),
+    "top_k": ("top_k", -1, 0x7fffffff, None, True),
+    "min_p": ("min_p", 0, 1, 0, False),
+    "repetition_penalty": ("penalty_repeat", 0, 3.4028234663852886e38, 1, False),
+    "frequency_penalty": ("penalty_freq", -3.4028234663852886e38, 3.4028234663852886e38, 0, False),
+    "presence_penalty": ("penalty_present", -3.4028234663852886e38, 3.4028234663852886e38, 0, False),
+    "penalty_last_n": ("penalty_last_n", -1, 0x7fffffff, 64, True),
+    "seed": ("seed", -1, 0xffffffffffffffff, None, True),
+}
+
+
+def native_sampling_value(key, value):
+    import math
+    _, lo, hi, _, integer = NATIVE_SAMPLING[key]
+    if (type(value) not in (int, float) or not lo <= value <= hi
+            or (integer and (value != int(value) or int(value) > hi))
+            or (key == "repetition_penalty" and value <= 2 ** -150)):
+        raise ValueError(f"{key}: outside the native Hy4.1 numeric range")
+    if integer:
+        return int(value)
+    value = float(value)
+    # Do not let a value that rounds to zero trip the strict native parser.
+    return 0.0 if math.fabs(value) <= 2 ** -150 else value
+
+
+def native_keys(engine, req: dict) -> str:
+    """Validate native Hy4 options and represent explicit neutral values as well as nondefaults."""
+    import time
+    from serve.server_parts.http_api import check_request_sampling
+    options = dict(req)
+    if options.get("penalty_last_n") is None and options.get("repeat_last_n") is not None:
+        options["penalty_last_n"] = options["repeat_last_n"]
+    try:
+        check_request_sampling(options)
+    except OverflowError:
+        raise ValueError("sampling: outside the native Hy4.1 numeric range") from None
+    v1 = native_v1(engine)
+    spawn = getattr(engine, "spawn", None)
+    args = spawn[1] if spawn else ()
+    repeat_configured = "--repeat-penalty" in args
+    keys = {}
+    for key, (wire, _, _, neutral, _) in NATIVE_SAMPLING.items():
+        value = options.get(key)
+        if value is None:
+            continue
+        value = native_sampling_value(key, value)
+        if not v1 and neutral is not None:
+            if value != neutral or (repeat_configured and key in ("repetition_penalty", "penalty_last_n")):
+                raise ValueError(f"{key}: this older Hy4.1 engine does not support this request option; update the engine")
+            continue
+        if key == "top_k" and value == -1:
+            value = 0
+        if key == "seed" and value == -1:
+            value = time.time_ns() & 0x7fffffffffffffff or 1
+        keys[wire] = value
+    for key, wire in (("cache_prompt", "cache_prompt"), ("strata_checkpoint", "ckpt")):
+        value = options.get(key)
+        if value is not None:
+            if type(value) is not bool:
+                raise ValueError(f"{key}: true or false")
+            keys[wire] = int(value)
+    raw = req.get("_hy4_flash_raw")
+    if raw is not None:
+        if not isinstance(raw, tuple) or len(raw) != 2 or not all(type(v) is bool for v in raw):
+            raise ValueError("invalid native Hy4.1 raw completion options")
+        reuse, ignore = raw
+        keys.update(temperature=0, cache_prompt=int(reuse), ignore_eos=int(ignore))
+    return "".join(f" {key}={value}" for key, value in keys.items())
+
+
+def native_normalize(engine, req: dict) -> None:
+    """Keep 0/-1 aliases before the model or shared defaults are merged."""
+    if native(engine) and req.get("penalty_last_n") is None and req.get("repeat_last_n") is not None:
+        req["penalty_last_n"] = req["repeat_last_n"]
+
+
 def refuse(engine, req: dict) -> None:
     """A request for something this engine cannot do is a 400 with the reason, never a silent difference in the answer."""
     from serve.server_parts.core import top_logprobs
     info = getattr(engine, "info", None) or {}
     if info.get("hy4_control_vector") == 1 and info.get("hy4_control_vector_active") == 1 and req.get("experimental_speed_projection") is False:
         raise ValueError("Hy4.1 control vector is fixed for this worker: restart without --cvec to disable it")
-    if getattr(engine, "hy4_engine", False) is True and top_logprobs(req) is not None:
+    if (native(engine) or getattr(engine, "hy4_engine", False) is True) and top_logprobs(req) is not None:
         raise ValueError(REFUSED["logprobs"])
+    if native(engine):
+        if req.get("logit_bias"):
+            raise ValueError(REFUSED["logit_bias"])
+        native_normalize(engine, req)
+        native_keys(engine, req)
 
 
 def literal_tags(tokenizer) -> list[str]:

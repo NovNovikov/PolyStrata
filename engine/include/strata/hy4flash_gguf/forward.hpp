@@ -12,6 +12,7 @@ struct Geometry;
 struct DenseResidency;
 class DeviceControlVector;
 class PeerExpertTier;
+class PrefillCheckpointCapture;
 
 /// Wall-clock time per phase, including host work and waits.
 struct PhaseTime {
@@ -127,6 +128,9 @@ struct ForwardOptions {
     /// resident dense set and `want_logits`. Exact verify windows with resident experts can use
     /// graphs cached by (width, indexer engagement); STRATA_HY4_FLASH_DFLY_GRAPH=0 keeps eager execution.
     DflyCapture* dfly = nullptr;
+    /// Optional host ring snapshots of interior prompt marks, captured on the
+    /// layer's producer stream before SWA commits overwrite them.
+    PrefillCheckpointCapture* checkpoint_capture = nullptr;
     /// Exact 1–4-row verification requires a cache and one indexer plan for the entire window.
     bool exact_columns = false;
     /// Enable CUDA decode graphs (--decode-graphs; default ON on single GPU, guarded OFF with multi-GPU peer).

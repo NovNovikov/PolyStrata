@@ -21,6 +21,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/control_vector.hpp"
 #include "strata/hy4flash_gguf/prefill_reserve.hpp"
+#include "strata/hy4flash_gguf/prefill_checkpoint.hpp"
 #include "strata/hy4flash_gguf/dfly.hpp"
 
 #include "strata/hy4flash_gguf/engram_io.hpp"
@@ -48,6 +49,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/hy4flash_gguf/ihc.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
+#include "strata/hy4flash_gguf/swa_coverage.hpp"
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/model_file.hpp"
 #include "strata/hy4flash_gguf/fp8.hpp"
@@ -5431,44 +5433,55 @@ static bool cancel_prefill_restore(const Geometry& g, const ForwardOptions& opt,
     if (opt.dfly != nullptr) opt.dfly->valid = false;
     if (opt.dense && opt.dense->work && opt.dense->work->engram)
         opt.dense->work->engram->cancel_all();
-    if (stream != nullptr) {
-        if (cudaStreamSynchronize(stream) != cudaSuccess) {
-            cudaGetLastError();
-            err = "prefill cancel: stream synchronization failed";
-            return false;
-        }
-    } else if (strata::hy4_flash::own::device_sync() != cudaSuccess) {
-        cudaGetLastError();
-        err = "prefill cancel: device synchronization failed";
-        return false;
-    }
-    if (opt.cache != nullptr) {
-        if (opt.cache->has_rings()) {
-            if (!kv_cache_reset(*opt.cache, nullptr)) {
-                err = "prefill cancel: SWA ring reset failed";
-                return false;
-            }
-        } else {
-            opt.cache->len = original_len;
+    if(opt.dense && opt.dense->work) {
+        auto& w=*opt.dense->work;
+        if(!w.slices.drain_window() || !w.slices.drain_async() || !w.slices.prefill_ring_close()) {
+            err="prefill cancel: outstanding expert supply did not drain";return false;
         }
     }
-    if (opt.dense && opt.dense->work && opt.dense->work->idx) {
-        auto& idx = *opt.dense->work->idx;
-        const int target_len = opt.cache ? opt.cache->len : original_len;
+    // The interrupted layer may have submitted work to a nonblocking
+    // compute/copy stream. Drain all before examining or changing ring tags.
+    if(strata::hy4_flash::own::device_sync()!=cudaSuccess) {
+        cudaGetLastError();err="prefill cancel: device synchronization failed";return false;
+    }
+    int retained=std::max(0,original_len);
+    IndexerCache* idx=opt.dense && opt.dense->work ? opt.dense->work->idx.get():nullptr;
+    const int group=idx?std::max(1,idx->kpool):1;
+    if(idx)retained=std::min(retained,idx->valid_pos);
+    if(opt.cache) {
+        SwaCoverage coverage;
+        if(!swa_read_coverage(*opt.cache,retained,coverage)) {
+            err="prefill cancel: SWA tag read failed";return false;
+        }
+        retained=swa_best_depth(coverage,retained,group);
+    } else retained-=retained%group;
+    // All global rows below original_len remain immutable. The positive
+    // candidate is safe only when every SWA layer still retains its exact
+    // predecessor window (including layers already overwritten by the pass).
+    if(idx) {
         std::string rerr;
-        if (target_len == 0) {
-            if (!indexer_force_reset(idx, rerr)) {
-                err = "prefill cancel: indexer reset failed: " + rerr;
-                return false;
-            }
-        } else if (!indexer_cache_rewind(idx, target_len)) {
-            if (!indexer_force_reset(idx, rerr)) {
-                err = "prefill cancel: indexer rewind/reset failed: " + rerr;
-                return false;
-            }
-            if (opt.cache) opt.cache->len = 0;
+        if(retained>0 && !indexer_cache_rewind(*idx,retained))retained=0;
+        if(retained==0 && !indexer_force_reset(*idx,rerr)) {
+            err="prefill cancel: indexer reset failed: "+rerr;return false;
         }
+        if(retained>0) {
+            // rewind can return early when the host mirror equals the target;
+            // a cancelled partial layer may nevertheless have advanced its device counters.
+            const int32_t counters[2]={0,retained/group};
+            if(!idx->counters || cudaMemcpy(idx->counters,counters,sizeof counters,cudaMemcpyHostToDevice)!=cudaSuccess ||
+               cudaStreamSynchronize(nullptr)!=cudaSuccess){err="prefill cancel: indexer counters restore failed";return false;}
+            idx->valid_pos=retained;idx->carry=0;idx->n_pool=retained/group;
+        }
+        idx->verify_base=-1;idx->verify_tokens=0;
     }
+    if(opt.cache) {
+        const bool ok=retained==0?kv_cache_reset(*opt.cache,nullptr):kv_cache_swa_truncate(*opt.cache,retained,nullptr);
+        if(!ok || cudaStreamSynchronize(nullptr)!=cudaSuccess) {
+            err="prefill cancel: SWA truncate/reset failed";return false;
+        }
+        opt.cache->len=retained;
+    }
+    std::fprintf(stderr,"HY4_PREFILL_CANCEL requested_prefix=%d retained=%d\n",original_len,retained);
     if (opt.dense && opt.dense->work) {
         auto& wk = *opt.dense->work;
         wk.auto_prompt_chunk = 0;
@@ -6128,8 +6141,24 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         const bool skip_all_final_ffn = (!opt.want_logits && !opt.hidden_out && !opt.hidden_all_rows &&
                                          !opt.dfly && !opt.on_block && !opt.teacher_state &&
                                          !opt.on_routing && !opt.picture);
+        const auto cancelled_layer_major=[&]() -> bool {
+            lm.join_prefetch();
+            if(!lm.wait_prefetch(err))return false;
+            for(auto st:{lm.copy_stream,lm.pf_copy_stream,lm.compute_stream,lm.stream})
+                if(st && cudaStreamSynchronize(st)!=cudaSuccess) {err="prefill cancel: layer-major stream drain failed";return false;}
+            lm.release_weights();
+            if(opt.dense && opt.dense->work && opt.dense->work->peer && opt.dense->work->peer->has_borrowed_dirty()) {
+                auto& w=*opt.dense->work;
+                if(!opt.dense->file || !w.peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg,opt.resident_experts)) ||
+                   !w.peer->wait_restore_borrowed_layers()) {err="prefill cancel: peer borrowed layer restore failed";return false;}
+            }
+            if(!cancel_prefill_restore(g,opt,original,lm.compute_stream,err))return false;
+            if(opt.cancelled_out)*opt.cancelled_out=true;
+            err="prefill cancelled";logits_out.clear();return false;
+        };
         bool peer_pipe_attempted = false;
         for(int il=0;il<nb;++il){
+            if(opt.cancel && opt.cancel())return cancelled_layer_major();
             lm.skip_dead_ffn = false;
             // Wave 10 Stage 10B+10C: Dual-GPU causal cross-layer pipelining across L1..L40
             // (GPU 0 Attention+Prepare+Finish overlapped with GPU 1 single-pass 4096-tok MoE + L17..L40 streaming!)
@@ -6250,6 +6279,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             const std::size_t n = std::min((std::size_t)chunk, bN - off);
                             std::vector<int32_t> part(tokens.begin() + at, tokens.begin() + at + n);
                             ForwardOptions co = opt;
+                            co.cancel=nullptr;co.cancelled_out=nullptr;
                             co.history = &history;
                             co.logits_last_only = n > (std::size_t)kGemmT;
                             const bool final_chunk = (at + n == tokens.size());
@@ -6440,7 +6470,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             }
                         }
                     };
-                    bool pipe_ok = true;
+                    bool pipe_ok = true, pipe_cancelled = false;
                     if (can_ov && halves.size() >= 2) {
                         // Full causal cross-layer pipeline: H0 // H1 within each layer + L(il).H_last // L(il+1).H0!
                         bool inflight = false;
@@ -6448,6 +6478,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         int next_buf = 0;
                         pipe_ok = run_pass1(pipe[0].il, 0, next_buf);
                         for (int pi = 0; pi < (int)pipe.size() && pipe_ok; ++pi) {
+                            if(opt.cancel && opt.cancel()) {
+                                if(inflight){pipe_ok=finish_moe(inf_h,inf_buf);inflight=false;}
+                                pipe_cancelled=pipe_ok;break;
+                            }
                             const int cur_il = pipe[pi].il;
                             // Kick next GPU 0 layer (e.g. L41) prefetch early on GPU 0's idle copy_stream (~105 ms head start!).
                             if (pi + 1 == (int)pipe.size() && want_next_layer_prefetch) {
@@ -6468,6 +6502,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 inflight = true; inf_p = pi; inf_h = 0; inf_buf = next_buf;
                             }
                             for (int h = 1; h < (int)halves.size() && pipe_ok; ++h) {
+                                if(opt.cancel && opt.cancel()) {
+                                    if(inflight){pipe_ok=finish_moe(inf_h,inf_buf);inflight=false;}
+                                    pipe_cancelled=pipe_ok;break;
+                                }
                                 const int my_buf = inf_buf ^ 1;
                                 pipe_ok = run_pass1(cur_il, h, my_buf);
                                 if (pipe_ok) pipe_ok = finish_moe(inf_h, inf_buf);
@@ -6479,7 +6517,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                                                      halves[prev_h].first, halves[prev_h].second, chunk, opt.control_vector, err);
                                 }
                             }
-                            if (!pipe_ok) break;
+                            if (!pipe_ok || pipe_cancelled) break;
                             if (pi + 1 < (int)pipe.size()) {
                                 next_buf = inf_buf ^ 1;
                                 pipe_ok = run_pass1(pipe[pi + 1].il, 0, next_buf);
@@ -6507,9 +6545,10 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                         }
                     } else {
                         // Non-overlapped single-pass (e.g. STRATA_HY4_FLASH_PEER_OVERLAP=0 for A/B)
-                        for (int pi = 0; pi < (int)pipe.size() && pipe_ok; ++pi) {
+                        for (int pi = 0; pi < (int)pipe.size() && pipe_ok && !pipe_cancelled; ++pi) {
                             const int cur_il = pipe[pi].il;
                             for (int h = 0; h < (int)halves.size() && pipe_ok; ++h) {
+                                if(opt.cancel && opt.cancel()){pipe_cancelled=true;break;}
                                 pipe_ok = run_pass1(cur_il, h, 0) &&
                                           kick_moe(pi, h, 0) &&
                                           finish_moe(h, 0);
@@ -6522,7 +6561,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                                 }
                             }
                         }
-                        if (pipe_ok) {
+                        if (pipe_ok && !pipe_cancelled) {
                             if (is_final_superchunk && peer.has_borrowed_dirty()) {
                                 if (!peer.restore_borrowed_layers_async(host_src)) {
                                     err = "layer-major: peer borrowed layer async restore failed";
@@ -6534,7 +6573,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                             }
                         }
                     }
-                    finish_prewarm(pipe_ok);
+                    finish_prewarm(pipe_ok && !pipe_cancelled);
+                    if(pipe_cancelled)return cancelled_layer_major();
                     if (!pipe_ok) {
                         if (peer.has_borrowed_dirty()) {
                             const bool async_ok = peer.restore_borrowed_layers_async(host_src);
@@ -6614,15 +6654,18 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     lm_start_prefetch(lm, gg_s, wk_s, nb, g.n_experts, il, lm.active_slot ^ 1);
                 }
                 for (std::size_t b0 = 0; b0 < super_end; b0 += (std::size_t)super_moe_tok) {
+                    if(opt.cancel && opt.cancel())return cancelled_layer_major();
                     std::size_t bN = std::min((std::size_t)super_moe_tok, super_end - b0);
                     // Pass 1: Attention + hc_pre_norm_q8 + router + routed_down + shared_expert across bN tokens
                     lm.moe_phase = LayerMajorCall::MoePhase::Prepare;
                     lm.moe_active_buf = 0;
                     for (std::size_t off = 0; off < bN; off += (std::size_t)chunk) {
+                        if(opt.cancel && opt.cancel())return cancelled_layer_major();
                         const std::size_t at = b0 + off;
                         const std::size_t n = std::min((std::size_t)chunk, bN - off);
                         std::vector<int32_t> part(tokens.begin() + at, tokens.begin() + at + n);
                         ForwardOptions co = opt;
+                        co.cancel=nullptr;co.cancelled_out=nullptr;
                         co.history = &history;
                         co.logits_last_only = n > (std::size_t)kGemmT;
                         const bool final_chunk = (at + n == tokens.size());
@@ -6689,10 +6732,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 }
                 // Handle rare 1-token tail if tokens.size() % chunk == 1
                 if (super_end < tokens.size()) {
+                    if(opt.cancel && opt.cancel())return cancelled_layer_major();
                     const std::size_t at = super_end;
                     const std::size_t n = tokens.size() - at;
                     std::vector<int32_t> part(tokens.begin() + at, tokens.begin() + at + n);
                     ForwardOptions co = opt;
+                    co.cancel=nullptr;co.cancelled_out=nullptr;
                     co.history = &history;
                     co.logits_last_only = n > (std::size_t)kGemmT;
                     co.dfly = opt.dfly;
@@ -6709,19 +6754,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                 continue;
             }
             for(std::size_t at=0;at<tokens.size();at+=(std::size_t)chunk){
-                if (opt.cancel && opt.cancel()) {
-                    lm.release_weights();
-                    std::string cerr;
-                    if (!cancel_prefill_restore(g, opt, original, lm.compute_stream, cerr)) {
-                        err = cerr;
-                        logits_out.clear();
-                        return false;
-                    }
-                    if (opt.cancelled_out) *opt.cancelled_out = true;
-                    err = "prefill cancelled";
-                    logits_out.clear();
-                    return false;
-                }
+                if(opt.cancel && opt.cancel())return cancelled_layer_major();
                 const std::size_t n=std::min((std::size_t)chunk,tokens.size()-at);
                 std::vector<int32_t> part(tokens.begin()+at,tokens.begin()+at+n);
                 ForwardOptions co=opt;
@@ -7348,7 +7381,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         for(std::size_t at=0;at<tokens.size();at+=chosen){
             if (opt.cancel && opt.cancel()) {
                 std::string cerr;
-                if (!cancel_prefill_restore(g, opt, base_pos, stream, cerr)) {
+                if (!cancel_prefill_restore(g, opt, opt.cache?opt.cache->len:base_pos, stream, cerr)) {
                     err = cerr; logits_out.clear(); return false;
                 }
                 if (opt.cancelled_out) *opt.cancelled_out = true;
@@ -8699,6 +8732,15 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                           1.0f / std::sqrt((float) qk_head), kqv.as<float>(), at_sc.p, stream, block_kv_stride,
                           block_d_n_kv, sel, n_sel, max_sel);
         }
+        if (swa_ring && opt.checkpoint_capture &&
+            !opt.checkpoint_capture->capture(*opt.cache, il, base_pos, nt, swa_staged,
+                [&] { return cudaStreamSynchronize(stream) == cudaSuccess; },
+                [](void* dst, const void* src, std::size_t n) {
+                    return cudaMemcpy(dst, src, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                })) {
+            err = "prefill: SWA checkpoint capture synchronization/download failed";
+            return false;
+        }
         if (swa_staged && !kv_cache_swa_commit_prefill(*opt.cache, il, base_pos, nt, err, stream))
             return false;
         probe("mla_attention");
@@ -9678,7 +9720,7 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
                      const ForwardOptions& opt) {
     if(opt.dense && forward_requires_restart(*opt.dense)) {
         if(opt.cancelled_out)*opt.cancelled_out=false;
-        err="short prefill loan could not drain; restart the worker";logits_out.clear();return false;
+        err="previous forward state is poisoned; restart the worker";logits_out.clear();return false;
     }
     own::prepare_decode_mv_device();
     struct MatMode {
@@ -9693,7 +9735,7 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
                     if(!args.dense || !forward_requires_restart(*args.dense))return false;
                     if(retry)retry->safe=false; // never retry a poisoned drain during graph failure
                     if(args.cancelled_out)*args.cancelled_out=false;
-                    err="short prefill loan could not drain; restart the worker";logits_out.clear();return true;
+                    if(err.empty())err="forward state is poisoned; restart the worker";logits_out.clear();return true;
                 };
                 try {
                     const bool ok=forward_prefill_impl(gguf_path,g,pack_dir,tokens,logits_out,err,args,retry);
@@ -9709,7 +9751,7 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
                 logits_out.clear();
             });
     };
-    if(!opt.resident_experts && !auto_chunk_on() && !prefill_borrow_on())
+    if(!opt.dense && !opt.resident_experts && !auto_chunk_on() && !prefill_borrow_on())
         return pass(opt);
     if(opt.dense && opt.dense->work && opt.dense->work->borrow_failed){
         err="previous forward pass failed; recreate the session";logits_out.clear();return false;
@@ -9728,7 +9770,7 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
     } catch(const std::exception& e){err=e.what();}
     if(opt.dense && forward_requires_restart(*opt.dense)) {
         clean_cancel=false;if(opt.cancelled_out)*opt.cancelled_out=false;
-        err="short prefill loan could not drain; restart the worker";
+        if(err.empty())err="forward state is poisoned; restart the worker";
     }
     if (clean_cancel) {
         if (opt.cancelled_out) *opt.cancelled_out = true;
@@ -9888,19 +9930,23 @@ bool dfly_rewind(DenseResidency& res, KvCache& cache, const DflyCapture& cap, in
             err = "dfly_rewind: indexer restore sync failed";
             return false;
         }
-        if (cache.has_rings() && !kv_cache_swa_rollback(cache, new_len, nullptr)) {
-            err = "dfly_rewind: SWA ring rollback failed";
-            return false;
-        }
     }
+    if(cache.has_rings() && !kv_cache_swa_rollback(cache,new_len,nullptr)) {
+        err="dfly_rewind: SWA ring rollback failed";return false;
+    }
+    // Snapshot/rollback waits for its stream in kv_cache.cu: no non-blocking
+    // forward can observe a partially restored window after publishing len.
     forward_observe_window_heat(res, new_len - cap.pos_begin);
     cache.len = new_len;
     return true;
 }
 
-bool forward_requires_restart(const DenseResidency& res) {return res.work && res.work->slices.prefill_loan_failed;}
+bool forward_requires_restart(const DenseResidency& res) {
+    return res.work && (res.work->borrow_failed || res.work->slices.prefill_loan_failed ||
+        res.work->slices.async_error() || res.work->slices.window_exec.failed.load());
+}
 DflyResetResult dfly_abort_reset(DenseResidency& res, KvCache& cache, std::string& err) {
-    if(forward_requires_restart(res)){err="short prefill loan could not drain; restart the worker";return DflyResetResult::restart_worker;}
+    if(forward_requires_restart(res)){err="forward state is poisoned; restart the worker";return DflyResetResult::restart_worker;}
     if (res.work != nullptr && res.work->engram) res.work->engram->cancel_all();
     if (strata::hy4_flash::own::device_sync() != cudaSuccess) {
         cudaGetLastError();

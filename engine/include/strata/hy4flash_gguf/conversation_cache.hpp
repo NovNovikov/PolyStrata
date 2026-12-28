@@ -6,11 +6,13 @@
 #include <string>
 #include <memory>
 #include <vector>
+#include <utility>
 
 namespace strata::hy4_flash {
 
 struct ServeState;
 struct ControlVectorFile;
+class PrefillCheckpointCapture;
 
 // Host images of committed pool-aligned prefixes. A single serving thread owns
 // this store. The device allocations remain in place for captured CUDA graphs.
@@ -29,7 +31,7 @@ private:
         std::vector<int32_t> ids;
         std::unique_ptr<unsigned char[]> rows;
         std::unique_ptr<unsigned char[]> rings;
-        int ring_min_pos = 0; // oldest logical position intact in the captured SWA rings
+        std::vector<std::pair<int,int>> coverage; // exact positive prefix-depth intervals in captured SWA tags
         size_t bytes = 0;
     };
     void event(const char* name, int tokens) const;
@@ -50,7 +52,18 @@ public:
                         const std::vector<int>& priority, const std::function<bool()>& poll);
     void save(const ServeState&, const std::vector<int32_t>&, int depth,
               const std::vector<int>& priority, const std::function<bool()>& poll);
+    // Plan one native prefill invocation. Interior marks normally do not cut
+    // its layer traversal. Return an earlier end only on explicit/bounded
+    // legacy fallback. The capture must not outlive this forward invocation.
+    int plan_prefill(const ServeState&, const std::vector<int32_t>&, int begin, int end,
+                     const std::vector<int>& priority, PrefillCheckpointCapture&);
+    void save_prefill(const ServeState&, const std::vector<int32_t>&, int end,
+                      const std::vector<int>& priority, const PrefillCheckpointCapture&,
+                      const std::function<bool()>& poll);
 private:
+    void save_image(const ServeState&, const std::vector<int32_t>&, int depth,
+                    const std::vector<int>& priority, const std::function<bool()>& poll,
+                    const PrefillCheckpointCapture*);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

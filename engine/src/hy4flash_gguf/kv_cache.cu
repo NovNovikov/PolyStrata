@@ -858,9 +858,12 @@ bool kv_cache_swa_snapshot(KvCache& c, int base, int count, void* stream) {
             c.rb_pos[(std::size_t) b],
             lat_rb, pe_rb, base, 0, count, c.block_cap[(std::size_t) b], 0);
     }
+    // The target may execute on an independent non-blocking stream. Publish
+    // the snapshot only after its copies are complete.
+    if (cudaGetLastError()!=cudaSuccess || cudaStreamSynchronize(st)!=cudaSuccess)return false;
     c.rb_base = base;
     c.rb_count = count;
-    return cudaGetLastError() == cudaSuccess;
+    return true;
 }
 
 bool kv_cache_swa_rollback(KvCache& c, int keep_len, void* stream) {
@@ -890,9 +893,11 @@ bool kv_cache_swa_rollback(KvCache& c, int keep_len, void* stream) {
             c.rb_pos[(std::size_t) b],
             lat_rb, pe_rb, start_pos, off, count, c.block_cap[(std::size_t) b], 1);
     }
+    // Rejected rows are not reusable until the rollback has actually landed.
+    if(cudaGetLastError()!=cudaSuccess || cudaStreamSynchronize(st)!=cudaSuccess)return false;
     c.rb_base = -1;
     c.rb_count = 0;
-    return cudaGetLastError() == cudaSuccess;
+    return true;
 }
 
 bool kv_cache_swa_stage_prefill(KvCache& c, int block, int base_pos, const float* kv_cmpr, const float* k_pe,

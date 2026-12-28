@@ -178,6 +178,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.want_logits = false;
         if (req.tail_last_row_only) co.logits_last_only = true;   // serve's plain chunks: the head runs one row
         co.dfly = nullptr;
+        co.checkpoint_capture = req.prompt_capture;
         co.exact_columns = false;
         bool cancelled = false;
         co.cancel = req.should_stop;
@@ -199,6 +200,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.logits_last_only = tail_one_row;
         co.device_logits_out = req.device_logits ? &dlg : nullptr;
         co.dfly = &rt.tail;
+        co.checkpoint_capture = req.prompt_capture;
         co.exact_columns = false;
         bool cancelled = false;
         co.cancel = req.should_stop;
@@ -210,7 +212,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         }
         if (!rt.tail.valid || (req.device_logits && dlg == nullptr))
             return fail("dfly: the prompt's last chunk: " + err);
+        if (req.on_prompt_tail) req.on_prompt_tail(N);
     }
+    if (req.should_stop && req.should_stop()) return DflyFinish::cancel;
     st.prefill_ms = ms_since(t_pf);
     const float* first_row = row_of(tail_one_row ? 0 : rest.size() - 1);
 

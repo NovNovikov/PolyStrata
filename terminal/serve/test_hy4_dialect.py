@@ -252,6 +252,49 @@ class Kind(unittest.TestCase):
         self.assertFalse(hy4_kind.is_hy4({"exe": "component:strata-engine", "arch": "qwen4exp"}))
         self.assertFalse(hy4_kind.is_hy4(None))
 
+    def test_native_family_separate_from_legacy_wire_and_model_path(self):
+        from serve import server
+        from serve.server_parts import http_api
+        cfg = {"exe": "component:strata-hy4", "args": ["--native", "model.gguf"], "reasoning_effort": "max"}
+        self.assertTrue(hy4_kind.is_hy4(cfg))
+        self.assertTrue(hy4_kind.native_config(cfg))
+        server._autocorrect_shape_config(cfg)
+        self.assertEqual(cfg["arch"], "hy4-flash")
+        self.assertEqual(http_api.clean_shared_defaults({"reasoning_effort": "max"}, hy4=hy4_kind.is_hy4(cfg)),
+                         {"reasoning_effort": "max"})
+        for backend in ("cuda", "metal", "mlx"):
+            with self.subTest(backend=backend):
+                variant = {**cfg, "backend": backend, "sampling": {"top_k": 100}}
+                self.assertTrue(hy4_kind.is_hy4(variant))
+                self.assertIsNone(server.mtp_retry_args(variant, None))
+                self.assertIsNone(server.nodraft_retry_args(variant, None))
+                self.assertEqual(server.pre26_metal_defaults({}, variant, platform_name="darwin", version="25.1"), [])
+                if backend == "cuda":
+                    self.assertEqual(http_api.sampling_defaults_from_config(variant), {"top_k": 100})
+                else:
+                    with self.assertRaises(SystemExit):
+                        http_api.sampling_defaults_from_config(variant)
+        shape = {"arch": "hy4-flash", "exe": "component:strata-engine",
+                 "args": ["--native", "Hy4-Flash-SQ-64.strata"]}
+        self.assertFalse(hy4_kind.native_config(shape))
+        server._autocorrect_shape_config(shape)
+        self.assertEqual((shape["arch"], shape["exe"]), (hy4_kind.ARCH, hy4_kind.REFERENCE))
+
+    def test_standalone_native_does_not_inject_ram_parking_budget(self):
+        from serve import server
+        cfg = {"exe": "component:strata-hy4", "arch": "hy4-flash", "backend": "cuda",
+               "args": ["--native", "model.gguf"]}
+        with mock.patch.object(server, "conversation_cache_budget_args", side_effect=lambda a, *args, **kw: a + ["--conversation-cache-mib", "8192"]) as budget:
+            result = server.engine_args(cfg, announce=False)
+            self.assertNotIn("--conversation-cache-mib", result)
+            budget.assert_not_called()
+            explicit = {**cfg, "args": cfg["args"] + ["--conversation-cache-mib", "32"]}
+            self.assertIn("32", server.engine_args(explicit, announce=False))
+            budget.assert_not_called()
+            unified = {**cfg, "exe": "strata"}
+            self.assertIn("8192", server.engine_args(unified, announce=False))
+            budget.assert_called_once()
+
     BASE = ["--native", "m.strata", "--engram", "e.strata", "--max-context", "131072"]
     SR = ["--session-reuse", "1"]               # on by default (the engine's longest-common-prefix reuse)
 

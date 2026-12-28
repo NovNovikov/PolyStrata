@@ -229,7 +229,7 @@ function resetModelInfo() {
   drawerVersion++;
 }
 function thinkingForFamily(v, family = health && health.family) {
-  if (family === "hy4") {
+  if (family === "hy4" || family === "hy4-flash") {
     if (v === "none" || v === "no_think" || v === "off") return "none";
     if (v === "max" || v === "xhigh") return "max";
     return "high";
@@ -239,7 +239,7 @@ function thinkingForFamily(v, family = health && health.family) {
 }
 function syncThinkingUI() {
   const fam = health && health.family;
-  const isHy4 = fam === "hy4";
+  const isHy4 = fam === "hy4" || fam === "hy4-flash";
   if ($("thinking-field")) $("thinking-field").hidden = false;
   if ($("show-thinking-row")) $("show-thinking-row").hidden = false;
   const seg = $("s-thinking");
@@ -2561,7 +2561,7 @@ async function loadShared() {
 }
 function sharedDefaults(s) {
   const fam = typeof health !== "undefined" && health ? health.family : null;
-  const eff = fam === "hy4"
+  const eff = (fam === "hy4" || fam === "hy4-flash")
     ? (s.thinking === "none" || s.thinking === "no_think" || s.thinking === "off" ? "none"
        : (s.thinking === "max" || s.thinking === "xhigh") ? "max" : "high")
     : (s.thinking === "max" ? "high" : s.thinking);

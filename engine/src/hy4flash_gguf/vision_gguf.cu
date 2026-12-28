@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <map>
 #include <stdexcept>
 
@@ -307,7 +308,7 @@ template <class T> T read(std::istream& in) {
 }
 
 std::vector<Picture> pictures(const std::string& path, const std::vector<int32_t>& ids) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
     char magic[4];
     if (!in.read(magic, 4) || std::memcmp(magic, "DSI1", 4))
         throw std::runtime_error("invalid picture bundle");

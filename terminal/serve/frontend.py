@@ -400,10 +400,8 @@ def use_family(family: str | None) -> None:
         _OFF_KWARGS = dict(muse_dialect.OFF_KWARGS)
         EFFORT.update(muse_dialect.EFFORT)
         return
-    if family == "hy4-flash":
-        EFFORT.update(EFFORT_HY4_FLASH)
-        return
-    if family == "hy4":
+    if family in ("hy4", "hy4-flash"):
+
         from serve import hy4_dialect
         EFFORT.update(hy4_dialect.EFFORT)
         return

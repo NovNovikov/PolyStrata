@@ -1,5 +1,7 @@
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
+#include "strata/hy4flash_gguf/swa_coverage.hpp"
+#include "strata/hy4flash_gguf/prefill_checkpoint.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "own/device.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -18,7 +20,10 @@
 extern char** environ;
 #endif
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <new>
 #include <stdexcept>
 
 namespace strata::hy4_flash {
@@ -42,23 +47,6 @@ struct RingRegion {
     size_t bytes;
     bool is_pos = false;
 };
-
-int ring_capacity(const KvCache& kv) {
-    int cap = 0;
-    for (int b = 0; b < kv.n_blocks; ++b) {
-        if (!kv.block_is_ring(b)) continue;
-        const int bc = kv.capacity_of(b);
-        cap = cap == 0 ? bc : std::min(cap, bc);
-    }
-    return cap;
-}
-
-bool swa_can_reuse(const KvCache& kv, int ring_min_pos, int stored_len, int target_len) {
-    if (!kv.has_rings() || target_len <= 0) return true;
-    if (target_len > stored_len) return false;
-    const int need_lo = std::max(0, target_len - std::max(0, kv.swa_window - 1));
-    return ring_min_pos <= need_lo;
-}
 
 void append_regions(std::vector<Region>& out, std::vector<RingRegion>& rings, KvCache& kv,
                     IndexerCache* idx, int group) {
@@ -85,10 +73,10 @@ void append_regions(std::vector<Region>& out, std::vector<RingRegion>& rings, Kv
 }
 
 void set_position(KvCache& kv, IndexerCache* idx, int position) {
-    kv.len = position;
+    checked(cudaStreamSynchronize(nullptr));
     kv.rb_base = -1;
     kv.rb_count = 0;
-    if (!idx) return;
+    if (!idx) {kv.len=position;return;}
     idx->valid_pos = position;
     idx->n_pool = position / idx->kpool;
     idx->carry = 0;
@@ -96,6 +84,8 @@ void set_position(KvCache& kv, IndexerCache* idx, int position) {
     idx->verify_tokens = 0;
     const int counters[] = {0, idx->n_pool};
     checked(cudaMemcpy(idx->counters, counters, sizeof counters, cudaMemcpyHostToDevice));
+    checked(cudaStreamSynchronize(nullptr));
+    kv.len=position;
 }
 } // namespace
 
@@ -115,25 +105,34 @@ void ConversationCache::clear() {
 int ConversationCache::resume(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
                               const std::vector<int32_t>& prompt, bool keep_turn) {
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
-    auto aligned = [group](int n) { return n - n % group; };
-    const int available = std::min(int(live.size()), s.cache->len);
+    IndexerCache* target_idx = (s.fo && s.fo->dense) ? forward_indexer(*s.fo->dense) : nullptr;
+    int available = std::min(int(live.size()), s.cache->len);
+    if(target_idx)available=std::min(available,target_idx->valid_pos);
+    if(s.mtp)available=std::min(available,s.mtp->position());
     const int common = shared_prefix(live, prompt, available);
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
     const bool has_rings = s.cache->has_rings();
-    const int rcap = has_rings ? ring_capacity(*s.cache) : 0;
-    const int live_ring_min = has_rings ? std::max(0, s.cache->len - rcap) : 0;
-
-    int best = aligned(std::min(common, last));
-    if (!swa_can_reuse(*s.cache, live_ring_min, available, best)) best = 0;
+    const bool draft_rings = s.mtp && s.mtp->kv_cache().has_rings();
+    if(available>0 && (has_rings || draft_rings))checked(own::device_sync());
+    SwaCoverage live_coverage,draft_coverage;
+    if(!swa_read_coverage(*s.cache,available,live_coverage))throw std::runtime_error("SWA live tag read failed");
+    if(draft_rings) {
+        if(!swa_read_coverage(s.mtp->kv_cache(),available,draft_coverage))throw std::runtime_error("SWA draft tag read failed");
+        live_coverage=swa_intersect(live_coverage,draft_coverage);
+    }
+    int best=swa_best_depth(live_coverage,std::min(common,last),group);
 
     auto finalize_live_rings = [&] {
-        if (!has_rings) return;
-        if (best == 0 && s.cache->len > 0) {
-            if (!kv_cache_reset(*s.cache, nullptr)) throw std::runtime_error("kv_cache_reset failed");
-        } else if (best > 0 && best < s.cache->len) {
-            if (!kv_cache_swa_truncate(*s.cache, best, nullptr))
+        const auto truncate=[&](KvCache& kv) {
+            if(!kv.has_rings())return;
+            if(best==0 && kv.len>0) {
+                if(!kv_cache_reset(kv,nullptr))throw std::runtime_error("kv_cache_reset failed");
+            } else if(best>0 && best<kv.len && !kv_cache_swa_truncate(kv,best,nullptr))
                 throw std::runtime_error("kv_cache_swa_truncate failed");
-        }
+        };
+        truncate(*s.cache);
+        if(draft_rings)truncate(s.mtp->kv_cache());
+        if(has_rings || draft_rings)checked(cudaStreamSynchronize(nullptr));
     };
 
     if (!slots_ || !budget_) {
@@ -143,19 +142,18 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 
     auto donor = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-        const int n = aligned(shared_prefix(it->ids, prompt, last));
-        if (n > best && swa_can_reuse(*s.cache, it->ring_min_pos, int(it->ids.size()), n)) {
+        const int n = swa_best_depth(it->coverage, shared_prefix(it->ids, prompt, last),group);
+        if (n > best) {
             best = n;
             donor = it;
         }
     }
-    int capture = aligned(available);
+    int capture = swa_best_depth(live_coverage,available,group);
     if (keep_turn && donor == entries_.end() && common >= capture) capture = 0;
-    if (capture > 0 && has_rings && !swa_can_reuse(*s.cache, live_ring_min, s.cache->len, capture)) capture = 0;
     // Skip re-parking when an identical prefix image is already parked.
     if (capture > 0) {
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (int(it->ids.size()) == capture && it->ring_min_pos <= live_ring_min &&
+            if (int(it->ids.size()) == capture && it->coverage == swa_intersect(live_coverage,{{1,capture}}) &&
                 std::equal(it->ids.begin(), it->ids.end(), live.begin())) {
                 if (it != donor) entries_.splice(entries_.end(), entries_, it);
                 capture = 0;
@@ -168,13 +166,10 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         return best;
     }
 
-    IndexerCache* target_idx = (s.fo && s.fo->dense) ? forward_indexer(*s.fo->dense) : nullptr;
-    if (target_idx) capture = std::min(capture, aligned(target_idx->valid_pos));
     std::vector<Region> regions;
     std::vector<RingRegion> ring_regions;
     append_regions(regions, ring_regions, *s.cache, target_idx, group);
     if (s.mtp) {
-        capture = std::min(capture, aligned(s.mtp->position()));
         append_regions(regions, ring_regions, s.mtp->kv_cache(), &s.mtp->indexer_cache(), group);
         // Row zero is always zero. Hidden row n conditions the draft at n.
         regions.push_back({hidden + s.g->hidden_dim, size_t(group) * s.g->hidden_dim * sizeof(float)});
@@ -211,7 +206,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         try {
             Image image;
             image.bytes = need;
-            image.ring_min_pos = live_ring_min;
+            image.coverage = swa_intersect(live_coverage,{{1,capture}});
             image.ids.assign(live.begin(), live.begin() + capture);
             if (groups * group_bytes > 0) {
                 image.rows.reset(new unsigned char[groups * group_bytes]);
@@ -263,8 +258,12 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
                 checked(cudaMemcpy(ring.device, src, ring.bytes, cudaMemcpyHostToDevice));
                 src += ring.bytes;
             }
-            if (best < int(image.ids.size()) && !kv_cache_swa_truncate(*s.cache, best, nullptr))
-                throw std::runtime_error("kv_cache_swa_truncate failed");
+            if(best<int(image.ids.size())) {
+                if(!kv_cache_swa_truncate(*s.cache,best,nullptr) ||
+                   (draft_rings && !kv_cache_swa_truncate(s.mtp->kv_cache(),best,nullptr)))
+                    throw std::runtime_error("kv_cache_swa_truncate failed");
+                checked(cudaStreamSynchronize(nullptr));
+            }
         }
         set_position(*s.cache, target_idx, best);
         if (s.mtp) {
@@ -303,15 +302,24 @@ std::string shard_identity(const std::string& path) {
 #endif
     return id.bytes;
 }
-struct Range { void* p; uint64_t size; };
-std::vector<Range> checkpoint_ranges(const ServeState& s, int depth) {
+struct Range { const void* p; uint64_t size; bool host = false; };
+std::vector<Range> checkpoint_ranges(const ServeState& s, int depth,
+                                     const PrefillCheckpointCapture* capture = nullptr) {
     auto* idx = forward_indexer(*s.fo->dense);
     const int group = std::max(1, s.g->idx_kpool);
     std::vector<Region> rows; std::vector<RingRegion> rings;
     append_regions(rows, rings, *s.cache, idx, group);
     std::vector<Range> out;
     for (auto r : rows) out.push_back({r.device, uint64_t(depth / group) * r.bytes_per_group});
-    for (auto r : rings) out.push_back({r.device, r.bytes});
+    if (capture) {
+        const auto image = capture->image(depth);
+        size_t expected = 0;
+        for (auto r : rings) expected += r.bytes;
+        if (image.size() != expected) throw std::logic_error("checkpoint captured ring layout mismatch");
+        if (!image.empty()) out.push_back({image.data(), image.size(), true});
+    } else {
+        for (auto r : rings) out.push_back({r.device, r.bytes});
+    }
     return out;
 }
 uint64_t total(const std::vector<Range>& ranges) {
@@ -326,10 +334,15 @@ bool transfer(const std::vector<Range>& ranges, uint64_t at, uint8_t* bytes, siz
     for (auto r : ranges) {
         if (at >= r.size) { at -= r.size; continue; }
         size_t take = std::min<uint64_t>(n, r.size - at);
-        auto* device = static_cast<uint8_t*>(r.p) + at;
-        const auto status = upload ? cudaMemcpy(device, bytes, take, cudaMemcpyHostToDevice)
-                                   : cudaMemcpy(bytes, device, take, cudaMemcpyDeviceToHost);
-        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        const auto* src = static_cast<const uint8_t*>(r.p) + at;
+        if (r.host) {
+            if (upload) throw std::logic_error("checkpoint upload cannot target a capture");
+            std::memcpy(bytes, src, take);
+        } else {
+            const auto status = upload ? cudaMemcpy(const_cast<uint8_t*>(src), bytes, take, cudaMemcpyHostToDevice)
+                                       : cudaMemcpy(bytes, src, take, cudaMemcpyDeviceToHost);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        }
         n -= take; bytes += take; at = 0;
         if (!n) return true;
     }
@@ -662,10 +675,15 @@ int DiskCheckpoints::restore(const ServeState& s, const std::vector<int32_t>& id
             if (!kv_cache_swa_truncate(*s.cache,e.depth,nullptr) ||
                 cudaStreamSynchronize(nullptr)!=cudaSuccess)
                 throw std::runtime_error("checkpoint ring truncate failed");
-            set_position(*s.cache,idx,e.depth);
-            impl_->store.touched(e);
-            std::fprintf(stderr,"HY4_CHECKPOINT restored %d tokens\n",e.depth);
-            return e.depth;
+            SwaCoverage restored;
+            if(!swa_read_coverage(*s.cache,e.depth,restored))throw std::runtime_error("checkpoint SWA tag read failed");
+            if(swa_best_depth(restored,e.depth,group)==e.depth) {
+                set_position(*s.cache,idx,e.depth);
+                impl_->store.touched(e);
+                std::fprintf(stderr,"HY4_CHECKPOINT restored %d tokens\n",e.depth);
+                return e.depth;
+            }
+            std::fprintf(stderr,"HY4_CHECKPOINT rejected invalid SWA coverage at %d\n",e.depth);
         }
         if (uploaded) {
             if (dfly_abort_reset(*s.fo->dense,*s.cache,err)!=DflyResetResult::clean)
@@ -690,8 +708,72 @@ void DiskCheckpoints::save_available(const ServeState& s,const std::vector<int32
         save(s,ids,n,priority,poll);
 }
 
+int DiskCheckpoints::plan_prefill(const ServeState& s, const std::vector<int32_t>& ids, int begin, int end,
+                                  const std::vector<int>& priority, PrefillCheckpointCapture& capture) {
+    capture.clear();
+    if (!enabled() || priority.empty()) return end;
+    std::vector<int> interior;
+    for (int n : priority) {
+        if (begin < n && n < end && n < int(ids.size()) && n % std::max(1,s.g->idx_kpool) == 0 &&
+            !impl_->store.has(cp::name_for(impl_->identity, ids.data(), n))) interior.push_back(n);
+    }
+    if (interior.empty()) return end;
+    const char* legacy = std::getenv("STRATA_HY4_FLASH_CHECKPOINT_SPLIT");
+    const bool forced = legacy && std::atoi(legacy) != 0;
+    try {
+        if (!forced && capture.prepare(*s.cache, interior)) {
+            capture.begin = begin;
+            capture.end = end;
+            return end;
+        }
+    } catch (const std::bad_alloc&) {
+        // This optimization is optional. Exact checkpoint boundaries remain
+        // available even if a bounded host snapshot cannot be allocated.
+    }
+    capture.clear();
+    const int split = *std::min_element(interior.begin(), interior.end());
+    std::fprintf(stderr, "HY4_CHECKPOINT_PREFILL route=split begin=%d end=%d mark=%d reason=%s\n",
+                 begin, end, split, forced ? "explicit" : "host-arena-unavailable");
+    return split;
+}
+
+void DiskCheckpoints::save_prefill(const ServeState& s, const std::vector<int32_t>& ids, int end,
+                                   const std::vector<int>& priority, const PrefillCheckpointCapture& capture,
+                                   const std::function<bool()>& poll) {
+    if (!enabled() || priority.empty() || s.cache->len != end) return;
+    if (capture.active() && capture.end != end)
+        throw std::logic_error("checkpoint capture does not match completed prefill");
+    const auto start = std::chrono::steady_clock::now();
+    std::size_t ready = 0;
+    for (int n : priority) {
+        if (poll && !poll()) break;
+        if (n == end) save(s, ids, n, priority, poll);
+        else if (capture.contains(n)) {
+            if (capture.complete(n)) {
+                ++ready;
+                save_image(s, ids, n, priority, poll, &capture);
+            } else {
+                // In particular, never persist a ring when an earlier key
+                // position had already been evicted by a previous truncation.
+                std::fprintf(stderr, "HY4_CHECKPOINT skipped %d tokens (incomplete SWA image)\n", n);
+            }
+        }
+    }
+    if (capture.active()) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "HY4_CHECKPOINT_PREFILL route=inline begin=%d end=%d ready=%zu marks=%zu host_bytes=%zu save_ms=%.3f\n",
+                     capture.begin, end, ready, capture.marks(), capture.bytes(), ms);
+    }
+}
+
 void DiskCheckpoints::save(const ServeState& s, const std::vector<int32_t>& ids, int depth,
                            const std::vector<int>& priority, const std::function<bool()>& poll) {
+    save_image(s, ids, depth, priority, poll, nullptr);
+}
+
+void DiskCheckpoints::save_image(const ServeState& s, const std::vector<int32_t>& ids, int depth,
+                                 const std::vector<int>& priority, const std::function<bool()>& poll,
+                                 const PrefillCheckpointCapture* capture) {
     if (!impl_ || !impl_->verify(s) || depth<=0 || depth>=int(ids.size()) || depth>s.cache->len ||
         depth%std::max(1,s.g->idx_kpool)) return;
     auto* idx=forward_indexer(*s.fo->dense);
@@ -705,15 +787,17 @@ void DiskCheckpoints::save(const ServeState& s, const std::vector<int32_t>& ids,
     // Validate *actual* ring tags, not an estimate from the host length: a prior
     // mark behind a truncated live donor may no longer have its predecessor rows.
     const auto& kv=*s.cache;
-    for(int b=0;b<kv.n_blocks;++b) if(kv.block_is_ring(b)) {
+    if (!capture) for(int b=0;b<kv.n_blocks;++b) if(kv.block_is_ring(b)) {
         const int cap=kv.capacity_of(b);
         std::vector<int32_t> pos(static_cast<size_t>(cap));
         checked(cudaMemcpy(pos.data(),kv.ring_kv_pos[b],pos.size()*sizeof(int32_t),cudaMemcpyDeviceToHost));
         for(int p=std::max(0,depth-std::max(0,kv.swa_window-1));p<depth;++p)
             if(pos[p%cap]!=p) return;
     }
-    // Read full physical ring allocations, with later tags removed at restore.
-    auto ranges=checkpoint_ranges(s,depth);
+    // Sparse MLA and completed indexer groups behind depth were never
+    // overwritten. Use the saved host rings for an interior semantic mark,
+    // or stream live rings at an ordinary invocation boundary.
+    auto ranges=checkpoint_ranges(s,depth,capture);
     std::vector<std::string> protect;
     for (int n : priority) {
         if (n==depth) break;

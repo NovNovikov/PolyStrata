@@ -37,8 +37,21 @@ payload integrity are inherited from the Muse disk store.
 `strata_checkpoint:false` permits disk reads but not writes. Direct native
 GEN clients can opt in using `hck=read` or `hck=DEPTH,...` with at most five
 ranked positive depths shorter than the prompt. Non-chat routes do not
-automatically request disk checkpoints. Captures add bounded synchronous
-copy/write time at prefill boundaries.
+automatically request disk checkpoints.
+
+Semantic marks no longer cut a prefill superchunk: every layer copies just
+the ring rows that will be overwritten, into a bounded host arena. Sparse MLA
+rows and completed indexer pools are streamed directly from their committed
+prefix after the forward. Marks publish atomically only after the entire
+forward succeeds. Existing marks do not allocate an arena. There are no
+additional GPU allocations and no change in compute tile width or DFly's
+logits/tail. Diagnostic `HY4_CHECKPOINT_PREFILL route=inline` reports captured
+marks, host bytes and save time; `HY4_FLASH_LAYER_MAJOR` reports the number of
+actual layer traversals and expert bytes. Ring snapshots use up to 96 MiB of
+request-local RAM. If that arena cannot be allocated, native falls back to
+exact cuts (`route=split`) rather than dropping marks. Set
+`STRATA_HY4_FLASH_CHECKPOINT_SPLIT=1` to test the old traversal against the
+same checkpoint workload; numerical identity includes this environment flag.
 
 Image-bearing requests, MTP (separate legacy drafter), multi-GPU, elastic KV
 and legacy pack state are not yet supported by this disk port. Image requests
@@ -46,3 +59,13 @@ continue through their original execution path without claiming a disk hit;
 text-only requests can still use disk in a vision-enabled worker. DFly2/2.1
 uses this port. A missing capability in an older binary leaves ordinary
 inference intact. No Windows RTX4090 generation timing has yet been measured.
+
+### Request flags (native GGUF workers)
+
+On either native launch executable, `cache_prompt: false` bypasses live/RAM
+prefix reuse and disk restore for that request, even if the disk cache was not
+configured or another process owns the directory. Use
+`strata_checkpoint: false` to avoid retaining the new turn; it can still read
+existing checkpoints when `cache_prompt` is enabled. Set both for a one-off
+request with neither reuse nor retention. Image requests use a separate native
+vision bundle and do not read or write these text checkpoints.

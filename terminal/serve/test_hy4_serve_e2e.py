@@ -6,7 +6,9 @@ token ids; everything on this side of the pipe is the product.
 """
 from __future__ import annotations
 
+import base64
 import http.client
+import io
 import json
 import os
 import socket
@@ -50,6 +52,8 @@ def clean_env(extra: dict | None = None) -> dict:
     env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONPATH", "PYTHONHOME")}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["STRATA_NO_PRESET"] = "1"
+    if os.environ.get("STRATA_HY4_TEST_DEPS"):
+        env["PYTHONPATH"] = os.environ["STRATA_HY4_TEST_DEPS"]
     env.update(extra or {})
     return env
 
@@ -119,11 +123,11 @@ class Hy4Serve(unittest.TestCase):
     def ids_of(self, text: str) -> list[int]:
         return self.tk.encode(text, parse_special=True)
 
-    def start(self, answers: list[list[int]], caps: str = ""):
+    def start(self, answers: list[list[int]], caps: str = "", cfg_path=None):
         self.stop()
         self.script.write_text(json.dumps(answers), encoding="utf-8")
         self.record.write_text("", encoding="utf-8")
-        type(self).proc = subprocess.Popen([sys.executable, str(SERVER), "--engine", "strata", "--config", str(self.cfg_path), "--host", "127.0.0.1", "--port", str(self.port)],
+        type(self).proc = subprocess.Popen([sys.executable, str(SERVER), "--engine", "strata", "--config", str(cfg_path or self.cfg_path), "--host", "127.0.0.1", "--port", str(self.port)],
                                            cwd=str(self.dir), env=clean_env({"HY4_MOCK_CAPS": caps, "HY4_MOCK_PAD_ID": str(self.pad_id)}), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
         t0 = time.time()
         while time.time() - t0 < 90:
@@ -192,6 +196,224 @@ class Hy4Serve(unittest.TestCase):
         prompt = self.tk.decode([int(x) for x in sent[-1].split(",")])
         self.assertTrue(prompt.endswith("<think:opensource></think:opensource>"), prompt[-80:])
         self.assertIn("reasoning_effort:no_think", prompt)
+
+    def start_native(self, *, exe="strata", disk=False, vision=False, native="1", lock_busy=False,
+                     launch_greedy=False, sampling=None, reasoning_effort=None):
+        cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+        cfg["arch"] = "hy4flash" if exe == "strata-hy4" else "hy4-flash"
+        launcher = Path(cfg["exe"])
+        if exe != "strata-hy4":
+            copy = self.dir / (exe + launcher.suffix)
+            copy.write_bytes(launcher.read_bytes())
+            copy.chmod(0o700)
+            cfg["exe"] = str(copy)
+        model = self.dir / "test-native.gguf"
+        model.write_bytes(b"x")
+        log_dir = self.dir / "папка с пробелами"
+        log_dir.mkdir(exist_ok=True)
+        cfg["log"] = str(log_dir / "engine.log")
+        cfg["args"] = ["--native", str(model), "--context", "8192",
+                       "--script", str(self.script), "--record", str(self.record)]
+        if launch_greedy:
+            cfg["args"].append("--greedy")
+        if sampling is not None:
+            cfg["sampling"] = sampling
+        if reasoning_effort is not None:
+            cfg["reasoning_effort"] = reasoning_effort
+        if disk:
+            cfg["hy4_checkpoints"] = {"directory": str(self.dir / "checkpoints"), "max_mib": 32}
+        if vision:
+            cfg["args"] += ["--vision-shard", str(self.dir / "vision.gguf")]
+        path = self.dir / "test-hy4-native.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.start([self.ids_of("Hi." + END)], f"native={native} vision={int(vision)} checkpoint={int(disk and not lock_busy)}", path)
+        return log_dir
+
+    def test_native_sampling_and_cache_flags_on_both_launchers(self):
+        for exe, disk, native in (("strata", False, "1"), ("strata-hy4", False, "1"),
+                                  ("strata", True, "1"), ("strata-hy4", True, "1"),
+                                  ("strata-hy4", False, "old")):
+            with self.subTest(exe=exe, disk=disk, native=native):
+                self.start_native(exe=exe, disk=disk, native=native)
+                req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 25,
+                       "temperature": 0, "top_p": 1, "cache_prompt": False, "strata_checkpoint": False}
+                if native == "1":
+                    req.update(min_p=0.1, repetition_penalty=1.2, frequency_penalty=0.9,
+                               presence_penalty=-0.3, repeat_last_n=-1)
+                for k in (0, 100):
+                    status, data = self.call("/v1/chat/completions", {**req, "top_k": k})
+                    self.assertEqual(status, 200, data)
+                    fields = self.gens()[-1].split()
+                    sent = dict(p.split("=") for p in fields[2:-1])
+                    self.assertEqual((float(sent["temperature"]), float(sent["top_p"]), sent["top_k"],
+                                      sent["cache_prompt"], sent["ckpt"]), (0, 1, str(k), "0", "0"))
+                    self.assertNotIn("hck", sent)
+                    if native == "1":
+                        self.assertEqual({key: sent[key] for key in ("min_p", "penalty_repeat", "penalty_freq",
+                                                                    "penalty_present", "penalty_last_n")}, {
+                            "min_p": "0.1", "penalty_repeat": "1.2", "penalty_freq": "0.9",
+                            "penalty_present": "-0.3", "penalty_last_n": "-1"})
+                if native == "1":
+                    status, data = self.call("/v1/chat/completions", {**req, "repeat_last_n": 0})
+                    self.assertEqual(status, 200, data)
+                    self.assertIn(" penalty_last_n=0 ", self.gens()[-1])
+                if disk:
+                    cached = {**req, "cache_prompt": True}
+                    status, data = self.call("/v1/chat/completions", cached)
+                    self.assertEqual(status, 200, data)
+                    self.assertIn(" hck=read ", self.gens()[-1])
+
+    def test_native_text_dialect_and_raw_completion_do_not_depend_on_the_executable(self):
+        requests = []
+        req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 25,
+               "temperature": 0, "top_p": 1, "cache_prompt": False}
+        for exe in ("strata", "strata-hy4"):
+            self.start_native(exe=exe)
+            status, data = self.call("/v1/chat/completions", req)
+            self.assertEqual(status, 200, data)
+            requests.append(self.gens()[-1])
+            status, data = self.call("/completion", {"prompt": "Hi", "n_predict": 25, "cache_prompt": False})
+            self.assertEqual(status, 200, data)
+            self.assertIn("cache_prompt=0 ignore_eos=0 ", self.gens()[-1])
+        self.assertEqual(requests[0], requests[1])
+
+    def test_native_launch_greedy_and_explicit_sampling_override(self):
+        req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 25}
+        self.start_native(launch_greedy=True)
+        status, data = self.call("/v1/chat/completions", req)
+        self.assertEqual(status, 200, data)
+        self.assertNotIn(" temperature=", self.gens()[-1])
+        status, data = self.call("/v1/chat/completions", {**req, "temperature": .25})
+        self.assertEqual(status, 200, data)
+        self.assertIn(" temperature=0.25 ", self.gens()[-1])
+        self.start_native(launch_greedy=True, sampling={"temperature": .4})
+        status, data = self.call("/v1/chat/completions", req)
+        self.assertEqual(status, 200, data)
+        self.assertIn(" temperature=0.4 ", self.gens()[-1])
+
+    def test_old_native_rejects_unsupported_defaults_before_sse_headers(self):
+        self.start_native(native="old", sampling={"min_p": .2})
+        for path, body in (
+            ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 25}),
+            ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 25}),
+            ("/v1/completions", {"prompt": "Hi", "max_tokens": 25}),
+            ("/v1/responses", {"input": "Hi", "max_output_tokens": 25}),
+        ):
+            with self.subTest(path=path):
+                status, data = self.call(path, {**body, "stream": True})
+                self.assertEqual(status, 400, data)
+                self.assertIn("min_p", data)
+                self.assertEqual(self.gens(), [])
+        status, data = self.call("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "hi"}], "max_tokens": 25, "min_p": 0})
+        self.assertEqual(status, 200, data)
+        self.assertNotIn(" min_p=", self.gens()[-1])
+
+    def test_native_sampling_config_and_shared_settings_keep_unlimited_and_wide_values(self):
+        req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 25}
+        self.start_native(sampling={"top_k": -1, "repeat_last_n": -1, "presence_penalty": -.2})
+        status, data = self.call("/v1/chat/completions", req)
+        self.assertEqual(status, 200, data)
+        self.assertIn(" top_k=0 ", self.gens()[-1])
+        self.assertIn(" penalty_last_n=-1 ", self.gens()[-1])
+        self.assertIn(" penalty_present=-0.2 ", self.gens()[-1])
+        try:
+            for k in (0, 100):
+                defaults = {"top_k": k, "repeat_last_n": 0, "min_p": .2,
+                            "repeat_penalty": 1.15, "frequency_penalty": -.4}
+                status, data = self.call("/settings", {"defaults": defaults})
+                self.assertEqual(status, 200, data)
+                self.assertEqual(json.loads(data)["defaults"]["penalty_last_n"], 0)
+                status, data = self.call("/v1/chat/completions", req)
+                self.assertEqual(status, 200, data)
+                for key, value in (("top_k", k), ("penalty_last_n", 0), ("min_p", .2),
+                                   ("penalty_repeat", 1.15), ("penalty_freq", -.4)):
+                    self.assertIn(f" {key}={value} ", self.gens()[-1])
+            self.start_native()
+            status, data = self.call("/v1/chat/completions", req)
+            self.assertEqual(status, 200, data)
+            self.assertIn(" top_k=100 ", self.gens()[-1])
+            self.assertIn(" penalty_last_n=0 ", self.gens()[-1])
+        finally:
+            self.call("/settings", {"defaults": None})
+
+    def test_native_legacy_config_max_and_shared_effort_are_preserved(self):
+        for exe in ("strata-hy4", "strata"):
+            with self.subTest(exe=exe):
+                self.start_native(exe=exe, reasoning_effort="max")
+                req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 25,
+                       "model": "hy4-flash"}
+                status, data = self.call("/v1/chat/completions", req)
+                self.assertEqual(status, 200, data)
+                prompt = self.tk.decode([int(x) for x in self.gens()[-1].split()[-1].split(",")])
+                self.assertIn("reasoning_effort:max", prompt)
+                try:
+                    status, data = self.call("/settings", {"defaults": {"reasoning_effort": "max"}})
+                    self.assertEqual(status, 200, data)
+                    self.assertEqual(json.loads(data)["defaults"]["reasoning_effort"], "max")
+                    status, data = self.call("/v1/chat/completions", {**req, "reasoning_effort": "none"})
+                    self.assertEqual(status, 200, data)
+                    prompt = self.tk.decode([int(x) for x in self.gens()[-1].split()[-1].split(",")])
+                    self.assertIn("reasoning_effort:no_think", prompt)
+                    self.assertTrue(prompt.endswith("<think:opensource></think:opensource>"), prompt)
+                    status, data = self.call("/v1/chat/completions", {**req, "experimental_speed_projection": True,
+                                                                     "stream": True})
+                    self.assertEqual(status, 400, data)
+                finally:
+                    self.call("/settings", {"defaults": None})
+
+    def test_native_missing_tokenizer_recovers_companion_hf_files(self):
+        from serve.server import _ensure_shape_tokenizer
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            model = base / "model.gguf"
+            model.write_bytes(b"synthetic-not-an-embedded-tokenizer")
+            (base / "tokenizer.json").write_text(json.dumps(tokenizer_json()), encoding="utf-8")
+            (base / "chat_template.jinja").write_text(TEMPLATE.read_text(encoding="utf-8"), encoding="utf-8")
+            cfg = {"exe": "component:strata-hy4", "args": ["--native", str(model)], "arch": "hy4flash"}
+            self.assertTrue(_ensure_shape_tokenizer(cfg, base / "serve"))
+            self.assertTrue((base / "serve" / "vocab.json").is_file())
+            self.assertEqual((base / "serve" / "chat_template.jinja").read_text(), TEMPLATE.read_text())
+
+    def test_native_cache_flags_when_another_worker_owns_the_disk_directory(self):
+        self.start_native(disk=True, lock_busy=True)
+        req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 25,
+               "cache_prompt": False, "strata_checkpoint": False}
+        status, data = self.call("/v1/chat/completions", req)
+        self.assertEqual(status, 200, data)
+        sent = self.gens()[-1]
+        self.assertIn(" cache_prompt=0 ckpt=0 ", sent)
+        self.assertNotIn(" hck=", sent)
+
+    def test_old_native_rejects_nondefault_sampler_before_the_worker(self):
+        self.start_native(native="old")
+        req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 25, "stream": True}
+        for values in ({"min_p": 0.1}, {"repetition_penalty": 1.1}, {"penalty_last_n": -1},
+                       {"logprobs": True}, {"frequency_penalty": 0.5}, {"presence_penalty": 0.5}):
+            with self.subTest(values=values):
+                status, data = self.call("/v1/chat/completions", {**req, **values})
+                self.assertEqual(status, 400, data)
+        self.assertEqual(self.gens(), [])
+
+    def test_native_image_bundle_uses_geni_including_spaces_and_unicode(self):
+        from PIL import Image
+        encoded = io.BytesIO()
+        Image.new("RGB", (64, 64), "white").save(encoded, "PNG")
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," +
+                                                   base64.b64encode(encoded.getvalue()).decode("ascii")}}
+        for exe in ("strata", "strata-hy4"):
+            with self.subTest(exe=exe):
+                directory = self.start_native(exe=exe, disk=True, vision=True)
+                req = {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}, image]}],
+                       "max_tokens": 25, "temperature": 0, "cache_prompt": False}
+                status, data = self.call("/v1/chat/completions", req)
+                self.assertEqual(status, 200, data)
+                fields = self.gens()[-1].split()
+                self.assertEqual(fields[0], "GENI")
+                self.assertNotIn(" hck=", self.gens()[-1])
+                self.assertEqual(Path(bytes.fromhex(fields[-2].removeprefix("image_bundle_hex=")).decode()).parent,
+                                 directory / "hy4-flash-pictures")
+                self.assertEqual(list((directory / "hy4-flash-pictures").glob("*.dsi")), [])
 
     def test_a_tool_call_in_hy4s_spelling(self):
         call = ("<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource>"
