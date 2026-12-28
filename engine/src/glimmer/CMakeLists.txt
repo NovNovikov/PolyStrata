@@ -429,6 +429,7 @@ else()
     glimmer_engine.cu
     nc_kquant_kernels.cu
     glimmer_vision_cuda.cu
+    "${_glimmer_engine_root}/src/kernels/cuda/lora.cu"
     ${_glimmer_volta_srcs}
   )
 endif()
@@ -457,7 +458,13 @@ if(_glimmer_standalone)
   endif()
 endif()
 target_include_directories(strata-glimmer PRIVATE ${_glimmer_includes})
-target_compile_definitions(strata-glimmer PRIVATE GLIMMER_VERSION="${GLIMMER_VERSION}")
+# Shared CXX/CUDA layouts must not mix incompatible objects in incremental
+# builds. Bump the relevant ABI stamp whenever its public header layout changes.
+target_compile_definitions(strata-glimmer PRIVATE
+  GLIMMER_VERSION="${GLIMMER_VERSION}"
+  STRATA_GLIMMER_GGUF_ABI=2
+  STRATA_GLIMMER_SEMANTIC_IMAGE_ABI=2
+)
 if(STRATA_ENABLE_HIP)
   target_compile_definitions(strata-glimmer PRIVATE
     STRATA_GLIMMER_HIP=1
@@ -474,7 +481,7 @@ if(STRATA_ENABLE_HIP)
     list(APPEND _glimmer_libs dxgi)
   endif()
 else()
-  target_compile_definitions(strata-glimmer PRIVATE STRATA_VISION_CUDA=1)
+  target_compile_definitions(strata-glimmer PRIVATE STRATA_VISION_CUDA=1 STRATA_GLIMMER_CUDA_CHECKPOINTS=1)
   target_compile_options(strata-glimmer PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-ffp-contract=off>
@@ -515,6 +522,7 @@ endif()
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   add_executable(glimmer_unit_tests
     tests/glimmer_unit_tests.cu
+    "${_glimmer_engine_root}/src/kernels/cuda/lora.cu"
     glimmer_vision.cpp
     glimmer_vision_cuda.cu
     nc_kquant_kernels.cu
@@ -547,4 +555,23 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   enable_testing()
   add_test(NAME glimmer_unit_tests COMMAND glimmer_unit_tests)
   set_tests_properties(glimmer_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+if(STRATA_BUILD_TESTS)
+  enable_testing()
+  add_executable(glimmer_checkpoint_test tests/glimmer_checkpoint_test.cpp)
+  target_include_directories(glimmer_checkpoint_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_features(glimmer_checkpoint_test PRIVATE cxx_std_20)
+  if(COMMAND strata_utf8_manifest)
+    strata_utf8_manifest(glimmer_checkpoint_test)
+  endif()
+  add_test(NAME glimmer_checkpoint_test COMMAND glimmer_checkpoint_test)
+  add_executable(glimmer_lora_host_test tests/glimmer_lora_host_test.cpp)
+  target_include_directories(glimmer_lora_host_test PRIVATE ${_glimmer_includes})
+  target_compile_features(glimmer_lora_host_test PRIVATE cxx_std_20)
+  target_link_libraries(glimmer_lora_host_test PRIVATE Threads::Threads)
+  if(COMMAND strata_utf8_manifest)
+    strata_utf8_manifest(glimmer_lora_host_test)
+  endif()
+  add_test(NAME glimmer_lora_host_test COMMAND glimmer_lora_host_test)
 endif()

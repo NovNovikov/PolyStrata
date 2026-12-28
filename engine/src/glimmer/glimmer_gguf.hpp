@@ -132,7 +132,11 @@ inline uint64_t tensor_payload_bytes(int qtype, const std::vector<uint64_t>& dim
                                  " not divisible by block size " + std::to_string(blck) +
                                  " for qtype " + std::to_string(qtype));
     }
-    uint64_t row_bytes = (dims[0] / static_cast<uint64_t>(blck)) * static_cast<uint64_t>(bpb);
+    const uint64_t blocks = dims[0] / static_cast<uint64_t>(blck);
+    if (blocks > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(bpb)) {
+        throw std::runtime_error("GGUF tensor row byte count overflow");
+    }
+    const uint64_t row_bytes = blocks * static_cast<uint64_t>(bpb);
     uint64_t rows = 1;
     for (size_t i = 1; i < dims.size(); ++i) {
         if (dims[i] == 0) return 0;
@@ -326,6 +330,33 @@ public:
 #endif
     }
 
+    // Identity of the opened shard, including replacement/in-place write detection.
+    // Avoid re-reading many gigabytes of weights to enable a local cache.
+    std::string file_identity() const {
+#ifdef _WIN32
+        BY_HANDLE_FILE_INFORMATION stat{};
+        FILE_BASIC_INFO basic{};
+        if (!GetFileInformationByHandle(file_, &stat) ||
+            !GetFileInformationByHandleEx(file_, FileBasicInfo, &basic, sizeof(basic))) return {};
+        return std::to_string(stat.dwVolumeSerialNumber) + ":" +
+            std::to_string(stat.nFileIndexHigh) + ":" + std::to_string(stat.nFileIndexLow) + ":" +
+            std::to_string(size_) + ":" + std::to_string(basic.LastWriteTime.QuadPart) + ":" +
+            std::to_string(basic.ChangeTime.QuadPart);
+#else
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) return {};
+#if defined(__APPLE__)
+        const auto mtime = st.st_mtimespec, ctime = st.st_ctimespec;
+#else
+        const auto mtime = st.st_mtim, ctime = st.st_ctim;
+#endif
+        return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" +
+            std::to_string(size_) + ":" + std::to_string(mtime.tv_sec) + ":" +
+            std::to_string(mtime.tv_nsec) + ":" + std::to_string(ctime.tv_sec) + ":" +
+            std::to_string(ctime.tv_nsec);
+#endif
+    }
+
     const uint8_t* data() const noexcept { return data_; }
     uint64_t size() const noexcept { return size_; }
     bool is_mapped() const noexcept { return mapped_; }
@@ -490,21 +521,24 @@ class GgufShard {
 public:
     GgufShard() = default;
 
-    static std::unique_ptr<GgufShard> open(const std::string& path, bool use_mmap = true) {
+    static std::unique_ptr<GgufShard> open(const std::string& path, bool use_mmap = true,
+                                            bool preserve_tensor_axes = false) {
         auto s = std::unique_ptr<GgufShard>(new GgufShard());
         s->path_ = path;
         std::string err;
         if (!s->file_.open(path, use_mmap, err)) {
             throw std::runtime_error(err);
         }
-        s->parse_header();
+        s->parse_header(preserve_tensor_axes);
         return s;
     }
 
     const std::string& path() const noexcept { return path_; }
     uint32_t version() const noexcept { return version_; }
     uint64_t data_start() const noexcept { return data_start_; }
+    uint64_t alignment() const noexcept { return alignment_; }
     uint64_t file_size() const noexcept { return file_.size(); }
+    std::string file_identity() const { return file_.file_identity(); }
     const std::map<std::string, GgufMetaValue>& meta() const noexcept { return meta_; }
     const std::vector<GgufTensorInfo>& tensors() const noexcept { return tensors_; }
     bool is_mapped() const noexcept { return file_.is_mapped(); }
@@ -514,16 +548,40 @@ public:
         return (it == tensor_idx_.end()) ? nullptr : &tensors_[it->second];
     }
 
+    bool contains_payload(uint64_t offset, uint64_t bytes) const noexcept {
+        if (data_start_ > file_.size()) return false;
+        const uint64_t avail = file_.size() - data_start_;
+        return offset <= avail && bytes <= avail - offset;
+    }
+
     bool in_bounds(const GgufTensorInfo& ti) const noexcept {
-        uint64_t bytes = 0;
         try {
-            bytes = tensor_payload_bytes(ti.qtype, ti.dims);
+            return contains_payload(ti.offset, tensor_payload_bytes(ti.qtype, ti.dims));
         } catch (...) {
             return false;
         }
-        if (data_start_ > file_.size()) return false;
-        const uint64_t avail = file_.size() - data_start_;
-        return ti.offset <= avail && bytes <= avail - ti.offset;
+    }
+
+    // Throw the same range/geometry diagnostic on copied and mapped data.
+    uint64_t checked_payload_bytes(const GgufTensorInfo& ti,
+                                   const char* range_prefix = "Out-of-bounds GGUF tensor: ") const {
+        uint64_t bytes;
+        try {
+            bytes = tensor_payload_bytes(ti.qtype, ti.dims);
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error("Invalid GGUF tensor geometry: " + ti.name +
+                                     " (" + path_ + "): " + e.what());
+        }
+        if (!contains_payload(ti.offset, bytes)) {
+            throw std::runtime_error(std::string(range_prefix) + ti.name +
+                " (" + path_ + "; file_bytes=" + std::to_string(file_.size()) +
+                ", data_start=" + std::to_string(data_start_) +
+                ", alignment=" + std::to_string(alignment_) +
+                ", tensor_offset=" + std::to_string(ti.offset) +
+                ", tensor_bytes=" + std::to_string(bytes) +
+                ", type=" + qtype_name(ti.qtype) + ")");
+        }
+        return bytes;
     }
 
     // Direct pointer when mmap is active; nullptr when running in pread mode.
@@ -613,7 +671,7 @@ private:
         return val;
     }
 
-    void parse_header() {
+    void parse_header(bool preserve_tensor_axes) {
         Cursor cur{file_, 0};
         char magic[4] = {};
         cur.read_raw(magic, 4);
@@ -656,7 +714,7 @@ private:
                 ti.dims[d] = cur.rd<uint64_t>();
             }
             // Trim trailing singleton dimensions (e.g. [N, M, 1, 1] -> [N, M]) produced by 4D-padded GGUF exporters.
-            while (ti.dims.size() > 1 && ti.dims.back() == 1) {
+            while (!preserve_tensor_axes && ti.dims.size() > 1 && ti.dims.back() == 1) {
                 ti.dims.pop_back();
             }
             ti.qtype = static_cast<int>(cur.rd<uint32_t>());
@@ -677,12 +735,13 @@ class GgufReader {
 public:
     GgufReader() = default;
 
-    static GgufReader open(const std::string& path, bool use_mmap = true) {
+    static GgufReader open(const std::string& path, bool use_mmap = true,
+                           bool preserve_tensor_axes = false) {
         GgufReader r;
         const auto paths = resolve_gguf_shards(path);
         r.shards_.reserve(paths.size());
         for (size_t s = 0; s < paths.size(); ++s) {
-            auto sh = GgufShard::open(paths[s], use_mmap);
+            auto sh = GgufShard::open(paths[s], use_mmap, preserve_tensor_axes);
             for (const auto& [k, v] : sh->meta()) {
                 if (r.meta_.find(k) == r.meta_.end()) {
                     r.meta_.emplace(k, v);
@@ -698,6 +757,16 @@ public:
             r.shards_.push_back(std::move(sh));
         }
         return r;
+    }
+
+    std::string file_identity() const {
+        std::string result;
+        for (const auto& shard : shards_) {
+            const auto one = shard->file_identity();
+            if (one.empty()) return {};
+            result += one + ";";
+        }
+        return result;
     }
 
     size_t shard_count() const noexcept { return shards_.size(); }
@@ -828,13 +897,14 @@ public:
         size_t sidx = 0;
         const auto* ti = find_tensor(name, &sidx);
         if (!ti) throw std::runtime_error("Missing GGUF tensor: " + name);
-        if (!shards_[sidx]->in_bounds(*ti)) {
-            throw std::runtime_error("Out-of-bounds GGUF tensor: " + name);
-        }
-        const uint64_t bytes = tensor_payload_bytes(ti->qtype, ti->dims);
+        const auto& shard = *shards_[sidx];
+        const uint64_t bytes = shard.checked_payload_bytes(*ti);
+        if (bytes > out.max_size())
+            throw std::runtime_error("GGUF tensor too large for this process: " + name + " (" + shard.path() + ")");
         out.resize(static_cast<size_t>(bytes));
-        if (bytes > 0 && !shards_[sidx]->read_slice(ti->offset, out.data(), static_cast<size_t>(bytes))) {
-            throw std::runtime_error("Failed to read GGUF tensor payload: " + name);
+        if (bytes > 0 && !shard.read_slice(ti->offset, out.data(), static_cast<size_t>(bytes))) {
+            throw std::runtime_error("Failed to read GGUF tensor payload: " + name + " (" + shard.path() +
+                                     "; tensor_bytes=" + std::to_string(bytes) + ")");
         }
         if (out_ti) *out_ti = ti;
     }

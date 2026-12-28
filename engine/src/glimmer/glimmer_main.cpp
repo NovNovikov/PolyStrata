@@ -1,8 +1,13 @@
 // engine/src/glimmer/glimmer_main.cpp - CLI, --info, --jobs, --bench-batch, --serve (C1-C64), and --serve-stdio runner for Muse-Glimmer 1.5 GGUF
 
 #include "glimmer_engine.hpp"
+#ifdef STRATA_GLIMMER_CUDA_CHECKPOINTS
+#include "glimmer_projection_cache.hpp"
+#endif
 #include "glimmer_gguf.hpp"
+#include "glimmer_lora.hpp"
 #include "glimmer_protocol.hpp"
+#include "glimmer_vision.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -155,7 +160,7 @@ bool write_text_file(const std::string& path, const std::string& body, std::stri
 
 // ---- Header-only --info & --export-tokenizer (uses glimmer_gguf.hpp, zero GPU init) ----
 
-int print_model_info(const std::string& path, bool show_kv) {
+int print_model_info(const std::string& path, bool show_kv, const GlimmerEngineOptions& opts) {
     GgufReader r = GgufReader::open(path, /*use_mmap=*/false);
     const std::string arch = r.get_str("general.architecture", "muse-glimmer");
     const std::string p = arch + ".";
@@ -177,6 +182,22 @@ int print_model_info(const std::string& path, bool show_kv) {
     const uint32_t ctx = r.get_u32(p + "context_length", 0);
     std::printf("arch=%s layers=%u hidden=%u ffn=%u heads=%u kv_heads=%u vocab=%u ctx=%u\n",
                 arch.c_str(), layers, hidden, ffn, heads, kv_heads, vocab, ctx);
+
+    if (!opts.lora_files.empty()) {
+        // Validate the identical payloads read at runtime without initializing
+        // CUDA, allocating VRAM, or reading any base model weight payloads.
+        const auto adapter = muse_lora::load(r,opts.lora_files);
+        std::printf("LoRA format OK: files=%d active_sites=%d embedding_rank=%d\n",
+                    adapter.count,adapter.sites,adapter.embedding.rank);
+    }
+
+    if (!opts.mmproj_path.empty()) {
+        GlimmerVision vision;
+        std::string err;
+        if (!vision.load(opts.mmproj_path,err))
+            throw std::runtime_error("Failed to load --mmproj: "+err);
+        std::printf("mmproj format and tensor ranges OK\n");
+    }
 
     if (show_kv) {
         struct QSum {
@@ -344,7 +365,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::vector<ServeBatchSlot> slots(static_cast<size_t>(n_slots));
 
     std::printf("INFO engine=%s arch=muse-glimmer backend=cuda gpus=%d vocab=%d batch_slots=%d "
-                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1\n",
+                "kv_global=%s kv_swa=%s mtp=%d images=%d prefix_cache=1 muse_checkpoints=%d muse_vision_checkpoints=%d lora=%d\n",
                 kStrataGlimmerVersion,
                 gpus,
                 cfg.vocab_size,
@@ -352,7 +373,8 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 ri.global_kv_name.empty() ? "auto" : ri.global_kv_name.c_str(),
                 ri.swa_kv_name.empty() ? "auto" : ri.swa_kv_name.c_str(),
                 ri.dflash_loaded ? 1 : 0,
-                engine.has_mmproj() ? 1 : 0);
+                engine.has_mmproj() ? 1 : 0,
+                ri.semantic_checkpoints ? 1 : 0, ri.semantic_vision_checkpoints ? 1 : 0, ri.lora_files);
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
 
@@ -452,6 +474,11 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 continue;
             }
             const GenCommand& r = bg.req;
+            if (!r.lora_enabled && ri.lora_files) {
+                std::printf("ERR Muse LoRA is startup-only; restart without adapters to disable\n");
+                std::fflush(stdout);
+                continue;
+            }
             if (bg.slot < 0 || bg.slot >= n_slots) {
                 std::fprintf(stderr, "[glimmer] BGEN slot %d out of range [0, %d)\n", bg.slot, n_slots);
                 std::printf("ERR BGEN: slot %d out of range [0, %d)\n", bg.slot, n_slots);
@@ -641,6 +668,11 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             std::fflush(stdout);
             continue;
         }
+        if (!r.lora_enabled && ri.lora_files) {
+            std::printf("ERR Muse LoRA is startup-only; restart without adapters to disable\n");
+            std::fflush(stdout);
+            continue;
+        }
         bool bad = false;
         for (int32_t id : r.ids) bad = bad || id < 0 || id >= cfg.vocab_size;
         if (bad) {
@@ -703,6 +735,22 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
         int mm_total_tokens = 0;
         int mm_cached = 0;
 #endif
+        bool semantic_vision = false;
+#ifdef STRATA_GLIMMER_CUDA_CHECKPOINTS
+        std::vector<SemanticImageInput> pictures;
+        std::vector<int> vision_marks;
+        auto last_beat = std::chrono::steady_clock::now();
+        const auto checkpoint_poll = [&]() {
+            if (control()) return false;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_beat >= std::chrono::seconds(2)) {
+                std::printf("CKPTIO\n");
+                std::fflush(stdout);
+                last_beat = now;
+            }
+            return true;
+        };
+#endif
         struct ReqInvalidateGuard {
             GlimmerEngine& eng;
             bool active = false;
@@ -727,235 +775,287 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 }
                 text_hist = std::move(plan.text_history);
                 pen_prompt_ptr = &text_hist;
-#if !defined(STRATA_GLIMMER_SYCL)
-                // Deduplicate and prepare all images (single-snapshot hash + canonical BF16) BEFORE mutating KV state.
-                const size_t n_imgs = r.images.size();
-                std::vector<PreparedImageMeta> img_meta(n_imgs);
-                std::vector<std::vector<uint16_t>> img_bf16(n_imgs);
-                std::vector<int> img_owner(n_imgs, -1);
-                std::map<std::string, int> path_to_owner;
-                bool prep_err = false;
-                bool prep_cancelled = false;
-                for (size_t i = 0; i < n_imgs; ++i) {
-                    if (control()) { prep_cancelled = true; break; }
-                    auto it = path_to_owner.find(r.images[i]);
-                    if (it != path_to_owner.end()) {
-                        const int own = it->second;
-                        img_owner[i] = own;
-                        img_meta[i] = img_meta[static_cast<size_t>(own)];
+#ifdef STRATA_GLIMMER_CUDA_CHECKPOINTS
+                if (r.semantic_cache && r.cache_prompt && gen_pos0 < 0 &&
+                    ri.semantic_checkpoints && ri.semantic_vision_checkpoints) {
+                    // Prepare exact geometry/digests before altering any KV.
+                    // Oversized image histories spill only their overflow rows,
+                    // and a later cache hit won't read those rows at all.
+                    checkpoint::ProjectionPreparation projections;
+                    const bool fallback = !engine.prepare_semantic_images(
+                        r.images, pictures, projections, plan_err, [&]() { return !checkpoint_poll(); },
+                        !r.checkpoint_marks.empty());
+                    if (cancelled) {
+                        // Projection did not modify any live language-model KV.
+                        emit_done8(0, r.ids.size(), req_elapsed_ms(), 0.0, "cancel", 0, 0, 0);
+                        std::fflush(stdout);
                         continue;
                     }
-                    uint64_t ihash = 0;
-                    int itok = 0;
-                    std::string verr;
-                    if (!engine.prepare_image(r.images[i], ihash, itok, &img_bf16[i], verr, control)) {
-                        if (cancelled) { prep_cancelled = true; break; }
-                        std::printf("ERR %s\n", verr.c_str());
-                        std::fflush(stdout);
-                        prep_err = true;
-                        break;
-                    }
-                    if (cancelled) { prep_cancelled = true; break; }
-                    img_owner[i] = static_cast<int>(i);
-                    img_meta[i] = PreparedImageMeta{ihash, itok};
-                    path_to_owner[r.images[i]] = static_cast<int>(i);
-                }
-                if (prep_cancelled) {
-                    // Cancelled during image prep before any KV write: preserve prior cached KV!
-                    emit_done8(0, r.ids.size(), req_elapsed_ms(), 0.0, "cancel", 0, 0, 0);
-                    std::fflush(stdout);
-                    continue;
-                }
-                if (prep_err) continue;
-
-                const int base_pos0 = (r.pos0_override >= 0) ? r.pos0_override : 0;
-                MultimodalPlan mm_plan;
-                std::string mm_err;
-                const int max_mm_tokens = capacity - base_pos0 - r.max_new;
-                if (max_mm_tokens <= 0 ||
-                    !build_multimodal_plan(plan, img_meta, cfg.vocab_size, max_mm_tokens, mm_plan, mm_err)) {
-                    std::printf("ERR the prompt with image tokens and its %d new tokens exceed %d context positions\n",
-                                r.max_new, capacity);
-                    std::fflush(stdout);
-                    continue;
-                }
-                mm_total_tokens = mm_plan.total_tokens;
-                reported_prompt_tokens = static_cast<size_t>(mm_total_tokens);
-                const bool can_mm_cache = (r.pos0_override < 0 && r.cache_prompt && mm_plan.tail_is_text);
-                if (can_mm_cache) {
-                    mm_cached = engine.match_cached_prefix(
-                        mm_plan.expanded_ids, true,
-                        [&](int m) { return clamp_multimodal_prefix_reuse(mm_plan, m); });
-                }
-                reported_cached_tokens = mm_cached;
-
-                // Count remaining uses of each unique image buffer among uncached spans so buffers free promptly.
-                std::vector<int> img_uses(n_imgs, 0);
-                const size_t n_spans = mm_plan.spans.size();
-                const size_t prefill_end = mm_plan.tail_is_text ? (n_spans - 1) : n_spans;
-                for (size_t s = 0; s < prefill_end; ++s) {
-                    const MultimodalSpan& sp = mm_plan.spans[s];
-                    if (sp.kind == PatchSegmentKind::Image && sp.start_pos + sp.len > mm_cached) {
-                        const int own = img_owner[sp.image_index];
-                        if (own >= 0) ++img_uses[static_cast<size_t>(own)];
-                    }
-                }
-                for (size_t i = 0; i < n_imgs; ++i) {
-                    if (img_uses[i] == 0) { std::vector<uint16_t>().swap(img_bf16[i]); }
-                }
-
-                bool emitted_mm_resume = false;
-                if (mm_cached > 0) {
-                    std::printf("RESUME %d\n", mm_cached);
-                    std::fflush(stdout);
-                    emitted_mm_resume = true;
-                }
-
-                int cur_pos = base_pos0 + mm_cached;
-                prior_pp_done = mm_cached;
-                bool img_cancelled = false;
-                for (size_t s = 0; s < prefill_end; ++s) {
-                    const MultimodalSpan& sp = mm_plan.spans[s];
-                    const int sp_end = sp.start_pos + sp.len;
-                    if (sp_end <= mm_cached) continue;
-                    if (control()) { img_cancelled = true; break; }
-                    if (sp.kind == PatchSegmentKind::TextTokens) {
-                        const PatchSegment& seg = plan.segments[sp.segment_index];
-                        const int skip = std::max(0, mm_cached - sp.start_pos);
-                        const int seg_n = sp.len - skip;
-                        if (seg_n <= 0) continue;
-                        img_inv_guard.arm();
-                        engine.prefill_tokens(seg.tokens.data() + skip, seg_n, cur_pos,
-                            [&](int cdone, int /*ctotal*/) -> bool {
-                                if (control()) return false;
-                                emit_pp_line(prior_pp_done + cdone, mm_total_tokens, mm_cached);
-                                return !control();
-                            });
-                        if (cancelled) { img_cancelled = true; break; }
-                        cur_pos += seg_n;
-                        prior_pp_done += seg_n;
-                    } else {
-                        const int own = img_owner[sp.image_index];
-                        std::vector<float> emb = unpack_bf16_to_f32(img_bf16[static_cast<size_t>(own)]);
-                        if (own >= 0 && --img_uses[static_cast<size_t>(own)] <= 0) {
-                            std::vector<uint16_t>().swap(img_bf16[static_cast<size_t>(own)]);
+                    if (!fallback) {
+                        std::vector<int> rows;
+                        rows.reserve(pictures.size());
+                        for (const auto& image : pictures) rows.push_back(image.span.end);
+                        ExpandedPatchPlan expanded;
+                        if (!expand_patch_plan(plan, rows, r.ids.size(), r.checkpoint_marks,
+                                               capacity - r.max_new, expanded)) {
+                            std::printf("ERR the expanded image prompt and %d new tokens need more than %d context positions\n",
+                                        r.max_new, capacity);
+                            std::fflush(stdout);
+                            continue;
                         }
-                        img_inv_guard.arm();
-                        engine.ingest_embeddings(emb.data(), sp.len, cur_pos,
-                            [&](int cdone, int /*ctotal*/) -> bool {
-                                if (control()) return false;
-                                emit_pp_line(prior_pp_done + cdone, mm_total_tokens, mm_cached);
-                                return !control();
-                            });
-                        if (cancelled) { img_cancelled = true; break; }
-                        cur_pos += sp.len;
-                        prior_pp_done += sp.len;
-                    }
-                }
-                if (img_cancelled) {
-                    engine.invalidate_cache();
-                    emit_done8(0, reported_prompt_tokens, req_elapsed_ms(), 0.0, "cancel", 0, 0, mm_cached);
-                    std::fflush(stdout);
-                    img_inv_guard.disarm();
-                    continue;
-                }
-                if (mm_plan.tail_is_text) {
-                    const MultimodalSpan& tail_sp = mm_plan.spans.back();
-                    const PatchSegment& tail_seg = plan.segments[tail_sp.segment_index];
-                    const int tail_skip = std::max(0, mm_cached - tail_sp.start_pos);
-                    gen_ids.assign(tail_seg.tokens.begin() + tail_skip, tail_seg.tokens.end());
-                    gen_pos0 = cur_pos;
-                } else {
-                    gen_ids.clear();
-                    gen_pos0 = cur_pos;
-                }
-                if (r.pos0_override < 0 && mm_plan.tail_is_text) {
-                    mm_expanded_ids = std::move(mm_plan.expanded_ids);
-                    cache_prefix_ptr = &mm_expanded_ids;
-                }
-                prep_ms = req_elapsed_ms();
-                (void)emitted_mm_resume;
-#else
-                int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
-                bool img_err = false;
-                bool img_cancelled = false;
-                const size_t n_segs = plan.segments.size();
-                std::vector<int> rem_after_seg(n_segs, 1);
-                int running_rem = 0;
-                for (size_t s = n_segs; s > 0; --s) {
-                    rem_after_seg[s - 1] = std::max(1, running_rem);
-                    if (plan.segments[s - 1].kind == PatchSegmentKind::TextTokens) {
-                        running_rem += static_cast<int>(plan.segments[s - 1].tokens.size());
-                    }
-                }
-                const bool tail_is_text = (n_segs > 0 && plan.segments.back().kind == PatchSegmentKind::TextTokens);
-                const size_t prefill_end = tail_is_text ? (n_segs - 1) : n_segs;
-                for (size_t s = 0; s < prefill_end; ++s) {
-                    const PatchSegment& seg = plan.segments[s];
-                    if (control()) { img_cancelled = true; break; }
-                    if (seg.kind == PatchSegmentKind::TextTokens) {
-                        const int seg_n = static_cast<int>(seg.tokens.size());
-                        if (seg_n <= 0) continue;
-                        const int rem_after = rem_after_seg[s];
-                        img_inv_guard.arm();
-                        engine.prefill_tokens(seg.tokens.data(), seg_n, cur_pos,
-                            [&](int cdone, int /*ctotal*/) -> bool {
-                                if (control()) return false;
-                                const int cur_done = prior_pp_done + cdone;
-                                const int cur_total = prior_pp_done + seg_n + rem_after;
-                                emit_pp_line(cur_done, cur_total, 0);
-                                return !control();
-                            });
-                        if (cancelled) { img_cancelled = true; break; }
-                        cur_pos += seg_n;
-                        prior_pp_done += seg_n;
+                        for (size_t i = 0; i < pictures.size(); ++i) {
+                            pictures[i].span.begin = expanded.image_starts[i];
+                            pictures[i].span.end += expanded.image_starts[i];
+                        }
+                        gen_ids = std::move(expanded.ids);
+                        vision_marks = std::move(expanded.marks);
+                        prep_ms = req_elapsed_ms();
+                        semantic_vision = true;
+                        std::fprintf(stderr,
+                            "[glimmer] semantic vision projections: %zu RAM, %zu disk, %zu encoded, %zu duplicate "
+                            "(%.1f MiB in RAM, %.1f MiB scratch, %.2fs) [%zu active spill hits]\n",
+                            projections.ram, projections.disk, projections.encoded, projections.duplicate,
+                            projections.ram_bytes / (1024.0 * 1024.0),
+                            projections.scratch_bytes / (1024.0 * 1024.0), prep_ms / 1000.0,
+                            projections.retained_spill);
                     } else {
-                        int n_img = 0;
+                        pictures.clear();
+                        std::fprintf(stderr, "[glimmer] semantic vision checkpoint bypassed: %s\n", plan_err.c_str());
+                    }
+                }
+#endif
+                if (semantic_vision) reported_prompt_tokens = gen_ids.size();
+                if (!semantic_vision) {
+#if !defined(STRATA_GLIMMER_SYCL)
+                    // Deduplicate and prepare all images (single-snapshot hash + canonical BF16) BEFORE mutating KV state.
+                    const size_t n_imgs = r.images.size();
+                    std::vector<PreparedImageMeta> img_meta(n_imgs);
+                    std::vector<std::vector<uint16_t>> img_bf16(n_imgs);
+                    std::vector<int> img_owner(n_imgs, -1);
+                    std::map<std::string, int> path_to_owner;
+                    bool prep_err = false;
+                    bool prep_cancelled = false;
+                    for (size_t i = 0; i < n_imgs; ++i) {
+                        if (control()) { prep_cancelled = true; break; }
+                        auto it = path_to_owner.find(r.images[i]);
+                        if (it != path_to_owner.end()) {
+                            const int own = it->second;
+                            img_owner[i] = own;
+                            img_meta[i] = img_meta[static_cast<size_t>(own)];
+                            continue;
+                        }
+                        uint64_t ihash = 0;
+                        int itok = 0;
                         std::string verr;
-                        const int rem_after = rem_after_seg[s];
-                        img_inv_guard.arm();
-                        if (!engine.encode_and_ingest_image(
-                                r.images[seg.image_index], cur_pos, n_img, verr,
-                                [&](int cdone, int ctotal) -> bool {
-                                    if (control()) return false;
-                                    const int cur_done = prior_pp_done + cdone;
-                                    const int cur_total = prior_pp_done + ctotal + rem_after;
-                                    emit_pp_line(cur_done, cur_total, 0);
-                                    return !control();
-                                },
-                                control)) {
-                            if (cancelled) {
-                                img_cancelled = true;
-                                break;
-                            }
+                        if (!engine.prepare_image(r.images[i], ihash, itok, &img_bf16[i], verr, control)) {
+                            if (cancelled) { prep_cancelled = true; break; }
                             std::printf("ERR %s\n", verr.c_str());
                             std::fflush(stdout);
-                            img_err = true;
+                            prep_err = true;
                             break;
                         }
-                        if (cancelled) { img_cancelled = true; break; }
-                        cur_pos += n_img;
-                        prior_pp_done += n_img;
+                        if (cancelled) { prep_cancelled = true; break; }
+                        img_owner[i] = static_cast<int>(i);
+                        img_meta[i] = PreparedImageMeta{ihash, itok};
+                        path_to_owner[r.images[i]] = static_cast<int>(i);
                     }
-                }
-                if (img_cancelled) {
-                    finish_img_cancel();
-                    img_inv_guard.disarm();
-                    continue;
-                }
-                if (img_err) continue;
-                gen_ids = tail_is_text ? std::move(plan.segments.back().tokens) : std::vector<int32_t>{};
-                gen_pos0 = cur_pos;
-                if (static_cast<int64_t>(gen_pos0) + static_cast<int64_t>(gen_ids.size()) + r.max_new > capacity) {
-                    std::printf("ERR the prompt with image tokens and its %d new tokens need %lld of %d context positions\n",
-                                r.max_new,
-                                static_cast<long long>(gen_pos0) + static_cast<long long>(gen_ids.size()) + r.max_new,
-                                capacity);
-                    std::fflush(stdout);
-                    continue;
-                }
-                prep_ms = req_elapsed_ms();
+                    if (prep_cancelled) {
+                        // Cancelled during image prep before any KV write: preserve prior cached KV!
+                        emit_done8(0, r.ids.size(), req_elapsed_ms(), 0.0, "cancel", 0, 0, 0);
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    if (prep_err) continue;
+
+                    const int base_pos0 = (r.pos0_override >= 0) ? r.pos0_override : 0;
+                    MultimodalPlan mm_plan;
+                    std::string mm_err;
+                    const int max_mm_tokens = capacity - base_pos0 - r.max_new;
+                    if (max_mm_tokens <= 0 ||
+                        !build_multimodal_plan(plan, img_meta, cfg.vocab_size, max_mm_tokens, mm_plan, mm_err)) {
+                        std::printf("ERR the prompt with image tokens and its %d new tokens exceed %d context positions\n",
+                                    r.max_new, capacity);
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    mm_total_tokens = mm_plan.total_tokens;
+                    reported_prompt_tokens = static_cast<size_t>(mm_total_tokens);
+                    const bool can_mm_cache = (r.pos0_override < 0 && r.cache_prompt && mm_plan.tail_is_text);
+                    if (can_mm_cache) {
+                        mm_cached = engine.match_cached_prefix(
+                            mm_plan.expanded_ids, true,
+                            [&](int m) { return clamp_multimodal_prefix_reuse(mm_plan, m); });
+                    }
+                    reported_cached_tokens = mm_cached;
+
+                    // Count remaining uses of each unique image buffer among uncached spans so buffers free promptly.
+                    std::vector<int> img_uses(n_imgs, 0);
+                    const size_t n_spans = mm_plan.spans.size();
+                    const size_t prefill_end = mm_plan.tail_is_text ? (n_spans - 1) : n_spans;
+                    for (size_t s = 0; s < prefill_end; ++s) {
+                        const MultimodalSpan& sp = mm_plan.spans[s];
+                        if (sp.kind == PatchSegmentKind::Image && sp.start_pos + sp.len > mm_cached) {
+                            const int own = img_owner[sp.image_index];
+                            if (own >= 0) ++img_uses[static_cast<size_t>(own)];
+                        }
+                    }
+                    for (size_t i = 0; i < n_imgs; ++i) {
+                        if (img_uses[i] == 0) { std::vector<uint16_t>().swap(img_bf16[i]); }
+                    }
+
+                    bool emitted_mm_resume = false;
+                    if (mm_cached > 0) {
+                        std::printf("RESUME %d\n", mm_cached);
+                        std::fflush(stdout);
+                        emitted_mm_resume = true;
+                    }
+
+                    int cur_pos = base_pos0 + mm_cached;
+                    prior_pp_done = mm_cached;
+                    bool img_cancelled = false;
+                    for (size_t s = 0; s < prefill_end; ++s) {
+                        const MultimodalSpan& sp = mm_plan.spans[s];
+                        const int sp_end = sp.start_pos + sp.len;
+                        if (sp_end <= mm_cached) continue;
+                        if (control()) { img_cancelled = true; break; }
+                        if (sp.kind == PatchSegmentKind::TextTokens) {
+                            const PatchSegment& seg = plan.segments[sp.segment_index];
+                            const int skip = std::max(0, mm_cached - sp.start_pos);
+                            const int seg_n = sp.len - skip;
+                            if (seg_n <= 0) continue;
+                            img_inv_guard.arm();
+                            engine.prefill_tokens(seg.tokens.data() + skip, seg_n, cur_pos,
+                                [&](int cdone, int /*ctotal*/) -> bool {
+                                    if (control()) return false;
+                                    emit_pp_line(prior_pp_done + cdone, mm_total_tokens, mm_cached);
+                                    return !control();
+                                });
+                            if (cancelled) { img_cancelled = true; break; }
+                            cur_pos += seg_n;
+                            prior_pp_done += seg_n;
+                        } else {
+                            const int own = img_owner[sp.image_index];
+                            std::vector<float> emb = unpack_bf16_to_f32(img_bf16[static_cast<size_t>(own)]);
+                            if (own >= 0 && --img_uses[static_cast<size_t>(own)] <= 0) {
+                                std::vector<uint16_t>().swap(img_bf16[static_cast<size_t>(own)]);
+                            }
+                            img_inv_guard.arm();
+                            engine.ingest_embeddings(emb.data(), sp.len, cur_pos,
+                                [&](int cdone, int /*ctotal*/) -> bool {
+                                    if (control()) return false;
+                                    emit_pp_line(prior_pp_done + cdone, mm_total_tokens, mm_cached);
+                                    return !control();
+                                });
+                            if (cancelled) { img_cancelled = true; break; }
+                            cur_pos += sp.len;
+                            prior_pp_done += sp.len;
+                        }
+                    }
+                    if (img_cancelled) {
+                        engine.invalidate_cache();
+                        emit_done8(0, reported_prompt_tokens, req_elapsed_ms(), 0.0, "cancel", 0, 0, mm_cached);
+                        std::fflush(stdout);
+                        img_inv_guard.disarm();
+                        continue;
+                    }
+                    if (mm_plan.tail_is_text) {
+                        const MultimodalSpan& tail_sp = mm_plan.spans.back();
+                        const PatchSegment& tail_seg = plan.segments[tail_sp.segment_index];
+                        const int tail_skip = std::max(0, mm_cached - tail_sp.start_pos);
+                        gen_ids.assign(tail_seg.tokens.begin() + tail_skip, tail_seg.tokens.end());
+                        gen_pos0 = cur_pos;
+                    } else {
+                        gen_ids.clear();
+                        gen_pos0 = cur_pos;
+                    }
+                    if (r.pos0_override < 0 && mm_plan.tail_is_text) {
+                        mm_expanded_ids = std::move(mm_plan.expanded_ids);
+                        cache_prefix_ptr = &mm_expanded_ids;
+                    }
+                    prep_ms = req_elapsed_ms();
+                    (void)emitted_mm_resume;
+#else
+                    int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
+                    bool img_err = false;
+                    bool img_cancelled = false;
+                    const size_t n_segs = plan.segments.size();
+                    std::vector<int> rem_after_seg(n_segs, 1);
+                    int running_rem = 0;
+                    for (size_t s = n_segs; s > 0; --s) {
+                        rem_after_seg[s - 1] = std::max(1, running_rem);
+                        if (plan.segments[s - 1].kind == PatchSegmentKind::TextTokens) {
+                            running_rem += static_cast<int>(plan.segments[s - 1].tokens.size());
+                        }
+                    }
+                    const bool tail_is_text = (n_segs > 0 && plan.segments.back().kind == PatchSegmentKind::TextTokens);
+                    const size_t prefill_end = tail_is_text ? (n_segs - 1) : n_segs;
+                    for (size_t s = 0; s < prefill_end; ++s) {
+                        const PatchSegment& seg = plan.segments[s];
+                        if (control()) { img_cancelled = true; break; }
+                        if (seg.kind == PatchSegmentKind::TextTokens) {
+                            const int seg_n = static_cast<int>(seg.tokens.size());
+                            if (seg_n <= 0) continue;
+                            const int rem_after = rem_after_seg[s];
+                            img_inv_guard.arm();
+                            engine.prefill_tokens(seg.tokens.data(), seg_n, cur_pos,
+                                [&](int cdone, int /*ctotal*/) -> bool {
+                                    if (control()) return false;
+                                    const int cur_done = prior_pp_done + cdone;
+                                    const int cur_total = prior_pp_done + seg_n + rem_after;
+                                    emit_pp_line(cur_done, cur_total, 0);
+                                    return !control();
+                                });
+                            if (cancelled) { img_cancelled = true; break; }
+                            cur_pos += seg_n;
+                            prior_pp_done += seg_n;
+                        } else {
+                            int n_img = 0;
+                            std::string verr;
+                            const int rem_after = rem_after_seg[s];
+                            img_inv_guard.arm();
+                            if (!engine.encode_and_ingest_image(
+                                    r.images[seg.image_index], cur_pos, n_img, verr,
+                                    [&](int cdone, int ctotal) -> bool {
+                                        if (control()) return false;
+                                        const int cur_done = prior_pp_done + cdone;
+                                        const int cur_total = prior_pp_done + ctotal + rem_after;
+                                        emit_pp_line(cur_done, cur_total, 0);
+                                        return !control();
+                                    },
+                                    control)) {
+                                if (cancelled) {
+                                    img_cancelled = true;
+                                    break;
+                                }
+                                std::printf("ERR %s\n", verr.c_str());
+                                std::fflush(stdout);
+                                img_err = true;
+                                break;
+                            }
+                            if (cancelled) { img_cancelled = true; break; }
+                            cur_pos += n_img;
+                            prior_pp_done += n_img;
+                        }
+                    }
+                    if (img_cancelled) {
+                        finish_img_cancel();
+                        img_inv_guard.disarm();
+                        continue;
+                    }
+                    if (img_err) continue;
+                    gen_ids = tail_is_text ? std::move(plan.segments.back().tokens) : std::vector<int32_t>{};
+                    gen_pos0 = cur_pos;
+                    if (static_cast<int64_t>(gen_pos0) + static_cast<int64_t>(gen_ids.size()) + r.max_new > capacity) {
+                        std::printf("ERR the prompt with image tokens and its %d new tokens need %lld of %d context positions\n",
+                                    r.max_new,
+                                    static_cast<long long>(gen_pos0) + static_cast<long long>(gen_ids.size()) + r.max_new,
+                                    capacity);
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    prep_ms = req_elapsed_ms();
 #endif
+                }
             }
             bool emitted_resume = (reported_cached_tokens > 0);
             auto on_delta_cb = [&](const std::vector<int32_t>& delta) -> bool {
@@ -988,6 +1088,20 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 emit_pp_line(prior_pp_done + done, pp_total, eff_cached);
                 return !control();
             };
+#ifdef STRATA_GLIMMER_CUDA_CHECKPOINTS
+            if (r.semantic_cache && ri.semantic_checkpoints && r.cache_prompt && gen_pos0 < 0 &&
+                (r.images.empty() || semantic_vision)) {
+                if (semantic_vision) img_inv_guard.arm();
+                engine.generate_semantic(gen_ids, r.max_new, to_sample_options(r.smp), true, stats,
+                    on_delta_cb, gen_pos0, on_prefill_cb, pen_prompt_ptr,
+                    semantic_vision ? &vision_marks : &r.checkpoint_marks, checkpoint_poll,
+                    semantic_vision ? &pictures : nullptr);
+            } else
+#endif
+            {
+                if (r.semantic_cache && r.cache_prompt) {
+                    std::fprintf(stderr, "[glimmer] semantic checkpoint bypassed: unsupported backend, slots, image or explicit pos0\n");
+                }
 #if !defined(STRATA_GLIMMER_SYCL)
             if (cache_prefix_ptr != nullptr) {
                 engine.generate_with_prefix_cache(
@@ -1006,6 +1120,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 r.images.empty() && r.cache_prompt, stats, on_delta_cb, gen_pos0,
                 on_prefill_cb, pen_prompt_ptr);
 #endif
+            }
 
             if (!cancelled) img_inv_guard.disarm();
 
@@ -1521,7 +1636,7 @@ bool parse_vision_mode(const std::string& v, VisionDeviceMode& out) {
 void print_usage() {
     std::cerr << "Usage:\n"
               << "  strata-glimmer --version\n"
-              << "  strata-glimmer --info MODEL.gguf [--kv]\n"
+              << "  strata-glimmer --info MODEL.gguf [--kv] [--lora FILE] [--mmproj FILE]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
               << "                 [--gpus 1|2] [--capacity|--ctx N] [--split-layer N]\n"
@@ -1532,6 +1647,8 @@ void print_usage() {
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
               << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
+              << "                 [--lora FILE] [--lora-scaled FILE:SCALE] [--lora-scale SCALE] (CUDA, startup)\n"
+              << "                 [--muse-checkpoint-dir DIR] [--muse-checkpoint-mib N] [--muse-checkpoint-count N] (CUDA solo text/vision)\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1579,6 +1696,26 @@ int main(int argc, char** argv) {
                 opts.target_gguf = argv[++i];
             } else if (a == "--draft" && i + 1 < argc) {
                 opts.draft_gguf = argv[++i];
+            } else if (a == "--lora" || a == "--lora-scaled" || a == "--lora-scale") {
+                if (i + 1 >= argc) { std::cerr << a << " requires a value\n"; return 2; }
+                std::string v=argv[++i];
+                float scale=1.0f;
+                if (a=="--lora-scale") {
+                    if (opts.lora_files.empty() || !parse_strict_float(v,scale)) {
+                        std::cerr << "--lora-scale requires a preceding adapter and finite scale\n"; return 2;
+                    }
+                    opts.lora_files.back().second=scale;
+                } else if (a=="--lora") {
+                    if (v.empty()) { std::cerr << "--lora requires a path\n"; return 2; }
+                    opts.lora_files.emplace_back(v,scale);
+                } else {
+                    const auto colon=v.rfind(':'); // preserve Windows drive letter
+                    if (colon==std::string::npos || colon==0 ||
+                        !parse_strict_float(v.substr(colon+1),scale)) {
+                        std::cerr << "--lora-scaled requires FILE:SCALE\n"; return 2;
+                    }
+                    opts.lora_files.emplace_back(v.substr(0,colon),scale);
+                }
             } else if (a == "--mmproj" && i + 1 < argc) {
                 opts.mmproj_path = argv[++i];
             } else if (a == "--mmproj-ram" && i + 1 < argc) {
@@ -1598,6 +1735,21 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
+            } else if (a == "--muse-checkpoint-dir" && i + 1 < argc) {
+                opts.checkpoint_dir = argv[++i];
+            } else if (a == "--muse-checkpoint-mib" && i + 1 < argc) {
+                uint64_t n = 0;
+                if (!parse_strict_u64(argv[++i], n) || n > (uint64_t{1} << 22)) {
+                    std::cerr << "--muse-checkpoint-mib must be an integer in 0..4194304\n";
+                    return 2;
+                }
+                opts.checkpoint_bytes = n << 20;
+            } else if (a == "--muse-checkpoint-count" && i + 1 < argc) {
+                if (!parse_strict_int(argv[++i], opts.checkpoint_count) ||
+                    opts.checkpoint_count < 0 || opts.checkpoint_count > 1024) {
+                    std::cerr << "--muse-checkpoint-count must be an integer in 0..1024\n";
+                    return 2;
+                }
             } else if (a == "--gpus" && i + 1 < argc) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {
@@ -1729,7 +1881,7 @@ int main(int argc, char** argv) {
                 std::cerr << "--info requires a model.gguf path\n";
                 return 2;
             }
-            return print_model_info(info_path, info_kv);
+            return print_model_info(info_path, info_kv, opts);
         }
 
         for (const auto& ua : unknown_args) {
@@ -1753,6 +1905,15 @@ int main(int argc, char** argv) {
             }
         }
 
+#ifndef STRATA_GLIMMER_CUDA_CHECKPOINTS
+        if (!opts.lora_files.empty()) {
+            std::cerr << "Muse LoRA requires native CUDA\n";
+            return 2;
+        }
+        if (!opts.checkpoint_dir.empty()) {
+            std::fprintf(stderr, "[glimmer] semantic checkpoints need the native CUDA backend; disabled\n");
+        }
+#endif
         GlimmerEngine engine(opts);
         for (int d = 0; d < opts.gpus; ++d) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",

@@ -1748,7 +1748,7 @@ class StrataEngine:
     @staticmethod
     def sampling_keys(sampling: dict, *, hy4: bool = False, inkling: bool = False, ling32: bool = False, split: bool = False, nemochonk: bool = False, muse: bool = False) -> str:
         if muse:
-            keys = ""
+            keys = " cache_prompt=0" if sampling.get("cache_prompt") is False else ""
             t = sampling.get("temperature")
             if isinstance(t, (int, float)) and float(t) > 0.0:
                 keys += f" temperature={float(t)!r}"
@@ -3541,6 +3541,16 @@ class StrataEngine:
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), nemochonk=getattr(self, 'nemochonk_engine', False), muse=getattr(self, 'muse_engine', False), split=getattr(self, 'split_engine', False))}"
+        # Bind marks only to the exact prepared token sequence, never a
+        # retry/reasoning pass or an arbitrary request property.
+        plan = getattr(cancel, "_muse_checkpoint_plan", None)
+        pictures = tuple((sampling or {}).get("strata_hy4_images") or ())
+        if (plan is not None and plan[0] is ids and not prefill_only and not embeddings
+                and muse_kind.semantic_capable(self) and (sampling or {}).get("cache_prompt") is not False
+                and pictures == (plan[2] if len(plan) == 3 else ())
+                and (not pictures or muse_kind.semantic_vision_capable(self))):
+            head += " mck=" + (",".join(map(str, plan[1])) if plan[1] else "read")
+            cancel._muse_checkpoint_plan = None
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -3630,6 +3640,10 @@ class StrataEngine:
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
+                elif line == "CKPTIO" and muse_kind.semantic_capable(self):
+                    if cancel.is_set():
+                        return
+                    yield None                            # disk transfer is alive; no fake tokens or progress
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
                         read_to = self.reused = int(line.split()[1])
@@ -5925,6 +5939,8 @@ class Service:
                                     "type": "invalid_request_error" if code < 500 else "server_error"}}
         if self.model_arch == "hy4-flash":
             return error(501, "hy4-flash does not support session files")
+        if self.model_arch == "muse-glimmer" or getattr(self, "muse", False):
+            return error(501, "Muse uses automatic semantic checkpoints, not manual slot session files")
         if not self.slot_save_path or not hasattr(self.engine, "session_file"):
             return error(501, "slot save/restore is disabled (start the server with --slot-save-path DIR)")
         if getattr(self.engine, "batch", 0):
@@ -7511,6 +7527,17 @@ class Service:
                 n = req["strata_prefix"].get("tokens", 0)
                 n = (n // chunk) * chunk if chunk > 0 else 0
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
+        if cancel is not None and getattr(self, "muse", False):
+            cancel._muse_checkpoint_plan = None
+            pictures = tuple(getattr(self.embeddings, "hy4", None) or ())
+            native_vision = bool(pictures and muse_kind.semantic_vision_capable(self.engine))
+            if (not gguf_images and (not had_images or native_vision) and len(ids) > 1
+                    and muse_kind.semantic_capable(self.engine) and (req or {}).get("cache_prompt") is not False):
+                marks = (() if (req or {}).get("strata_checkpoint") is False else
+                         muse_kind.semantic_marks(self, messages, tools, kwargs, ids))
+                # Depths here are in wire/template tokens. The native engine
+                # remaps them after projecting and inserting its image rows.
+                cancel._muse_checkpoint_plan = (ids, marks, pictures) if native_vision else (ids, marks)
         if self.inkling:                       # the thinking level decides (a forced call skips the thinking)
             word, level = inkling_dialect.effort_of(kwargs)
             if isinstance(req, dict):
@@ -7521,7 +7548,7 @@ class Service:
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
-    def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False) -> dict:
+    def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False, *, exact=False) -> dict:
         """R1: `"strata_prefix"` marks the start of the prompt as a shared read-only prefix: a long document that many
         short questions follow.  Three ways to say where it ends: `{"messages": K}` (the first K messages), `{"message":
         I, "chars": N}` (the first N characters of message I's text: a document and its question in one message) or
@@ -7594,6 +7621,8 @@ class Service:
             if head is None:
                 return {}
             n = lcp(head, ids)
+            if exact and n != len(head):  # a genuine semantic boundary, not a template's divergent suffix
+                return {}
         else:
             i, chars = spec["message"], spec["chars"]
             text = messages[i].get("content") if 0 <= i < len(messages) else None

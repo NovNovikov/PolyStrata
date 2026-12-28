@@ -1234,9 +1234,7 @@ struct GlimmerVision::Impl {
             if (required) throw std::runtime_error("mmproj missing tensor: " + name);
             return RawTensor{};
         }
-        if (!reader.tensor_in_bounds(*ti, sidx)) {
-            throw std::runtime_error("mmproj tensor out of bounds: " + name);
-        }
+        reader.shard(sidx).checked_payload_bytes(*ti, "mmproj tensor out of bounds: ");
         RawTensor r;
         r.qtype = ti->qtype;
         constexpr uint64_t kMaxInt = static_cast<uint64_t>(std::numeric_limits<int>::max());
@@ -1390,6 +1388,27 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
     merge_size_ = impl_->merge_size;
     loaded_ = true;
     return true;
+}
+
+std::string GlimmerVision::file_identity() const {
+    return loaded_ ? impl_->reader.file_identity() : std::string{};
+}
+
+bool GlimmerVision::encode_image_bytes(const std::vector<uint8_t>& bytes, VisionImageResult& out,
+                                       std::string& err, const std::function<bool()>& should_cancel) const {
+    if (bytes.empty() || bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        err = "invalid image byte length";
+        return false;
+    }
+    // Validate the same buffer that will be decoded; never hash one open
+    // of a mutable path and generate the KV from another open.
+    int w = 0, h = 0, channels = 0;
+    if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels)
+        || w <= 0 || h <= 0 || w > 8192 || h > 8192 || int64_t(w) * h > 16000000) {
+        err = "invalid image or image dimensions exceed the Muse limits";
+        return false;
+    }
+    return encode_image_bytes_traced(bytes.data(), bytes.size(), out, nullptr, err, should_cancel);
 }
 
 bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err,

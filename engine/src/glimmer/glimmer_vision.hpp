@@ -132,6 +132,10 @@ public:
     int image_size() const { return image_size_; }
     int patch_size() const { return patch_size_; }
     int merge_size() const { return merge_size_; }
+    std::string file_identity() const;
+
+    bool encode_image_bytes(const std::vector<uint8_t>& bytes, VisionImageResult& out,
+                            std::string& err, const std::function<bool()>& should_cancel) const;
 
     // Encode an in-memory PNG/JPEG/BMP byte buffer into [n_tokens, proj_dim] float32 embeddings.
     bool encode_image_bytes(const uint8_t* bytes, size_t n_bytes, VisionImageResult& out, std::string& err,

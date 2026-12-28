@@ -15,6 +15,11 @@
 #include "glimmer_attn70.cuh"
 #include "glimmer_bitplane_head.cuh"
 #include "glimmer_cond_loop.cuh"
+#ifndef GLIMMER_VERSION
+#define GLIMMER_VERSION "local"
+#endif
+#include "glimmer_checkpoint.hpp"
+#include "glimmer_lora.hpp"
 #include "glimmer_cpu_ffn.hpp"
 #include "glimmer_cpu_selector.hpp"
 #include "glimmer_dp4a_pp.cuh"
@@ -31,6 +36,7 @@
 #include "glimmer_planner.hpp"
 #include "glimmer_prefill70.cuh"
 #include "glimmer_protocol.hpp"
+#include "glimmer_projection_cache.hpp"
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
@@ -65,6 +71,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -706,6 +713,47 @@ inline void launch_gather_embed_any_f32(
     } else {
         kernels::launch_gather_embed_f32(emb_table, emb_qtype, d_tok_ids, out_f32, T, n_embd, vocab_size, stream, rms_norm, rms_eps);
     }
+}
+
+// Add a row-selected LoRA delta to a raw token embedding, then normalize
+// the adapted vector when requested. One block per token keeps the factor
+// row resident in shared memory and integrates the RMS reduction in-place.
+static __global__ void k_embed_lora(float* rows, const int32_t* ids,
+                                    const float* a, const float* b, int H, int V,
+                                    int rank, bool normalize, float eps) {
+    constexpr int threads = 256;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int token = ids[blockIdx.x];
+    if (token < 0 || token >= V) return; // inactive padded batch lane
+    float* row = rows + size_t(blockIdx.x)*H;
+    const float* token_a = a + size_t(token)*rank;
+    __shared__ float av[strata::kernels::kLoraMaxRank];
+    __shared__ float sums[threads/32];
+    for (int k = tid; k < rank; k += threads) av[k] = token_a[k];
+    __syncthreads();
+    float sq = 0.0f;
+    for (int h = tid; h < H; h += threads) {
+        const float* bv = b + size_t(h)*rank;
+        float delta = 0.0f;
+        for (int k = 0; k < rank; ++k) delta = fmaf(bv[k],av[k],delta);
+        const float x = row[h] + delta;
+        row[h] = x;
+        if (normalize) sq = fmaf(x,x,sq);
+    }
+    if (!normalize) return;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu,sq,off);
+    if (lane == 0) sums[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float total = lane < threads/32 ? sums[lane] : 0.0f;
+        for (int off = threads/64; off > 0; off >>= 1)
+            total += __shfl_xor_sync(0xffffffffu,total,off);
+        __syncwarp();
+        if (lane == 0) sums[0] = rsqrtf(total/float(H)+eps);
+    }
+    __syncthreads();
+    const float inv = sums[0];
+    for (int h = tid; h < H; h += threads) row[h] *= inv;
 }
 
 // ---- Per-Device RAII cuBLASLt FP8 Strided GEMM Cache ----
@@ -1540,12 +1588,156 @@ struct GlimmerEngine::Impl {
 
     // Solo prompt prefix cache state
     std::vector<int32_t> cached_prompt;
+    std::vector<checkpoint::ImageSpan> cached_images;
     bool kv_corrupted = false;
     int kv_valid_end = 0;
     int cur_pos0 = 0;
     int64_t target_swa_oldest = 0;
     int64_t draft_kv_oldest = 0;
     int64_t draft_kv_valid_from = 0;
+
+    std::filesystem::path checkpoint_dir;
+    std::string checkpoint_identity;
+    std::string checkpoint_projector_identity;
+    std::string checkpoint_projection_context;
+    checkpoint::ProjectionCache checkpoint_projections;
+    checkpoint::SnapshotTip checkpoint_diagnostic_tip;
+    std::string lora_identity;
+    uint64_t lora_bytes = 0; // donor projection tables, excluding workspace allocations
+    muse_lora::Embedding embedding_lora;
+    float* d_embedding_lora_a = nullptr;
+    float* d_embedding_lora_b = nullptr;
+    // The CUDA donor holds tables globally. An exclusive, exception-safe
+    // lease prevents two live adapted engines sharing those tables, and
+    // releases them on explicit teardown or a failed engine constructor.
+    struct LoraLease {
+        muse_lora::AtomicOwner owner;
+        bool active = false;
+        void acquire(const std::vector<strata::kernels::LoraLayerHost>& layers) {
+            if (!owner.acquire())
+                throw std::runtime_error("Muse supports one live nonzero LoRA engine per process");
+            std::string err;
+            if (!strata::kernels::lora_upload(layers,err)) {
+                owner.release();
+                throw std::runtime_error("Muse LoRA: "+err);
+            }
+            active=true;
+        }
+        ~LoraLease() { if(active) strata::kernels::lora_unload(); }
+    } lora_lease;
+    uint64_t checkpoint_bytes = 0;
+    int checkpoint_count = 0;
+
+    struct KvFileSpan {
+        uint8_t* device;
+        uint8_t* host;  // CUDA mapped-host layers use their CPU mapping
+        size_t bytes;
+        int dev;
+    };
+
+    // The global layers need the complete prefix. Local layers and the
+    // drafter need only initialized rows reachable from this exact depth.
+    int checkpoint_swa_begin(int depth) const {
+        return target_swa_ring_cap > 0 ? std::max(0, depth + 1 - target_sw_win) : 0;
+    }
+    int checkpoint_draft_begin(int depth) const {
+        return draft_sw_win > 0 ? std::max(0, depth + 1 - draft_sw_win) : 0;
+    }
+    bool checkpoint_can_capture(int depth) const {
+        return checkpoint_swa_begin(depth) >= target_swa_oldest &&
+            (!model.df_cfg.enabled || checkpoint_draft_begin(depth) >=
+                std::max(draft_kv_oldest, draft_kv_valid_from));
+    }
+
+    std::vector<KvFileSpan> checkpoint_spans(int depth) {
+        const auto& cfg = model.cfg;
+        std::vector<KvFileSpan> spans;
+        spans.reserve(static_cast<size_t>(cfg.n_layers + model.df_cfg.n_layers) * 4);
+        const auto append = [&](void* base, int dev, int begin, int ring, size_t row) {
+            if (!base) throw std::logic_error("Muse checkpoint: unallocated KV plane");
+            void* host = nullptr;
+            for (const auto& buf : ws[dev].host_kv_bufs) {
+                if (buf->dev_ptr == base) { host = buf->host_ptr; break; }
+            }
+            for (const auto r : checkpoint::ring_ranges(begin, depth, ring)) {
+                if (r.rows == 0) continue;
+                const auto offset = static_cast<size_t>(r.physical) * row;
+                spans.push_back({static_cast<uint8_t*>(base) + offset,
+                    host ? static_cast<uint8_t*>(host) + offset : nullptr,
+                    static_cast<size_t>(r.rows) * row, dev});
+            }
+        };
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const bool local = cfg.sw_pattern[l] != 0;
+            const auto mode = local ? swa_kv_mode : global_kv_mode;
+            const auto row = kv_row_bytes_for_mode(mode, cfg.n_kv, cfg.head_dim);
+            const int dev = model.layers[l].device;
+            auto& w = ws[dev];
+            const int begin = local ? checkpoint_swa_begin(depth) : 0;
+            const int ring = local ? target_swa_ring_cap : 0;
+            const bool half = mode == KvMode::Fp16;
+            append(half ? static_cast<void*>(w.cache_k[l]) : static_cast<void*>(w.cache_k8[l]),
+                   dev, begin, ring, row);
+            append(half ? static_cast<void*>(w.cache_v[l]) : static_cast<void*>(w.cache_v8[l]),
+                   dev, begin, ring, row);
+        }
+        if (model.df_cfg.enabled) {
+            const auto& df = model.df_cfg;
+            const auto row = static_cast<size_t>(df.n_kv) * df.head_dim * sizeof(__half);
+            const int dev = model.draft_device;
+            auto& w = ws[dev];
+            for (int l = 0; l < df.n_layers; ++l) {
+                append(w.df_cache_k[l], dev, checkpoint_draft_begin(depth), draft_kv_ring_cap, row);
+                append(w.df_cache_v[l], dev, checkpoint_draft_begin(depth), draft_kv_ring_cap, row);
+            }
+        }
+        return spans;
+    }
+
+    static uint64_t checkpoint_payload(const std::vector<KvFileSpan>& spans) {
+        uint64_t bytes = 0;
+        for (const auto& span : spans) bytes += span.bytes;
+        return bytes;
+    }
+
+    void sync_checkpoint_streams() {
+        for (int dev = 0; dev < model.num_gpus; ++dev) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[dev].stream));
+        }
+    }
+
+    // Disk I/O is bounded to 4 MiB chunks; never duplicate the full session
+    // in host RAM. Transfers are finished before reusing the staging buffer.
+    checkpoint::Transfer checkpoint_transfer(const std::vector<KvFileSpan>& spans, bool upload) {
+        return [this, &spans, upload, index = size_t{0}, cursor = size_t{0}, total = uint64_t{0}]
+               (uint64_t at, uint8_t* ptr, size_t count) mutable {
+            if (at != total) return false;
+            while (count && index < spans.size()) {
+                const auto& span = spans[index];
+                const size_t n = std::min(count, span.bytes - cursor);
+                if (span.host) {
+                    if (upload) std::memcpy(span.host + cursor, ptr, n);
+                    else std::memcpy(ptr, span.host + cursor, n);
+                } else {
+                    auto& w = ws[span.dev];
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(span.dev));
+                    if (upload) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(span.device + cursor, ptr, n, cudaMemcpyHostToDevice, w.stream));
+                    } else {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ptr, span.device + cursor, n, cudaMemcpyDeviceToHost, w.stream));
+                    }
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                }
+                count -= n;
+                ptr += n;
+                total += n;
+                cursor += n;
+                if (cursor == span.bytes) { ++index; cursor = 0; }
+            }
+            return count == 0;
+        };
+    }
 
     // Dual-GPU synchronization & staging
     PinnedBuf<float> h_stage_res;
@@ -1603,6 +1795,7 @@ struct GlimmerEngine::Impl {
 
     void invalidate_cache() {
         cached_prompt.clear();
+        cached_images.clear();
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
@@ -1622,18 +1815,39 @@ struct GlimmerEngine::Impl {
         return d_emb_table != nullptr && embed_qtype_gpu_supported(model.tok_embd.qtype, model.cfg.n_embd);
     }
 
+    void gather_embed_cpu(const int32_t* ids, int T, float* rows, bool rms_norm = true) const {
+        const int H = model.cfg.n_embd;
+        model.dequant_embeddings_to_f32(ids,T,rows,rms_norm && !embedding_lora.rank);
+        if (!embedding_lora.rank) return;
+        for (int t = 0; t < T; ++t) {
+            float* row = rows + size_t(t)*H;
+            embedding_lora.add_row(ids[t],row);
+            if (rms_norm) {
+                double sum = 0;
+                for (int h = 0; h < H; ++h) sum += double(row[h])*row[h];
+                const float inv = 1.0f/std::sqrt(float(sum/H)+model.cfg.rms_eps);
+                for (int h = 0; h < H; ++h) row[h] *= inv;
+            }
+        }
+    }
+
     void gather_embed_gpu(DeviceWorkspace& w, const int32_t* d_ids, float* out_f32,
                           int T, bool rms_norm) const {
         const int qt = model.tok_embd.qtype;
         const int H = model.cfg.n_embd;
         const int V = model.cfg.vocab_size;
+        const bool base_norm = rms_norm && !embedding_lora.rank;
         if (qt == 12 && ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor)) {
             ada_sm89::launch_ada_gather_embed_q4k(
-                d_emb_table, d_ids, out_f32, T, H, V, rms_norm, model.cfg.rms_eps, w.stream);
-            return;
+                d_emb_table, d_ids, out_f32, T, H, V, base_norm, model.cfg.rms_eps, w.stream);
+        } else {
+            launch_gather_embed_any_f32(
+                d_emb_table, qt, d_ids, out_f32, T, H, V, w.stream, base_norm, model.cfg.rms_eps);
         }
-        launch_gather_embed_any_f32(
-            d_emb_table, qt, d_ids, out_f32, T, H, V, w.stream, rms_norm, model.cfg.rms_eps);
+        if (embedding_lora.rank)
+            k_embed_lora<<<static_cast<unsigned>(T),256,0,w.stream>>>(
+                out_f32,d_ids,d_embedding_lora_a,d_embedding_lora_b,H,V,
+                embedding_lora.rank,rms_norm,model.cfg.rms_eps);
     }
 
     bool will_use_nvfp4_lt(const DeviceWorkspace& w, const GpuMatrix& mat, int T,
@@ -1830,6 +2044,8 @@ struct GlimmerEngine::Impl {
         if (opts.gpus != 1 && opts.gpus != 2) {
             throw std::runtime_error("strata-glimmer supports --gpus 1 or 2");
         }
+        if (!opts.lora_files.empty() && (opts.gpus != 1 || !opts.kv_spill_dir.empty()))
+            throw std::runtime_error("Muse LoRA requires --gpus 1 and no legacy --kv-spill-dir (use semantic checkpoints instead)");
         if (parallel_slots > 1 && opts.gpus > 1) {
             throw std::runtime_error("Multi-request continuous batching (--parallel > 1) requires --gpus 1");
         }
@@ -1925,6 +2141,16 @@ struct GlimmerEngine::Impl {
 
         bool selector_bf16_ok = false;
         prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
+        muse_lora::Adapter adapter;
+        if (!opts.lora_files.empty()) {
+            adapter = muse_lora::load(GgufReader::open(opts.target_gguf,false),opts.lora_files);
+            preq.allow_bitplane_head = !adapter.covers(adapter.layers.size()-1);
+            // Reserve tables and a bounded 512-token scratch tile before planning,
+            // not after allocating weights and KV. The donor uses <=33 split planes.
+            const uint64_t scratch = uint64_t(33)*512*adapter.rank_max*sizeof(float);
+            preq.head_and_norms_bytes += adapter.bytes + scratch;
+            preq.total_active_bytes += adapter.bytes + scratch;
+        }
         const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
         kv_resident_layers = std::clamp(plan.kv_resident_layers, 0, kGlimmerGlobalLayers);
 
@@ -1995,6 +2221,8 @@ struct GlimmerEngine::Impl {
 
         // Host-RAM DFlash-2 selector & CPU FFN load options.
         GlimmerLoadOptions load_opts{};
+        load_opts.keep_file_identity = !opts.checkpoint_dir.empty() && opts.gpus >= 1 &&
+            opts.parallel_slots == 1 && opts.checkpoint_bytes > 0 && opts.checkpoint_count > 0;
         if (opts.host_selector == 1) {
             load_opts.host_selector = selector_bf16_ok;
         } else if (opts.host_selector == 0) {
@@ -2011,6 +2239,22 @@ struct GlimmerEngine::Impl {
             }
         }
 
+        for (int l=0; l<kGlimmerLayers; ++l)
+            if (adapter.ffn(l) && load_opts.cpu_ffn_groups[l] > 0)
+                throw std::runtime_error("Muse LoRA FFN targets require GPU-resident FFN on layer "+std::to_string(l)+
+                                         "; lower context or choose --cpu-ffn 0 if VRAM permits");
+        if (adapter.sites > (adapter.embedding.rank ? 1 : 0)) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            lora_lease.acquire(adapter.layers);
+            lora_bytes = strata::kernels::lora_device_bytes(adapter.layers);
+        }
+        lora_identity = std::move(adapter.identity);
+        rt_info.lora_files = adapter.count;
+        if (adapter.count)
+            std::fprintf(stderr,"[glimmer] loaded %d GGUF LoRA adapter(s), %d nonzero sites, %.1f MiB GPU tables\n",
+                         adapter.count,adapter.sites,double(lora_bytes+adapter.embedding.bytes())/(1024.0*1024.0));
+        embedding_lora = std::move(adapter.embedding);
+        adapter.layers.clear();
         const int split_override = (opts.split_layer > 0)
                                        ? opts.split_layer
                                        : ((opts.gpus == 2) ? plan.split_layer : 0);
@@ -2292,6 +2536,14 @@ struct GlimmerEngine::Impl {
             auto& w = ws[d];
             w.dev = d;
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            if (d == 0 && embedding_lora.rank) {
+                d_embedding_lora_a = w.alloc<float>(embedding_lora.a.size());
+                d_embedding_lora_b = w.alloc<float>(embedding_lora.b.size());
+                GLIMMER_CUDA_CHECK(cudaMemcpy(d_embedding_lora_a,embedding_lora.a.data(),
+                    embedding_lora.a.size()*sizeof(float),cudaMemcpyHostToDevice));
+                GLIMMER_CUDA_CHECK(cudaMemcpy(d_embedding_lora_b,embedding_lora.b.data(),
+                    embedding_lora.b.size()*sizeof(float),cudaMemcpyHostToDevice));
+            }
             cudaDeviceProp prop{};
             GLIMMER_CUDA_CHECK(cudaGetDeviceProperties(&prop, d));
             w.sm_major = prop.major;
@@ -2588,7 +2840,7 @@ struct GlimmerEngine::Impl {
                 size_t free_b = 0, total_b = 0;
                 GLIMMER_CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
                 if (vram_cap_override_bytes > 0) {
-                    const uint64_t used_so_far = model.vram_bytes[d] + w.alloc_bytes;
+                    const uint64_t used_so_far = model.vram_bytes[d] + w.alloc_bytes + lora_bytes;
                     const uint64_t sim_free = (vram_cap_override_bytes > used_so_far)
                                                   ? (vram_cap_override_bytes - used_so_far)
                                                   : 0ull;
@@ -2600,7 +2852,7 @@ struct GlimmerEngine::Impl {
                 uint64_t reserve_b = std::min<uint64_t>(
                     plan.vram_safety_reserve_bytes,
                     (free_b > 256ull * kMiB) ? (free_b - 256ull * kMiB) : 0ull);
-                if (plan.enable_bitplane_head &&
+                if (plan.enable_bitplane_head && !lora_covers(muse_lora::head(cfg.n_layers)) &&
                     model.output_weight.d_ptr != nullptr &&
                     bphead::available(w.sm_major, w.sm_minor) &&
                     bphead::supports_qtype(model.output_weight.qtype) &&
@@ -2805,7 +3057,7 @@ struct GlimmerEngine::Impl {
         if (model.df_cfg.enabled) {
             h_df_anchor.alloc(1);
             const int32_t mask_tok = model.df_cfg.mask_id;
-            model.dequant_embeddings_to_f32(&mask_tok, 1, h_emb.get(), false);
+            gather_embed_cpu(&mask_tok, 1, h_emb.get(), false);
             GLIMMER_CUDA_CHECK(cudaSetDevice(model.draft_device));
             GLIMMER_CUDA_CHECK(cudaMemcpy(ws[model.draft_device].df_mask_emb, h_emb.get(),
                                           static_cast<size_t>(H) * sizeof(float), cudaMemcpyHostToDevice));
@@ -2832,7 +3084,7 @@ struct GlimmerEngine::Impl {
         // 10b. Universal exact 2-stage bit-plane LM head (built after weights + KV + draft so headroom is exact).
         {
             const int lm_dev = model.num_gpus - 1;
-            if (plan.enable_bitplane_head &&
+            if (plan.enable_bitplane_head && !lora_covers(muse_lora::head(cfg.n_layers)) &&
                 model.output_weight.d_ptr != nullptr &&
                 !model.output_weight.packed &&
                 bphead::available(ws[lm_dev].sm_major, ws[lm_dev].sm_minor) &&
@@ -2873,7 +3125,7 @@ struct GlimmerEngine::Impl {
         rt_info.paged_batch_active = paged_batch_active;
         rt_info.host_ffn_bytes = host_ffn_bytes;
         for (int d = 0; d < model.num_gpus; ++d) {
-            rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
+            rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes + lora_bytes;
         }
         std::fprintf(stderr,
                      "[glimmer] ready: arch=%s kv_global=%s(res=%d/%d,host_mib=%.1f) kv_swa=%s ctx=%d parallel=%d chunk=%d swa_ring=%d "
@@ -2966,7 +3218,112 @@ struct GlimmerEngine::Impl {
 
         // 12b. Ada sm_89 init-time solo CUDA Graph pre-capture (zero first-request capture tax!).
         prewarm_solo_graphs_ada();
+        if (!opts.checkpoint_dir.empty()) {
+            if (load_opts.keep_file_identity && !paged_batch_active && !model.target_file_identity.empty() &&
+                (!model.df_cfg.enabled || !model.draft_file_identity.empty())) {
+                checkpoint_identity = numerical_checkpoint_identity();
+                checkpoint_dir = std::filesystem::path(std::u8string(opts.checkpoint_dir.begin(), opts.checkpoint_dir.end())) / "strata-muse-v1";
+                checkpoint_bytes = opts.checkpoint_bytes;
+                checkpoint_count = opts.checkpoint_count;
+                rt_info.semantic_checkpoints = !checkpoint_identity.empty() &&
+                    checkpoint_identity.size() <= checkpoint::kMaxIdentity;
+            }
+            if (rt_info.semantic_checkpoints) {
+                if (vision && vision->loaded()) {
+                    checkpoint::NumericalIdentity projector;
+                    const auto file = vision->file_identity();
+                    if (!file.empty()) {
+                        projector.string(file);
+                        projector.numbers(vision->proj_dim(), vision->image_size(), vision->patch_size(),
+                                          vision->merge_size(), vision->use_gpu(), vision->gpu_mode());
+                        checkpoint_projector_identity = std::move(projector.bytes);
+                        checkpoint_projection_context = checkpoint::projection_context(
+                            checkpoint_identity, checkpoint_projector_identity,
+                            std::thread::hardware_concurrency(), std::getenv("STRATA_VISION_SIMD"));
+                        checkpoint_projections = checkpoint::ProjectionCache(
+                            static_cast<uint64_t>(std::max(0, opts.image_cache_mib)) << 20);
+                        rt_info.semantic_vision_checkpoints = true;
+                    }
+                }
+                std::fprintf(stderr, "[glimmer] semantic checkpoints enabled for CUDA solo %s (%d files, %.0f MiB)\n",
+                             rt_info.semantic_vision_checkpoints ? "text+vision" : "text",
+                             checkpoint_count, static_cast<double>(checkpoint_bytes) / (1024.0 * 1024.0));
+            } else {
+                std::fprintf(stderr, "[glimmer] semantic checkpoints disabled: need CUDA solo slots, nonzero limits and identifiable GGUFs/executable/runtime\n");
+            }
+        }
         volta_table_guard.active = false;
+    }
+
+    std::string numerical_checkpoint_identity() const {
+        checkpoint::NumericalIdentity id;
+        const auto executable = checkpoint::executable_identity();
+        int driver = 0, runtime = 0;
+        if (executable.empty() || cudaDriverGetVersion(&driver) != cudaSuccess ||
+            cudaRuntimeGetVersion(&runtime) != cudaSuccess) return {};
+        id.string("strata-muse-cuda-2");
+        id.string(executable);
+        id.string(model.target_file_identity);
+        id.string(model.draft_file_identity);
+        id.string(lora_identity);
+        id.string(rt_info.arch_class);
+        id.string(rt_info.global_kv_name);
+        id.string(rt_info.swa_kv_name);
+        id.environment([](const char* name) { return std::getenv(name); });
+        // Effective numerical paths, not requested CLI/autotuning inputs.
+        id.effective_prefill(kMaxChunk, use_fast_exp2, flags.sm86_int8_prefill);
+        id.numbers(driver, runtime, cublasLtGetVersion(), max_ctx, target_sw_win,
+            target_swa_alloc_cap, target_swa_ring_cap, draft_sw_win, draft_kv_alloc_cap,
+            draft_kv_ring_cap, model.num_gpus, model.split_layer, model.draft_device,
+            model.selector_on_host, use_kv_split, kv_splits_t1,
+            kv_splits_t16, disable_tc16, use_q4k_group_repack, use_kvq_tc_split,
+            use_batch_sync_consolidate, volta_pack_q4k, volta_tiles70, volta_target_blocks,
+            volta_tiles70_warps, use_fp8_prefill, use_sm86_fast_prefill,
+            use_nvfp4_prefill, use_suffix, use_ze_spec, draft_offer_k, tc16_bm_mode,
+            enable_kv_flash_fp32, enable_sm61_dp4a, kv_resident_layers, tap_pinned,
+            elastic, use_bitplane_head, can_gpu_embed(), prof_ops, prof_rounds,
+            flags.fuse_q8_epi, flags.pf_q8tile, strata::glimmer::pdl::is_enabled(),
+            condloop::available(), cond_loop_tried, cond_loop.ready(), cpu_ffn_detect_simd(),
+            host_ffn_pool ? host_ffn_pool->num_workers() : 0);
+        // Same broad arch class can have different GPU kernels and reduction
+        // dimensions. Include the device UUID, properties and library mode.
+        for (int d = 0; d < model.num_gpus; ++d) {
+            const auto& w = ws[d];
+            cudaDeviceProp prop{};
+            int blas_version = 0;
+            cublasMath_t math_mode{};
+            if (cudaGetDeviceProperties(&prop, d) != cudaSuccess ||
+                cublasGetVersion(w.cublas, &blas_version) != CUBLAS_STATUS_SUCCESS ||
+                cublasGetMathMode(w.cublas, &math_mode) != CUBLAS_STATUS_SUCCESS) return {};
+            id.string(prop.name);
+            id.string(std::string(prop.uuid.bytes, sizeof(prop.uuid.bytes)));
+            id.numbers(w.sm_major, w.sm_minor, w.sm_count, w.is_uma, prop.totalGlobalMem,
+                blas_version, math_mode, w.tile_deq_pool_bytes, w.tile_deq_panel_bytes,
+                w.volta_prefill70_ok, w.volta_split70_ok, w.volta_tables_init, w.has_hybrid_ffn);
+        }
+        // Capture every actual target/draft matrix representation; free VRAM
+        // may change automatic lossless repack even for identical options.
+        // Values are small enums/booleans (one byte each, not raw pointers).
+        std::string layout;
+        auto matrix = [&](const GpuMatrix& m) {
+            for (const int v : {m.repack_mode, m.packed ? 1 : 0, m.tiles_kind, m.sm86_tiled_kind,
+                                m.nvfp4_prepacked ? 1 : 0, m.d_repack ? 1 : 0})
+                layout.push_back(static_cast<char>(v));
+        };
+        for (int l = 0; l < model.cfg.n_layers; ++l) {
+            const auto& w = model.layers[l];
+            layout.push_back(static_cast<char>(model.cfg.sw_pattern[l]));
+            layout.push_back(static_cast<char>(w.host_ffn.n_cpu_groups));
+            for (const auto* m : {&w.wq, &w.wk, &w.wv, &w.wkv, &w.wgate, &w.wo,
+                                  &w.wffn_gate, &w.wffn_up, &w.wffn_down}) matrix(*m);
+        }
+        for (const auto& w : model.df_layers)
+            for (const auto* m : {&w.wq, &w.wk, &w.wv, &w.wo, &w.wffn_gate, &w.wffn_up,
+                                  &w.wffn_down, &w.attn_conv_proj, &w.ffn_conv_proj}) matrix(*m);
+        for (const auto* m : {&model.output_weight, &model.output_weight_draft, &model.df_fc,
+                              &model.df_sel_hidden, &model.df_sel_pred, &model.df_sel_succ}) matrix(*m);
+        id.string(layout);
+        return std::move(id.bytes);
     }
 
     ~Impl() {
@@ -3310,7 +3667,7 @@ struct GlimmerEngine::Impl {
         }
         repacked_entries.clear();
         for (int d = 0; d < model.num_gpus; ++d) {
-            rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
+            rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes + lora_bytes;
         }
         cudaSetDevice(0);
     }
@@ -3339,7 +3696,14 @@ struct GlimmerEngine::Impl {
             repacked_entries.erase(repacked_entries.begin() + i);
         }
         if (evicted > 0) {
-            rt_info.vram_bytes[dev] = model.vram_bytes[dev] + ws[dev].alloc_bytes;
+            // A live prefix may mix pre/post-eviction arithmetic. Do not
+            // publish or import persistent snapshots under either identity
+            // after this dynamic path change. Ordinary live reuse is unchanged.
+            if (rt_info.semantic_checkpoints) {
+                rt_info.semantic_checkpoints = false;
+                std::fprintf(stderr, "[glimmer] semantic checkpoint disk I/O disabled for this process after numerical layout change\n");
+            }
+            rt_info.vram_bytes[dev] = model.vram_bytes[dev] + ws[dev].alloc_bytes + lora_bytes;
             std::fprintf(stderr, "[glimmer] iq_repack evicted %d shadow matrices (%.1f MiB freed on dev %d for KV growth)\n",
                          evicted, static_cast<double>(freed) / (1024.0 * 1024.0), dev);
             cudaSetDevice(0);
@@ -4379,9 +4743,51 @@ struct GlimmerEngine::Impl {
 
     // ---- Shared FFN Layer Helper (Hybrid CPU+GPU Overlap, Fused T=1..3 SwiGLU, TC16, and Prefill) ----
 
+    bool lora_covers(size_t slot) const {
+        return lora_lease.active && strata::kernels::lora().covers(int64_t(slot));
+    }
+    void lora_delta(DeviceWorkspace& w,size_t slot,const float* x,int in,float* y,int out,int T) {
+        if (!lora_covers(slot)) return;
+        // The Qwen donor kernel is capture-safe for <=64 tokens; eager
+        // prefill is bounded to 512 rows to constrain its split scratch.
+        for(int i=0;i<T;i+=512)
+            strata::kernels::lora_apply(int64_t(slot),x+size_t(i)*in,in,
+                std::min(T-i,512),y+size_t(i)*out,out,w.stream);
+    }
+    void lora_qkvg(DeviceWorkspace& w,int l,int T,float* k,float* v,int stride,bool kv_only) {
+        if (!lora_lease.active) return;
+        const int H=model.cfg.n_embd, q=model.cfg.n_head*model.cfg.head_dim;
+        const auto site=[&](muse_lora::Site s) { return muse_lora::slot(l,s); };
+        if (!kv_only) {
+            lora_delta(w,site(muse_lora::Q),w.x_norm,H,w.q,q,T);
+            lora_delta(w,site(muse_lora::Gate),w.x_norm,H,w.attn_gate,q,T);
+        }
+        lora_delta(w,site(muse_lora::K),w.x_norm,H,k,stride,T);
+        lora_delta(w,site(muse_lora::V),w.x_norm,H,v,stride,T);
+    }
+
     void run_gpu_ffn_slice(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                            int T, int ff_dim, bool is_batched_decode) {
         const int H = model.cfg.n_embd;
+        const auto gate=muse_lora::slot(l,muse_lora::FfnGate);
+        const auto up=muse_lora::slot(l,muse_lora::FfnUp);
+        const auto down=muse_lora::slot(l,muse_lora::FfnDown);
+        if (lora_covers(gate)||lora_covers(up)||lora_covers(down)) {
+            // Fused SwiGLU paths don't expose unquantized gate/up and the
+            // activated down input. Keep the existing per-matrix quant kernels,
+            // but materialize both factors before the nonlinearity.
+            prof_op_cat=3;
+            project(w,lw.wffn_gate,w.x_norm,w.ffn_g,T,w.q8_1_valid,is_batched_decode);
+            project(w,lw.wffn_up,w.x_norm,w.ffn_u,T,true,is_batched_decode);
+            lora_delta(w,gate,w.x_norm,H,w.ffn_g,ff_dim,T);
+            lora_delta(w,up,w.x_norm,H,w.ffn_u,ff_dim,T);
+            kernels::k_swiglu_inplace<<<(((T*ff_dim+3)>>2)+255)/256,256,0,w.stream>>>(w.ffn_g,w.ffn_u,T*ff_dim);
+            prof_op_cat=4;
+            project(w,lw.wffn_down,w.ffn_act,w.branch,T,false,is_batched_decode);
+            lora_delta(w,down,w.ffn_act,ff_dim,w.branch,H,T);
+            prof_op_cat=-1;
+            return;
+        }
         const bool prepacked_gu = (T >= 1 && T <= 3 &&
                                    lw.wffn_gate.nvfp4_prepacked && lw.wffn_up.nvfp4_prepacked);
         if (prepacked_gu && w.ffn_q8_1 != nullptr &&
@@ -5600,7 +6006,7 @@ struct GlimmerEngine::Impl {
 
         // Universal exact 2-stage bit-plane greedy argmax (100.000% identical to softcapped argmax since
         // tanh(x * scale / cap) * cap is strictly increasing for scale > 0).
-        if (use_bitplane_head && cfg.logit_scale > 0.0f &&
+        if (use_bitplane_head && !lora_covers(muse_lora::head(cfg.n_layers)) && cfg.logit_scale > 0.0f &&
             (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax)) {
             int32_t* out_ids = is_batched_decode ? w.d_batch_argmax : w.argmax_ids;
             const void* q8_ptr = ((all_rows || T == 1) && w.q8_1_valid) ? w.q8_1 : nullptr;
@@ -5625,6 +6031,7 @@ struct GlimmerEngine::Impl {
         const bool reuse_lm_q8 = (all_rows || T == 1) && w.q8_1_valid;
         prof_op_cat = 5;
         project(w, model.output_weight, logit_x, w.logits, logit_rows, reuse_lm_q8, is_batched_decode);
+        lora_delta(w,muse_lora::head(cfg.n_layers),logit_x,H,w.logits,cfg.vocab_size,logit_rows);
         prof_op_cat = -1;
 
         if (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax) {
@@ -5645,7 +6052,7 @@ struct GlimmerEngine::Impl {
         const bool all_rows = (logit_mode == LogitMode::AllRaw || logit_mode == LogitMode::AllGreedyArgmax);
         if (!all_rows && T > 1) return false;
         const int logit_rows = all_rows ? T : 1;
-        if (use_bitplane_head && model.cfg.logit_scale > 0.0f &&
+        if (use_bitplane_head && !lora_covers(muse_lora::head(model.cfg.n_layers)) && model.cfg.logit_scale > 0.0f &&
             (logit_mode == LogitMode::LastGreedyArgmax || logit_mode == LogitMode::AllGreedyArgmax)) {
             return (logit_rows <= bphead::kMaxT) && ((model.cfg.n_embd & 31) == 0);
         }
@@ -5742,6 +6149,7 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wk, w.x_norm, w.k, T, reuse_in_q8);
                     project(w, lw.wv, w.x_norm, w.v, T, true);
                 }
+                lora_qkvg(w,l,T,w.k,kv_stacked?w.k+kv_dim:w.v,kv_stacked?2*kv_dim:kv_dim,true);
                 write_solo_kv_only(w, l, lw, T, use_rope, kv_cap, lkv, lfmt, kv_stacked);
                 break;
             }
@@ -5945,9 +6353,10 @@ struct GlimmerEngine::Impl {
 
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
+            lora_qkvg(w,l,T,w.k,kv_stacked?w.k+kv_dim:w.v,kv_stacked?2*kv_dim:kv_dim,false);
             run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale);
 
-            const bool fuse_q8_epi = flags.fuse_q8_epi;
+            const bool fuse_q8_epi = flags.fuse_q8_epi && !lora_covers(muse_lora::slot(l,muse_lora::O));
             const bool can_fuse_wo_nvfp4 = fuse_q8_epi && ((q_dim & 31) == 0) &&
                                            will_use_nvfp4_lt(w, lw.wo, T, false);
             const bool can_fuse_wo = !can_fuse_wo_nvfp4 && fuse_q8_epi && ((q_dim & 31) == 0) &&
@@ -5981,6 +6390,7 @@ struct GlimmerEngine::Impl {
 
             prof_op_cat = 2;
             project(w, lw.wo, w.attn_out, w.branch, T, reuse_wo);
+            lora_delta(w,muse_lora::slot(l,muse_lora::O),w.attn_out,q_dim,w.branch,H,T);
 
             // Post-attention norm (post_norm_eps = 1e-8f) + FFN pre-norm (rms_eps = 1e-5f) + fused Q8_1!
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, T, false);
@@ -6101,6 +6511,11 @@ struct GlimmerEngine::Impl {
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].res, emb_f32,
                                            static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
                                            cudaMemcpyHostToDevice, ws[0].stream));
+        if (emb_f32 == h_emb.get()) {
+            GLIMMER_CUDA_CHECK(cudaEventRecord(ws[0].ev_emb_h2d.get(), ws[0].stream));
+            h_emb_busy = true;
+            h_emb_busy_dev = 0;
+        }
         note_target_kv_write(pos0, T);
         forward_target_body(T, logit_mode, capture_taps);
     }
@@ -6133,7 +6548,7 @@ struct GlimmerEngine::Impl {
             h_tok_busy = true;
         } else {
             wait_h_emb();
-            model.dequant_embeddings_to_f32(token_ids, T, h_emb.get());
+            gather_embed_cpu(token_ids, T, h_emb.get());
             for (int d = 0; d < model.num_gpus; ++d) {
                 GLIMMER_CUDA_CHECK(cudaSetDevice(d));
                 kernels::k_set_int<<<1, 1, 0, ws[d].stream>>>(ws[d].d_pos, pos0);
@@ -6255,7 +6670,7 @@ struct GlimmerEngine::Impl {
             const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
             if (now > prev) {
                 w.alloc_bytes += (now - prev);
-                rt_info.vram_bytes[d] = model.vram_bytes[d] + w.alloc_bytes;
+                rt_info.vram_bytes[d] = model.vram_bytes[d] + w.alloc_bytes + lora_bytes;
                 grew_dev[d] = true;
             }
             if (!ok) {
@@ -6562,7 +6977,7 @@ struct GlimmerEngine::Impl {
             if (!w.df_ids) {
                 w.df_ids = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
                 w.df_accept = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
-                rt_info.vram_bytes[td] = model.vram_bytes[td] + w.alloc_bytes;
+                rt_info.vram_bytes[td] = model.vram_bytes[td] + w.alloc_bytes + lora_bytes;
             }
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_ids, h_draft_ids,
                                                static_cast<size_t>(count) * sizeof(int32_t),
@@ -6678,6 +7093,7 @@ struct GlimmerEngine::Impl {
         }
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         cached_prompt.clear();
+        cached_images.clear();
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
@@ -6957,11 +7373,12 @@ struct GlimmerEngine::Impl {
         // else full LM head projection + fused logit epilogue topk16.
         const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) &&
                                  !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
-        if (!(use_bitplane_head && model.draft_device == (model.num_gpus - 1) &&
+        if (!(use_bitplane_head && !lora_covers(muse_lora::head(cfg.n_layers)) && model.draft_device == (model.num_gpus - 1) &&
               bp_head.draft_topk16_fast(w.df_norm, reuse_lm_q8 ? w.q8_1 : nullptr, 15,
                                         dc.logit_scale, dc.logit_softcap,
                                         w.df_cands, w.df_cand_cnt, w.stream))) {
             project(w, model.output_weight_draft, w.df_norm, w.logits, 15, reuse_lm_q8);
+            lora_delta(w,muse_lora::head(cfg.n_layers),w.df_norm,H,w.logits,cfg.vocab_size,15);
             kernels::launch_logits_epilogue_topk16(
                 w.logits, w.topk_part, w.topk_part_cnt, w.df_cands, w.df_cand_cnt,
                 15, cfg.vocab_size, dc.logit_scale, dc.logit_softcap, w.stream);
@@ -6991,7 +7408,7 @@ struct GlimmerEngine::Impl {
                                                cudaMemcpyHostToDevice, w.stream));
         } else {
             wait_h_emb();
-            model.dequant_embeddings_to_f32(&anchor_id, 1, h_emb.get(), false);
+            gather_embed_cpu(&anchor_id, 1, h_emb.get(), false);
             GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.df_x, h_emb.get(),
                                                static_cast<size_t>(H) * sizeof(float),
                                                cudaMemcpyHostToDevice, w.stream));
@@ -7202,7 +7619,7 @@ struct GlimmerEngine::Impl {
 
             if (last_layer && !compute_logits && !is_tap_layer) {
                 const bool reuse_in_q8 = w.q8_1_valid;
-                const float* kv_buf = w.k;
+                float* kv_buf = w.k;
                 if (kv_stacked) {
                     project(w, lw.wkv, w.x_norm, w.k, B, reuse_in_q8, is_batched_decode);
                 } else {
@@ -7212,6 +7629,7 @@ struct GlimmerEngine::Impl {
                                            256, 0, w.stream>>>(w.k, w.v, w.attn_out, B, kv_dim);
                     kv_buf = w.attn_out;
                 }
+                lora_qkvg(w,l,B,kv_buf,kv_buf+kv_dim,2*kv_dim,true);
                 kernels::launch_qk_norm_rope_kv_stacked_paged(
                     lfmt, nullptr, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                     ck, cv, d_sids, d_spos, w.d_page_tables, max_pages_per_slot, 64,
@@ -7222,7 +7640,7 @@ struct GlimmerEngine::Impl {
 
             // Q, K+V, Gate projections.
             const bool reuse_in_q8 = w.q8_1_valid;
-            const float* kv_buf = w.k;
+            float* kv_buf = w.k;
             if (allow_tc16(w) && B >= 4 && B <= 64 &&
                 lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
                 ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
@@ -7366,6 +7784,7 @@ struct GlimmerEngine::Impl {
                 kv_buf = w.attn_out;
             }
 
+            lora_qkvg(w,l,B,kv_buf,kv_buf+kv_dim,2*kv_dim,false);
             // QK-norm + RoPE + paged/per-slot-ring KV write.
             kernels::launch_qk_norm_rope_kv_stacked_paged(
                 lfmt, w.q, kv_buf, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
@@ -7405,6 +7824,7 @@ struct GlimmerEngine::Impl {
 
             // Output projection + post-attn residual norm (1e-8f) + FFN pre-norm (1e-5f) + fused Q8_1!
             project(w, lw.wo, w.attn_out, w.branch, B, false, is_batched_decode);
+            lora_delta(w,muse_lora::slot(l,muse_lora::O),w.attn_out,cfg.n_head*cfg.head_dim,w.branch,H,B);
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, B, is_batched_decode);
             if (ffn_in_q8) {
                 kernels::launch_residual_rmsnorm_q8_1(
@@ -7450,7 +7870,7 @@ struct GlimmerEngine::Impl {
         auto& w = ws[0];
         const int H = model.cfg.n_embd;
         wait_h_emb();
-        model.dequant_embeddings_to_f32(token_ids, T, h_emb.get());
+        gather_embed_cpu(token_ids, T, h_emb.get());
         for (int i = 0; i < T; ++i) {
             h_prefill_slot_ids[static_cast<size_t>(i)] = slot;
             h_prefill_slot_pos[static_cast<size_t>(i)] = pos0 + i;
@@ -7861,8 +8281,8 @@ struct GlimmerEngine::Impl {
             if (gpu_emb) {
                 h_tok_ids.get()[lane] = st.last_token;
             } else {
-                model.dequant_embeddings_to_f32(&st.last_token, 1,
-                                                h_emb.get() + static_cast<size_t>(lane) * static_cast<size_t>(H));
+                gather_embed_cpu(&st.last_token, 1,
+                                 h_emb.get() + static_cast<size_t>(lane) * static_cast<size_t>(H));
             }
             if (st.opts.temperature > 0.0f || st.opts.penalties_active()) {
                 all_greedy_no_pen = false;
@@ -8153,7 +8573,7 @@ const GlimmerConfig& GlimmerEngine::config() const { return impl_->model.cfg; }
 const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->model.df_cfg; }
 const EngineRuntimeInfo& GlimmerEngine::runtime_info() const { return impl_->rt_info; }
 size_t GlimmerEngine::device_bytes(int dev) const {
-    return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes;
+    return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes + impl_->lora_bytes;
 }
 int GlimmerEngine::batch_slots() const { return impl_->parallel_slots; }
 bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
@@ -8161,6 +8581,34 @@ const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_pat
 
 void GlimmerEngine::invalidate_cache() {
     impl_->invalidate_cache();
+}
+
+bool GlimmerEngine::prepare_semantic_images(const std::vector<std::string>& paths,
+                                           std::vector<SemanticImageInput>& images,
+                                           checkpoint::ProjectionPreparation& stats, std::string& err,
+                                           const std::function<bool()>& should_cancel,
+                                           bool write_disk) const {
+    images.clear();
+    if (!impl_->vision || !impl_->vision->loaded() || impl_->checkpoint_projection_context.empty()) {
+        err = "no semantic vision projector";
+        return false;
+    }
+    const auto alive = [&] { return !should_cancel || !should_cancel(); };
+    return checkpoint::prepare_projections(
+        impl_->checkpoint_projections, impl_->checkpoint_projection_context, impl_->model.cfg.n_embd,
+        impl_->checkpoint_dir, impl_->checkpoint_bytes, static_cast<size_t>(impl_->checkpoint_count),
+        paths, images, stats, err, alive,
+        [&](const std::vector<uint8_t>& source, checkpoint::ImageProjection& out, std::string& failure) {
+            VisionImageResult encoded;
+            if (!impl_->vision->encode_image_bytes(source, encoded, failure, should_cancel)) return false;
+            out.tokens = encoded.n_tokens;
+            out.nx = encoded.nx;
+            out.ny = encoded.ny;
+            out.dim = encoded.proj_dim;
+            out.rows = std::move(encoded.emb);
+            return true;
+        }, checkpoint::kMaxProjectedRowsBytes,
+        checkpoint::projection_budget(impl_->checkpoint_bytes), write_disk, false);
 }
 
 int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
@@ -8259,6 +8707,7 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
+    impl_->cached_images.clear();
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -8309,6 +8758,7 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
+    impl_->cached_images.clear();
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -8503,6 +8953,21 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
     const std::vector<int32_t>* penalty_prompt_override,
     const std::vector<int32_t>* cache_prefix_override) {
+    return generate_semantic(prompt_ids, max_tokens, opts, reuse_prefix, stats, on_delta,
+                             pos0_override, on_prefill, penalty_prompt_override, nullptr, {}, nullptr,
+                             cache_prefix_override);
+}
+
+std::vector<int32_t> GlimmerEngine::generate_semantic(
+    const std::vector<int32_t>& prompt_ids, int max_tokens,
+    const SampleOptions& opts, bool reuse_prefix,
+    RunStats& stats, const std::function<bool(const std::vector<int32_t>&)>& on_delta,
+    int pos0_override,
+    const std::function<bool(int done, int total, double elapsed_ms)>& on_prefill,
+    const std::vector<int32_t>* penalty_prompt_override,
+    const std::vector<int>* marks, const std::function<bool()>& checkpoint_poll,
+    const std::vector<SemanticImageInput>* pictures,
+    const std::vector<int32_t>* cache_prefix_override) {
 
     const double t_start = now_sec();
     const auto& cfg = impl_->model.cfg;
@@ -8511,6 +8976,28 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     if (n_prompt <= 0 ||
         static_cast<int64_t>(start_pos) + static_cast<int64_t>(n_prompt) + static_cast<int64_t>(max_tokens) > impl_->max_ctx) {
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
+    }
+    std::vector<checkpoint::ImageSpan> image_spans;
+    if (pictures && !pictures->empty()) {
+        if (pos0_override >= 0 || impl_->paged_batch_active)
+            throw std::invalid_argument("semantic image prefill requires a solo prompt at position 0");
+        int prev = 0;
+        for (const auto& im : *pictures) {
+            if (im.span.begin < prev || im.span.end <= im.span.begin || im.span.end >= n_prompt ||
+                im.elements != static_cast<size_t>(im.span.end - im.span.begin) * cfg.n_embd ||
+                (im.rows ? im.rows->size() != im.elements : !im.read))
+                throw std::invalid_argument("invalid semantic image span");
+            image_spans.push_back(im.span);
+            prev = im.span.end;
+        }
+        size_t j = 0;
+        for (int p = 0; p < n_prompt; ++p) {
+            if (j < image_spans.size() && p == image_spans[j].end) ++j;
+            const bool projected = j < image_spans.size() && p >= image_spans[j].begin;
+            if (projected ? prompt_ids[p] != checkpoint::kProjectedImageRow
+                          : (prompt_ids[p] < 0 || prompt_ids[p] >= cfg.vocab_size))
+                throw std::invalid_argument("unexpected token in expanded semantic image prompt");
+        }
     }
     if (opts.penalties_active()) {
         Impl::validate_penalties(opts);
@@ -8533,9 +9020,269 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
 
     int cached = 0;
-    if (pos0_override < 0 && reuse_prefix) {
+    const auto previous_tip = std::exchange(impl_->checkpoint_diagnostic_tip, {});
+    const int prior_live = static_cast<int>(impl_->cached_prompt.size());
+    const char* live_reason = !reuse_prefix ? "disabled" :
+        impl_->kv_corrupted ? "invalidated" : impl_->paged_batch_active ? "paged" :
+        pos0_override >= 0 ? "explicit_position" : "no_live";
+    int token_common = 0, token_limit = 0;
+    checkpoint::ImagePrefixMatch image_match{0};
+    int64_t swa_needed = -1, draft_needed = -1;
+    const int64_t live_swa_floor = impl_->target_swa_oldest;
+    const int64_t live_draft_floor = std::max(impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
+    if (!impl_->kv_corrupted && !impl_->paged_batch_active && pos0_override < 0 &&
+        reuse_prefix && prior_live > 0) {
+        token_limit = std::min(n_prompt - 1, prior_live);
+        while (cached < token_limit && impl_->cached_prompt[static_cast<size_t>(cached)] == prompt_ids[static_cast<size_t>(cached)]) {
+            ++cached;
+        }
+        token_common = cached;
+        image_match = checkpoint::compare_image_prefix(cached, image_spans, impl_->cached_images);
+        cached = image_match.depth;
+        live_reason = cached > 0 ? "usable" : (token_common == 0 ? "tokens" : "image");
+        if (cached > 0 && impl_->target_swa_ring_cap > 0 && live_swa_floor > 0) {
+            swa_needed = std::max<int64_t>(0, static_cast<int64_t>(cached) + 1 - impl_->target_sw_win);
+            if (swa_needed < live_swa_floor) {
+                cached = 0;
+                live_reason = "swa";
+            }
+        }
+        if (cached > 0 && use_dflash) {
+            draft_needed = (impl_->draft_sw_win > 0)
+                ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + impl_->model.df_cfg.block_size - impl_->draft_sw_win)
+                : 0;
+            if (draft_needed < live_draft_floor) {
+                cached = 0;
+                live_reason = "draft";
+            }
+        }
+    } else if (impl_->paged_batch_active && pos0_override < 0 && reuse_prefix) {
+        // Preserve the upstream slot-0 page-count/retention checks for an
+        // ordinary solo request while running a parallel-capable engine.
         cached = match_cached_prefix(prompt_ids, true);
     }
+    const int live_reuse = cached;
+    checkpoint::Store::CandidateSummary candidates;
+    int disk_restored = 0, disk_rejected = 0;
+    const char* disk_reason = !marks ? "no_plan" : !reuse_prefix ? "disabled" :
+        pos0_override >= 0 ? "explicit_position" : "unsupported";
+    const double t_disk0 = now_sec();
+    std::unique_ptr<checkpoint::Store> disk;
+    std::vector<int> capture_at;
+    std::vector<std::string> protect;
+    checkpoint::ProjectionProtection restart_rows;
+    bool disk_cancel = false;
+    const auto disk_poll = [&]() {
+        disk_cancel = checkpoint_poll && !checkpoint_poll();
+        return !disk_cancel;
+    };
+    const auto identity_at = [&](int depth) {
+        return checkpoint::image_prefix_identity(impl_->checkpoint_identity, impl_->checkpoint_projector_identity,
+                                                  image_spans, depth);
+    };
+    if (marks && reuse_prefix && pos0_override < 0 && impl_->rt_info.semantic_checkpoints &&
+        (image_spans.empty() || impl_->rt_info.semantic_vision_checkpoints)) {
+        try {
+            disk = std::make_unique<checkpoint::Store>(impl_->checkpoint_dir, impl_->checkpoint_bytes,
+                                                        static_cast<size_t>(impl_->checkpoint_count));
+            if (!disk->ok()) {
+                std::fprintf(stderr, "[glimmer] semantic checkpoint store unavailable (path, quota or busy); using live KV/prefill\n");
+                disk_reason = "store_unavailable";
+                disk.reset();
+            }
+            if (disk) {
+                disk_reason = "scanned";
+                for (const auto& entry : disk->candidates_by_prefix(prompt_ids, cached, identity_at, &candidates)) {
+                    const auto identity = identity_at(entry.depth);
+                    if (entry.depth <= cached || !disk_poll()) break;
+                    const auto spans = impl_->checkpoint_spans(entry.depth);
+                    auto transfer = impl_->checkpoint_transfer(spans, true);
+                    bool dirty = false;
+                    const bool restored = disk->restore(entry, identity, prompt_ids.data(),
+                        impl_->checkpoint_payload(spans),
+                        [&](uint64_t off, uint8_t* ptr, size_t n) {
+                            if (!dirty) {
+                                impl_->sync_checkpoint_streams();
+                                impl_->invalidate_cache();
+                                cached = 0;
+                                dirty = true;
+                            }
+                            return transfer(off, ptr, n);
+                        }, disk_poll);
+                    if (restored) {
+                        impl_->cached_prompt.assign(prompt_ids.begin(), prompt_ids.begin() + entry.depth);
+                        impl_->cached_images.clear();
+                        for (const auto& im : image_spans) {
+                            if (im.end > entry.depth) break;
+                            impl_->cached_images.push_back(im);
+                        }
+                        impl_->kv_valid_end = cached = disk_restored = entry.depth;
+                        impl_->target_swa_oldest = impl_->checkpoint_swa_begin(cached);
+                        impl_->draft_kv_oldest = impl_->checkpoint_draft_begin(cached);
+                        impl_->draft_kv_valid_from = impl_->draft_kv_oldest;
+                        impl_->kv_corrupted = false;
+                        if (!marks->empty()) disk->touched(entry);
+                        std::fprintf(stderr, "[glimmer] semantic checkpoint restored %d tokens (%llu bytes)\n",
+                                     cached, static_cast<unsigned long long>(entry.bytes));
+                        break;
+                    }
+                    if (disk_cancel) break;
+                    ++disk_rejected;
+                    std::fprintf(stderr, "[glimmer] semantic checkpoint %d rejected; safe prefix fallback\n", entry.depth);
+                    disk->forget(entry);
+                }
+                int conflicting_projection_end = n_prompt;
+                if (pictures && !marks->empty()) {
+                    for (const auto& im : *pictures) {
+                        if (disk->projection_conflicts(im.projection_key, im.span.digest)) {
+                            conflicting_projection_end = im.span.end;
+                            std::fprintf(stderr,
+                                "[glimmer] projection cache changed concurrently; saving only marks before row %d\n",
+                                im.span.begin);
+                            break;
+                        }
+                    }
+                }
+                // Reserve bytes/count in semantic priority (P/L/S/F1/F2).
+                // Materialize the chosen points in increasing prefill order.
+                uint64_t reserved = 0;
+                uint64_t capture_budget = impl_->checkpoint_bytes;
+                bool first_mark = true;
+                for (const int depth : *marks) {
+                    if (depth <= 0 || depth >= conflicting_projection_end || capture_at.size() >= checkpoint::kMaxMarks ||
+                        std::find(capture_at.begin(), capture_at.end(), depth) != capture_at.end()) continue;
+                    if (capture_at.size() == static_cast<size_t>(impl_->checkpoint_count)) break;
+                    const auto identity = identity_at(depth);
+                    if (identity.empty()) continue;
+                    const uint64_t size = impl_->checkpoint_payload(impl_->checkpoint_spans(depth)) +
+                        identity.size() + sizeof(int32_t) * static_cast<uint64_t>(depth) + 5 * sizeof(uint64_t);
+                    if (size > capture_budget - reserved) continue;
+                    if (first_mark && pictures && !disk_cancel &&
+                        conflicting_projection_end == n_prompt && !pictures->empty()) {
+                        uint64_t image_bytes = 0;
+                        const auto result = checkpoint::persist_working_set(*disk, impl_->checkpoint_dir,
+                            *pictures, cfg.n_embd, depth, size,
+                            checkpoint::name_for(identity, prompt_ids.data(), depth),
+                            restart_rows, image_bytes, disk_poll);
+                        if (result == checkpoint::RestartProjectionStatus::Complete) {
+                            capture_budget -= image_bytes;
+                        } else if (!disk_cancel) {
+                            std::fprintf(stderr,
+                                "[glimmer] semantic vision restart working set unavailable: %s (%llu image bytes, checkpoint %llu bytes, quota %llu bytes); preserving live exact rows\n",
+                                result == checkpoint::RestartProjectionStatus::Quota ? "quota" : "I/O",
+                                static_cast<unsigned long long>(image_bytes), static_cast<unsigned long long>(size),
+                                static_cast<unsigned long long>(impl_->checkpoint_bytes));
+                        }
+                    }
+                    first_mark = false;
+                    reserved += size;
+                    capture_at.push_back(depth);
+                }
+                std::sort(capture_at.begin(), capture_at.end());
+            }
+        } catch (const CudaError&) {
+            throw; // a device failure can't be safely repaired by file fallback
+        } catch (const std::exception& e) {
+            disk_reason = "lookup_error";
+            std::fprintf(stderr, "[glimmer] semantic checkpoint lookup disabled for this request: %s\n", e.what());
+            disk.reset();
+            capture_at.clear();
+        }
+    }
+    if (disk_cancel) {
+        stats = {};
+        stats.prompt_tokens = n_prompt;
+        return {};
+    }
+    // Diagnose a large loss automatically. The opt-in also shows normal
+    // appends/cold requests; these fields never expose prompts or file names.
+    const char* trace = std::getenv("STRATA_MUSE_CHECKPOINT_DIAGNOSTICS");
+    const int expected = std::min(n_prompt - 1, std::max(prior_live, previous_tip.depth));
+    if (impl_->rt_info.semantic_checkpoints && ((trace && std::strcmp(trace, "1") == 0) ||
+        (reuse_prefix && pos0_override < 0 && expected - cached >= 8192))) {
+        const char* tip_file = "unknown";
+        const char* tip_tokens = "unknown", *tip_identity = "unknown";
+        if (disk && previous_tip.depth > 0) {
+            tip_file = disk->has(previous_tip.name) ? "present" : "absent";
+            if (previous_tip.depth < n_prompt) {
+                // Classify the filename components separately for inspection,
+                // using exactly the shortlist's key. No restoration is allowed
+                // without the normal byte-for-byte header and token checks.
+                try {
+                    const auto identity = identity_at(previous_tip.depth);
+                    tip_identity = identity.empty() ? "invalid" :
+                        identity == previous_tip.identity ? "equal" : "different";
+                    tip_tokens = checkpoint::name_for(previous_tip.identity, prompt_ids.data(), previous_tip.depth) ==
+                        previous_tip.name ? "equal" : "different";
+                } catch (const std::exception&) {
+                    tip_tokens = tip_identity = "error";
+                }
+            } else {
+                tip_tokens = tip_identity = "shorter_prompt";
+            }
+        }
+        std::fprintf(stderr, "[glimmer] semantic reuse prompt=%d previous=%d token_common=%d/%d "
+            "image_common=%d image_issue=%s image_index=%zu live=%d live_reason=%s "
+            "swa_need=%lld swa_floor=%lld draft_need=%lld draft_floor=%lld "
+            "disk=%s files=%zu eligible=%zu deepest=%d matches=%zu best=%d invalid_identity=%zu "
+            "rejected=%d restored=%d previous_tip=%d tip_file=%s tip_token_key=%s tip_identity=%s reused=%d\n",
+            n_prompt, prior_live, token_common, token_limit, image_match.depth,
+            checkpoint::image_prefix_issue_name(image_match.issue), image_match.index, live_reuse, live_reason,
+            static_cast<long long>(swa_needed), static_cast<long long>(live_swa_floor),
+            static_cast<long long>(draft_needed), static_cast<long long>(live_draft_floor),
+            disk_reason, candidates.files, candidates.eligible, candidates.deepest, candidates.matched,
+            candidates.deepest_match, candidates.invalid_identity, disk_rejected, disk_restored,
+            previous_tip.depth, tip_file, tip_tokens, tip_identity, cached);
+    }
+    const auto capture = [&](int depth) {
+        if (!disk || !impl_->rt_info.semantic_checkpoints || !disk_poll()) return;
+        try {
+            auto identity = identity_at(depth);
+            if (identity.empty()) return;
+            auto name = checkpoint::name_for(identity, prompt_ids.data(), depth);
+            const auto remember_tip = [&] {
+                if (depth > impl_->checkpoint_diagnostic_tip.depth)
+                    impl_->checkpoint_diagnostic_tip = {depth, std::move(name), std::move(identity)};
+            };
+            if (disk->has(name)) {
+                protect.push_back(name);
+                remember_tip();
+                return;
+            }
+            if (!impl_->checkpoint_can_capture(depth)) return; // already evicted or untapped
+            const auto spans = impl_->checkpoint_spans(depth);
+            impl_->sync_checkpoint_streams();
+            auto image_protect = restart_rows;
+            if (image_protect.empty() && pictures) {
+                for (const auto& image : *pictures) {
+                    if (image.span.end > depth) break;
+                    image_protect.push_back(checkpoint::Store::projection_file_name(image.projection_key));
+                }
+            }
+            if (disk->save(identity, prompt_ids.data(), depth, impl_->checkpoint_payload(spans), protect,
+                           impl_->checkpoint_transfer(spans, false), disk_poll, image_protect)) {
+                protect.push_back(name);
+                remember_tip();
+                std::fprintf(stderr, "[glimmer] semantic checkpoint saved %d tokens\n", depth);
+            } else if (!disk_cancel) {
+                std::fprintf(stderr, "[glimmer] semantic checkpoint skipped %d tokens (quota or I/O)\n", depth);
+            }
+        } catch (const CudaError&) {
+            throw;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[glimmer] semantic checkpoint skipped %d tokens: %s\n", depth, e.what());
+        }
+    };
+    // Finish old marks out of the still-live ring without shortening a
+    // healthy append. A missed old boundary does not justify replaying all.
+    size_t next_mark = 0;
+    while (next_mark < capture_at.size() && capture_at[next_mark] <= cached) capture(capture_at[next_mark++]);
+    if (disk_cancel) {
+        stats = {};
+        stats.prompt_tokens = n_prompt;
+        return {};
+    }
+    const double disk_lookup_s = marks ? now_sec() - t_disk0 : 0.0;
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -8590,10 +9337,36 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     }
     bool prefill_argmax_ready = false;
     int32_t prefill_argmax_tok = 0;
-    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
-        const int chunk = std::min(chunk_cap, n_prompt - off);
+    size_t picture = 0;
+    for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt;) {
+        int chunk = std::min(chunk_cap, n_prompt - off);
+        if (next_mark < capture_at.size()) chunk = std::min(chunk, capture_at[next_mark] - off);
+        while (picture < image_spans.size() && image_spans[picture].end <= off) ++picture;
+        const float* image_rows = nullptr;
+        if (picture < image_spans.size()) {
+            const auto& im = image_spans[picture];
+            if (off < im.begin) {
+                chunk = std::min(chunk, im.begin - off);
+            } else {
+                chunk = std::min(chunk, im.end - off);
+                const auto& input = (*pictures)[picture];
+                const auto offset = static_cast<size_t>(off - im.begin) * cfg.n_embd;
+                if (input.rows) {
+                    image_rows = input.rows->data() + offset;
+                } else {
+                    // Use the existing pinned prefill staging and its H2D
+                    // event; never overwrite a scratch chunk still in flight.
+                    impl_->wait_h_emb();
+                    if (!input.read(offset, impl_->h_emb.get(), static_cast<size_t>(chunk) * cfg.n_embd))
+                        throw std::runtime_error("exact vision projection scratch read failed");
+                    image_rows = impl_->h_emb.get();
+                }
+            }
+        }
         const bool is_last = (off + chunk == n_prompt);
-        const bool need_taps = use_dflash && (pos + chunk > tap_start_pos);
+        const bool mark_taps = disk && next_mark < capture_at.size() &&
+            pos + chunk > impl_->checkpoint_draft_begin(capture_at[next_mark]);
+        const bool need_taps = use_dflash && (pos + chunk > tap_start_pos || mark_taps);
         if (use_dflash && !need_taps) {
             impl_->draft_kv_valid_from = std::max(
                 impl_->draft_kv_valid_from, static_cast<int64_t>(pos) + chunk);
@@ -8601,7 +9374,10 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         const LogitMode lm = is_last ? (greedy_fast ? LogitMode::LastGreedyArgmax : LogitMode::LastRaw)
                                      : LogitMode::None;
         const double tp0 = prof ? now_sec() : 0.0;
-        impl_->forward_target(prompt_ids.data() + off, chunk, pos, lm, need_taps);
+        if (image_rows)
+            impl_->forward_target_embeddings(image_rows, chunk, pos, lm, need_taps);
+        else
+            impl_->forward_target(prompt_ids.data() + off, chunk, pos, lm, need_taps);
         if (prof) {
             cudaSetDevice(impl_->model.num_gpus - 1);
             cudaStreamSynchronize(impl_->ws[impl_->model.num_gpus - 1].stream);
@@ -8616,6 +9392,15 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         prof_pp_target_s += (tp1 - tp0);
         prof_pp_taps_s += (tp2 - tp1);
         pos += chunk;
+        off += chunk;
+        if (next_mark < capture_at.size() && off == capture_at[next_mark]) {
+            capture(capture_at[next_mark++]);
+            if (disk_cancel) {
+                stats.pp_s = now_sec() - t_setup_done + disk_lookup_s;
+                stats.wall_s = now_sec() - t_start;
+                return {};
+            }
+        }
         if (on_prefill) {
             const int td = impl_->model.num_gpus - 1;
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
@@ -8635,8 +9420,8 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.draft_device].stream));
             }
             const double elapsed_ms = (now_sec() - t_setup_done) * 1000.0;
-            if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
-                stats.pp_s = now_sec() - t_setup_done;
+            if (!on_prefill(off, n_prompt, elapsed_ms)) {
+                stats.pp_s = now_sec() - t_setup_done + disk_lookup_s;
                 stats.wall_s = now_sec() - t_start;
                 return {};
             }
@@ -8683,8 +9468,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     }
     if (pen_on) pen_hist.push_back(tok);
 
+    disk.reset();
     const double t_pp_done = now_sec();
-    stats.pp_s = t_pp_done - t_setup_done;
+    stats.pp_s = t_pp_done - t_setup_done + disk_lookup_s;
     if (prof) {
         std::fprintf(stderr, "[PROFILE] pp_target=%.2fms pp_taps=%.2fms pp_total=%.2fms\n",
                      prof_pp_target_s * 1000.0, prof_pp_taps_s * 1000.0, stats.pp_s * 1000.0);
@@ -8698,13 +9484,16 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     if (on_delta && !on_delta({tok})) {
         if (cache_prefix_override != nullptr) {
             impl_->cached_prompt = *cache_prefix_override;
+            impl_->cached_images.clear();
             impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
         } else if (pos0_override < 0) {
             impl_->cached_prompt = prompt_ids;
+            impl_->cached_images = image_spans;
             impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
         } else {
             impl_->release_solo_paged_slot0();
             impl_->cached_prompt.clear();
+            impl_->cached_images.clear();
             impl_->target_swa_oldest = 0;
             impl_->draft_kv_oldest = 0;
             impl_->draft_kv_valid_from = 0;
@@ -8712,6 +9501,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         }
         stats.generated_tokens = static_cast<int>(generated.size());
         stats.wall_s = now_sec() - t_start;
+        if (pictures) impl_->checkpoint_projections.retain(*pictures);
         inv_guard.disarm();
         return generated;
     }
@@ -8728,10 +9518,15 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     // Decoupled Suffix Lookahead: runs cleanly standalone (NO DFlash-2 required) AND chained ahead of DFlash-2!
     const bool suffix_active = impl_->use_suffix && (opts.temperature <= 0.0f || impl_->use_ze_spec);
     if (suffix_active) {
-        const auto& suf_seed = (penalty_prompt_override != nullptr && !penalty_prompt_override->empty())
-                                   ? *penalty_prompt_override
-                                   : prompt_ids;
-        impl_->suffix.reset(suf_seed, tok);
+        if (penalty_prompt_override != nullptr && !penalty_prompt_override->empty()) {
+            impl_->suffix.reset(*penalty_prompt_override, tok);
+        } else if (image_spans.empty()) {
+            impl_->suffix.reset(prompt_ids, tok);
+        } else {
+            // Projected-row placeholders are not text tokens.
+            const std::vector<int32_t> tail(prompt_ids.begin() + image_spans.back().end, prompt_ids.end());
+            impl_->suffix.reset(tail, tok);
+        }
     }
 
     auto emit_one_width1 = [&](bool capture_taps) -> bool {
@@ -9198,20 +9993,24 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
 
     if (cache_prefix_override != nullptr) {
         impl_->cached_prompt = *cache_prefix_override;
+        impl_->cached_images.clear();
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else if (pos0_override < 0) {
         impl_->cached_prompt = prompt_ids;
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
+        impl_->cached_images = image_spans;
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else {
         impl_->release_solo_paged_slot0();
         impl_->cached_prompt.clear();
+        impl_->cached_images.clear();
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;
         impl_->kv_valid_end = 0;
     }
+    if (pictures) impl_->checkpoint_projections.retain(*pictures);
     inv_guard.disarm();
     return generated;
 }
