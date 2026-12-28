@@ -80,6 +80,11 @@ With a 16 GiB VRAM budget and a 33,024-token context limit, the Q8_0 DFly drafte
 
 Passing `--dfly-model` selects DFly. The default is three draft tokens per verification window. Add `--draft-tokens 4` to try four or `--plan` to preview the settings.
 
+**Windows CUDA, partial expert residency:** DFly continues to verify multiple tokens together with CPU/GPU expert offload, but the whole-window CUDA graph is off by default. Some Windows drivers invalidated capture after the initial eager passes. In an existing launcher/config, only previously generated automatic graph settings are migrated; explicit overrides are retained. The other graph modes (full-resident verification and ordinary decode) are unchanged. To explicitly experiment with whole-window recording, use `STRATA_HY4_FLASH_WINDOW_GRAPH=1`; `=0` is the narrow workaround for an older engine. If a capture fails before launch and the stream, device and expert mailboxes can be proven unchanged, the new engine discards it and retries the same exact window eagerly. It never retries an attempted graph launch or a failed GPU execution. An unrecoverable device or expert-service error requires restarting the worker.
+
+Use the engine's default CPU expert worker count or `--pool-workers N` appropriate to the CPU. Setting more workers than the process's available threads can heavily slow expert verification; the startup warning gives the recommended count.
+
+
 ## Launch options
 
 | Option | Default | Meaning |

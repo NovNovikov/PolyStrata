@@ -307,7 +307,12 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
                   and not on("STRATA_DF_PDL") and
                   (not on("STRATA_HY4_FLASH_PREFILL_BORROW") or "window_borrow" in caps))
     default("STRATA_HY4_FLASH_WINDOW", compatible and "window" in caps)
-    default("STRATA_HY4_FLASH_WINDOW_GRAPH", compatible and on("STRATA_HY4_FLASH_WINDOW") and on("STRATA_HY4_FLASH_GRAPHS"))
+    # This flag controls the partial-expert window graph, not DFly itself,
+    # full-resident verify graphs or ordinary decoding. Windows Ada has
+    # invalidated capture on a warmed DFly window; eager verification is
+    # the conservative default until that driver path is validated.
+    default("STRATA_HY4_FLASH_WINDOW_GRAPH", compatible and on("STRATA_HY4_FLASH_WINDOW") and on("STRATA_HY4_FLASH_GRAPHS")
+            and not (dfly and sys.platform == "win32"))
     default("STRATA_HY4_FLASH_WINDOW_COMPACT_ROWS", False)
     default("STRATA_HY4_FLASH_MTP_GRAPH", mtp_shape_ok and not on("STRATA_DF_PDL"))
     default("STRATA_HY4_FLASH_MTP_CACHE_ONLY", mtp_shape_ok)
@@ -341,6 +346,11 @@ def repair_stale_dfly_window_environment(cfg: dict, env: dict) -> None:
     for key in (window, graph):
         if key in old and old[key] == env.get(key) and key not in explicit and key in os.environ:
             env[key] = os.environ[key]
+    if (sys.platform == "win32" and graph in old and old[graph] == env.get(graph) and
+            graph not in explicit and graph not in os.environ):
+        # A saved automatic graph=1 from an older launcher is not an opt-in.
+        # Leave explicit --set, hand edits and inherited environment intact.
+        env[graph] = "0"
     def stale(key):
         return old.get(key) == env.get(key) == "0" and key not in explicit and key not in os.environ
     if not stale(window):
@@ -359,7 +369,7 @@ def repair_stale_dfly_window_environment(cfg: dict, env: dict) -> None:
             and on("STRATA_HY4_FLASH_ASYNC_MOE", "1") and not on("STRATA_DF_PDL")
             and (not on("STRATA_HY4_FLASH_PREFILL_BORROW") or "window_borrow" in caps)):
         env[window] = "1"
-        if stale(graph) and on("STRATA_HY4_FLASH_GRAPHS", "1"):
+        if sys.platform != "win32" and stale(graph) and on("STRATA_HY4_FLASH_GRAPHS", "1"):
             env[graph] = "1"
 
 

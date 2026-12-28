@@ -502,6 +502,7 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     // came from the fused kernel above, so only the FP16 image is made here.
     const MatIn flat = mat_staged(mc, normed, q8, hc_width, n_tok, stream, kSiteMixes);
     mat_apply(flat, fn_type, fn, mixes, hc_width, n_out, n_tok, stream, kSiteMixes);
+    launched("hc_pre mixes projection");
     // The ORIGINAL x: `norm` exists only to produce the mixes.
     if (hc * n_tok <= kMaxGated) {
         launch_pdl(reduce_streams_gated, grid_for((long long) hidden * n_tok), kBlock, 0,

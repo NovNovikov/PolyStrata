@@ -1039,6 +1039,7 @@ def test_dfly_real_native_binary_caps_and_cli_without_gpu(tmp_path, monkeypatch)
 
 def test_dfly_direct_serve_repairs_only_tracked_bad_window(tmp_path, monkeypatch):
     from serve.server import child_env
+    monkeypatch.setattr(hy4_flash.sys, "platform", "linux")
     for key in ("STRATA_HY4_FLASH_WINDOW", "STRATA_HY4_FLASH_WINDOW_GRAPH", "STRATA_DF_PDL"):
         monkeypatch.delenv(key, raising=False)
     exe = tmp_path / "strata"
@@ -1076,6 +1077,7 @@ def test_dfly_direct_serve_repairs_only_tracked_bad_window(tmp_path, monkeypatch
 ])
 def test_dfly_direct_serve_tracked_auto_respects_inherited_environment(tmp_path, monkeypatch, window, graph, explicit, expected):
     from serve.server import child_env
+    monkeypatch.setattr(hy4_flash.sys, "platform", "linux")
     keys = ("STRATA_HY4_FLASH_WINDOW", "STRATA_HY4_FLASH_WINDOW_GRAPH")
     monkeypatch.delenv("STRATA_DF_PDL", raising=False)
     for key, value in zip(keys, (window, graph)):
@@ -1099,3 +1101,38 @@ def test_dfly_direct_serve_tracked_auto_respects_inherited_environment(tmp_path,
         # A tracked auto=1 is still an automatic value, unlike the edit above.
         cfg["hy4_flash_runtime_defaults"].update(dict.fromkeys(keys, "1"))
         assert tuple(child_env(cfg)[k] for k in keys) == (window or "1", graph or "1")
+
+
+@pytest.mark.parametrize("old_graph", ["0", "1"])
+def test_dfly_windows_defaults_only_disable_partial_window_graph(tmp_path, monkeypatch, old_graph):
+    from serve.server import child_env
+    monkeypatch.setattr(hy4_flash.sys, "platform", "win32")
+    window = "STRATA_HY4_FLASH_WINDOW"
+    graph = "STRATA_HY4_FLASH_WINDOW_GRAPH"
+    for key in (window, graph, "STRATA_DF_PDL"):
+        monkeypatch.delenv(key, raising=False)
+    exe = tmp_path / "strata"
+    exe.write_bytes(GGUF_ENGINE + b"--draft dfly requires F16 or Q8_0 KV\0HY4_FLASH_WINDOW_SUPPLY initialized\0HY4_FLASH_WINDOW_CPU_STATS layers=")
+    s, machine, cfg = _dfly_window_config(exe, tmp_path)
+    cfg.update(arch="hy4-flash", args=["--draft", "dfly", "--draft-model", s.dfly_model, "--draft-max", "7"])
+    cfg["env"][graph] = old_graph
+    cfg["hy4_flash_runtime_defaults"] = {graph: old_graph}
+    assert child_env(cfg)[graph] == "0"
+    assert cfg["env"][graph] == old_graph  # preserve the saved config
+    hy4_flash.apply_runtime_defaults(cfg, s, machine)
+    assert cfg["env"][window] == "1"
+    assert cfg["env"][graph] == "0"
+    assert cfg["env"]["STRATA_HY4_FLASH_GRAPHS"] == "1"
+    assert cfg["env"]["STRATA_HY4_FLASH_CPU_MISS_MAX"] == "16"
+    assert cfg["env"]["STRATA_HY4_FLASH_ASYNC_MOE"] == "1"
+    monkeypatch.setenv(graph, "1")
+    assert child_env(cfg)[graph] == "1"    # inherited explicit opt-in
+    monkeypatch.delenv(graph)
+    cfg["env"][graph] = "1"                # explicit hand edit differs from provenance
+    assert child_env(cfg)[graph] == "1"
+    cfg["hy4_flash_runtime_defaults"][graph] = "1"
+    cfg["user_env"] = [graph]              # same value but explicitly selected
+    assert child_env(cfg)[graph] == "1"
+    cfg["args"] = ["--mtp"]                # not an external DFly request
+    cfg["user_env"] = []
+    assert child_env(cfg)[graph] == "1"
