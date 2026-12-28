@@ -31,6 +31,7 @@ namespace { struct OffloadNvtx { explicit OffloadNvtx(const char*){} }; }
 #include "strata/core/host_graph_launch.hpp"
 #include "strata/hy4flash_gguf/attention.hpp"
 #include "strata/hy4flash_gguf/peer_tier.hpp"
+#include "strata/hy4flash_gguf/resident_peer_io.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
 #include "strata/hy4flash_gguf/round_state.hpp"
 #include "strata/hy4flash_gguf/mtp.hpp"
@@ -4262,7 +4263,7 @@ int prefill_chunk_max() {
 }
 
 
-PeerExpertTier::BorrowedHostSource make_peer_host_source(Gguf* gg_ptr) {
+PeerExpertTier::BorrowedHostSource make_peer_host_source(Gguf* gg_ptr, bool resident_experts) {
     PeerExpertTier::BorrowedHostSource src{};
     src.map_at = [gg_ptr](uint64_t off, std::size_t bytes) -> const void* {
         return gg_ptr->at(off, bytes);
@@ -4276,6 +4277,11 @@ PeerExpertTier::BorrowedHostSource make_peer_host_source(Gguf* gg_ptr) {
     src.pread_at = [gg_ptr](uint64_t off, void* dst, std::size_t bytes) -> bool {
         return gg_ptr->pread_at(off, dst, bytes);
     };
+#ifdef _WIN32
+    if (resident_experts) src.use_positioned_reads_only();
+#else
+    (void)resident_experts;
+#endif
     return src;
 }
 
@@ -4404,7 +4410,7 @@ bool prefill_phase_transition(DenseResidency* res,const Geometry& g,const Forwar
             // using a bounded temporary because cudaMemcpy does not permit overlapping ranges.
             auto& es=wk.slices;std::size_t restored=0,moved=0;int count=0,kept=0;
             if (!phase && wk.peer && wk.peer->has_borrowed_dirty()) {
-                if (!wk.peer->restore_borrowed_layers_async(make_peer_host_source(&gg))) {
+                if (!wk.peer->restore_borrowed_layers_async(make_peer_host_source(&gg, opt.resident_experts))) {
                     err = "prefill borrow: peer borrowed layer async restore failed";
                     return false;
                 }
@@ -5946,7 +5952,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     for (std::size_t b0 = 0; b0 < tokens.size(); b0 += (std::size_t)eff_super) {
                         halves.push_back({b0, std::min((std::size_t)eff_super, tokens.size() - b0)});
                     }
-                    const auto host_src = make_peer_host_source(&gg_p);
+                    const auto host_src = make_peer_host_source(&gg_p, opt.resident_experts);
                     const auto run_pass1 = [&](int target_il, int h_idx, int buf_idx) -> bool {
                         const std::size_t b0 = halves[h_idx].first;
                         const std::size_t bN = halves[h_idx].second;
@@ -6257,7 +6263,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
                     il = pipe.back().il;
                     continue;
                 } else if (peer.has_borrowed_dirty()) {
-                    if (!peer.restore_borrowed_layers_async(make_peer_host_source(&gg_p)) ||
+                    if (!peer.restore_borrowed_layers_async(make_peer_host_source(&gg_p, opt.resident_experts)) ||
                         !peer.wait_restore_borrowed_layers()) {
                         opt.cache->len = original;
                         logits_out.clear();
@@ -6269,7 +6275,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             if (il == 1 && opt.dense && opt.dense->work && opt.dense->work->peer &&
                 opt.dense->work->peer->has_borrowed_dirty()) {
                 if (!opt.dense->file ||
-                    !opt.dense->work->peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg)) ||
+                    !opt.dense->work->peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg, opt.resident_experts)) ||
                     !opt.dense->work->peer->wait_restore_borrowed_layers()) {
                     opt.cache->len = original; logits_out.clear();
                     err = "layer-major: peer borrowed layer restore failed";
@@ -6495,7 +6501,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         if (final_superchunk_exit && opt.dense && opt.dense->work && opt.dense->work->peer &&
             opt.dense->work->peer->has_borrowed_dirty()) {
             if (!opt.dense->file ||
-                !opt.dense->work->peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg)) ||
+                !opt.dense->work->peer->restore_borrowed_layers_async(make_peer_host_source(&opt.dense->file->gg, opt.resident_experts)) ||
                 !opt.dense->work->peer->wait_restore_borrowed_layers()) {
                 opt.cache->len = original;
                 logits_out.clear();
@@ -7122,7 +7128,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     if (!g_layer_major && res && res->work && res->work->peer &&
         res->work->peer->has_borrowed_dirty()) {
         if (!res->file ||
-            !res->work->peer->restore_borrowed_layers_async(make_peer_host_source(&res->file->gg)) ||
+            !res->work->peer->restore_borrowed_layers_async(make_peer_host_source(&res->file->gg, opt.resident_experts)) ||
             !res->work->peer->wait_restore_borrowed_layers()) {
             err = "peer borrowed layer restore failed before single-chunk pass";
             return false;

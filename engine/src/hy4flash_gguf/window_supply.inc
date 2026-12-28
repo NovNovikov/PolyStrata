@@ -588,14 +588,25 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
                 const std::size_t total_bytes = wl.stride[0] + wl.stride[1] + wl.stride[2];
                 if (total_bytes == 0 || !gg) return true;
                 if (!peer.can_fit(total_bytes)) return false;
-                const uint8_t* g_src = static_cast<const uint8_t*>(gg->at(wl.base[0] + (uint64_t)id * wl.stride[0], wl.stride[0]));
-                const uint8_t* u_src = static_cast<const uint8_t*>(gg->at(wl.base[1] + (uint64_t)id * wl.stride[1], wl.stride[1]));
-                const uint8_t* d_src = static_cast<const uint8_t*>(gg->at(wl.base[2] + (uint64_t)id * wl.stride[2], wl.stride[2]));
-                if (!g_src || !u_src || !d_src) return true;
-                peer_stage.resize(total_bytes);
-                std::memcpy(peer_stage.data(), g_src, wl.stride[0]);
-                std::memcpy(peer_stage.data() + wl.stride[0], u_src, wl.stride[1]);
-                std::memcpy(peer_stage.data() + wl.stride[0] + wl.stride[1], d_src, wl.stride[2]);
+#ifdef _WIN32
+                if (exclusive) {
+                    if (!stage_resident_peer_expert(peer_stage, wl.base, wl.stride, static_cast<uint64_t>(id),
+                            [&](int role) { return ram_plane(static_cast<int>(pkey), role); },
+                            [&](uint64_t off, void* dst, std::size_t n) { return gg->pread_at(off, dst, n); })) {
+                        return false;
+                    }
+                } else
+#endif
+                {
+                    const uint8_t* g_src = static_cast<const uint8_t*>(gg->at(wl.base[0] + (uint64_t)id * wl.stride[0], wl.stride[0]));
+                    const uint8_t* u_src = static_cast<const uint8_t*>(gg->at(wl.base[1] + (uint64_t)id * wl.stride[1], wl.stride[1]));
+                    const uint8_t* d_src = static_cast<const uint8_t*>(gg->at(wl.base[2] + (uint64_t)id * wl.stride[2], wl.stride[2]));
+                    if (!g_src || !u_src || !d_src) return true;
+                    peer_stage.resize(total_bytes);
+                    std::memcpy(peer_stage.data(), g_src, wl.stride[0]);
+                    std::memcpy(peer_stage.data() + wl.stride[0], u_src, wl.stride[1]);
+                    std::memcpy(peer_stage.data() + wl.stride[0] + wl.stride[1], d_src, wl.stride[2]);
+                }
                 uint8_t* dst = peer.upload_expert(peer_stage.data(), total_bytes);
                 if (dst != nullptr) {
                     peer_ptr[pkey] = dst;

@@ -2,6 +2,8 @@
 // On Windows QueryWorkingSetEx checks the *process mapping*, not the OS's buffered file cache.
 #include "gguf_fixture.hpp"
 #include "strata/hy4flash_gguf/model_file.hpp"
+#include "strata/hy4flash_gguf/peer_tier.hpp"
+#include "strata/hy4flash_gguf/resident_peer_io.hpp"
 
 #include <array>
 #include <atomic>
@@ -184,6 +186,37 @@ int main() try {
     require(after_init <= before, "resident loading brought expert mmap pages into the process working set");
 #endif
 
+    // Window peer admission: mix an owned RAM plane with direct reads from both shards.
+    uint64_t plane_base[3] = {offset(gate), offset(up), offset(down)};
+    std::size_t plane_size[3] = {gate.bytes() / kExperts, up.bytes() / kExperts, down.bytes() / kExperts};
+    const uint64_t expert = 4;
+    std::vector<uint8_t> ram(plane_size[0]), peer_stage;
+    require(model.pread_at(plane_base[0] + expert * plane_size[0], ram.data(), ram.size()), "bad RAM fixture slice");
+    int reads = 0;
+    const auto ram_plane = [&](int role) -> const uint8_t* { return role == 0 ? ram.data() : nullptr; };
+    const auto pread = [&](uint64_t off, void* dst, std::size_t len) { ++reads; return model.pread_at(off, dst, len); };
+    require(strata::hy4_flash::stage_resident_peer_expert(peer_stage, plane_base, plane_size, expert, ram_plane, pread) &&
+            reads == 2, "peer staging did not use RAM for the resident plane and pread for the others");
+    std::size_t pos = 0;
+    for (int role = 0; role < 3; ++role) {
+        require(matches(*roles[role], expert * plane_size[role], peer_stage.data() + pos, plane_size[role]),
+                "peer staging differs byte-for-byte");
+        pos += plane_size[role];
+    }
+    require(!strata::hy4_flash::stage_resident_peer_expert(peer_stage, plane_base, plane_size, expert, ram_plane,
+                [](uint64_t, void*, std::size_t) { return false; }), "failed positioned read published peer staging");
+
+    // Windows resident borrow/restore source strips every mapping/direct-DMA callback.
+    strata::hy4_flash::PeerExpertTier::BorrowedHostSource borrow;
+    borrow.map_at = [](uint64_t, std::size_t) -> const void* { throw std::logic_error("mmap expert trap"); };
+    borrow.is_pinned = [](const void*, std::size_t) { throw std::logic_error("pinned expert trap"); return false; };
+    borrow.copy_pinned_async = [](void*, const void*, std::size_t, void*) { throw std::logic_error("DMA expert trap"); return -1; };
+    borrow.pread_at = pread;
+    borrow.use_positioned_reads_only();
+    require(!borrow.map_at && !borrow.is_pinned && !borrow.copy_pinned_async && borrow.pread_at &&
+            borrow.pread_at(plane_base[2], peer_stage.data(), plane_size[2]) &&
+            matches(down, 0, peer_stage.data(), plane_size[2]), "peer borrowed restore did not enforce pread-only input");
+
     // Shared handles, independent offsets. Include unaligned overlapping reads and both shards.
     constexpr int n_threads = 8, n_reads = 128;
     std::atomic<int> ready{0}, wrong{0};
@@ -233,7 +266,7 @@ int main() try {
     require(expert_pages.resident() > after, "QueryWorkingSetEx did not detect the touched expert view");
 #endif
     std::cout << "PASS 36 resident slices, " << n_threads * n_reads
-              << " parallel reads, two shards, 64-bit offsets, chunk boundary, EOF, mmap Engram\n";
+              << " parallel reads, two shards, 64-bit offsets, peer staging/restore, chunk boundary, EOF, mmap Engram\n";
     return 0;
 } catch (const std::exception& e) {
     std::cerr << "hy4_resident_pread_test: " << e.what() << '\n';

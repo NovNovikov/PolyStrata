@@ -3495,6 +3495,12 @@ bool run_peer_borrow_restore_self_test(std::string& err) {
 
     // Phase 2: retry with valid host source must clear state and restore every byte bit-for-bit.
     PeerExpertTier::BorrowedHostSource good_src{};
+    std::atomic<int> mapped_reads{0};
+    good_src.map_at = [&mapped_reads](uint64_t, std::size_t) -> const void* {
+        ++mapped_reads;
+        return nullptr;
+    };
+    good_src.use_positioned_reads_only();
     good_src.pread_at = [&good_buf](uint64_t off, void* dst, std::size_t bytes) {
         if (off + bytes > good_buf.size()) return false;
         std::memcpy(dst, good_buf.data() + off, bytes);
@@ -3521,8 +3527,8 @@ bool run_peer_borrow_restore_self_test(std::string& err) {
         err = "cudaMemcpy readback failed";
         return false;
     }
-    if (std::memcmp(readback.data(), good_buf.data(), total_bytes) != 0) {
-        err = "restored peer weights do not match original bytes";
+    if (mapped_reads.load() != 0 || std::memcmp(readback.data(), good_buf.data(), total_bytes) != 0) {
+        err = "restored peer weights used mmap or do not match original bytes";
         return false;
     }
     tier.shutdown();
