@@ -233,6 +233,9 @@ void Engine::load_resident_experts() {
     ck(PA_WAIT_STREAM(cs(st_)), "no-disk load");
     sample_vram("after-expert-copy");
     const uint64_t read = gg_->read_bytes() + (dg_ ? dg_->read_bytes() : 0);
+    if (checkpoint_identity_required() &&
+        (gg_->revisions_changed() || (dg_ && dg_->revisions_changed())))
+        throw std::runtime_error("MiMo GGUF changed while it was loading; reload an immutable model");
     gg_->close_data(); gg_->release_small();
     if (dg_) { dg_->close_data(); dg_->release_small(); }
     sample_vram("after-file-close");

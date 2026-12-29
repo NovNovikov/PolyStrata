@@ -1963,6 +1963,113 @@ void prompt_end_mode(const std::filesystem::path& dir, bool disk, int cap) {
     }
 }
 
+void bound_mimo_state(const std::filesystem::path& dir) {
+    using File = strata::poly::SessionFile;
+    using C = Conversations<Fake>;
+    const auto ids = text(1729, 301);
+    const auto tag = std::string("mimo2\0target-a\0draft-a", 22);
+    auto bound = options(dir / "park");
+    bound.session_identity_required = true;
+    bound.session_identity = tag;
+    bool inputs_match = true;
+    bound.session_sources_current = [&] { return inputs_match; };
+
+    {
+        Fake e;
+        C c(e, bound);
+        go_on(e, c, ids, c.resume(ids));
+        c.prompt_was(ids.size());
+        size_t bytes = 0;
+        bool published = false;
+        check(c.snapshot(dir, "a.bin", {}, bytes, published) == C::SOut::saved,
+              "MiMo native SAVE writes bound format");
+        auto h = File::read_head(dir / "a.bin");
+        check(h && h->identity == tag && h->version == File::kVersionBound,
+              "native disk header preserves entire binary load identity");
+        auto legacy = bound;
+        legacy.session_identity_required = false;
+        legacy.session_identity.clear();
+        legacy.session_dir.clear();
+        Fake old;
+        C create_legacy(old, legacy);
+        go_on(old, create_legacy, ids, create_legacy.resume(ids));
+        create_legacy.prompt_was(ids.size());
+        check(create_legacy.snapshot(dir, "legacy.bin", {}, bytes, published) == C::SOut::saved,
+              "old unbound engine still writes the prior format");
+        check(File::read_head(dir / "legacy.bin")->version == File::kVersionPacked,
+              "other backends' SESSION layout unchanged");
+        const auto other = text(73, 301);
+        go_on(e, c, other, c.resume(other));
+        check(files_in(bound.session_dir) == 1, "MiMo park uses bound file too");
+    }
+    {
+        Fake e;
+        C c(e, bound);
+        const auto at = c.resume(ids);
+        check(at > 0, "same MiMo identity discovers its native park after restart");
+        go_on(e, c, ids, at);
+        c.prompt_was(ids.size());
+        check(e.holds(ids), "bound park yields the exact cold token state");
+        auto longer = ids;
+        const auto suffix = text(501, 120);
+        longer.insert(longer.end(), suffix.begin(), suffix.end());
+        go_on(e, c, longer, c.resume(longer));
+        c.prompt_was(longer.size());
+        const auto other = text(812, 301);
+        go_on(e, c, other, c.resume(other));
+        bool seen_delta = false;
+        for (const auto& entry : std::filesystem::directory_iterator(bound.session_dir)) {
+            const auto h = File::read_head(entry.path());
+            if (h && !h->parent.empty()) {
+                seen_delta = h->identity == tag && h->version == File::kVersionBound;
+                check(seen_delta, "bound delta carries its own compatibility label");
+            }
+        }
+        check(seen_delta, "same-identity repark created a delta");
+    }
+    const auto try_restore = [&](CacheOptions o, const char* name, C::SLoad want) {
+        Fake e;
+        C c(e, o);
+        int64_t n = 0;
+        size_t bytes = 0;
+        bool touched = false;
+        std::string err;
+        check(c.sideload(dir / name, 0, err, n, bytes, touched) == want,
+              "RESTORE with same shape compares the actual load identity");
+        if (want == C::SLoad::ok) {
+            check(n == 301 && e.holds(ids), "equal identity restores all 301 tokens exactly");
+        } else {
+            check(!touched && e.at == 0, "incompatible file leaves current native state unchanged");
+        }
+    };
+    try_restore(bound, "a.bin", C::SLoad::ok);
+    for (const auto* target_or_draft : {"mimo2/target-b/draft-a", "mimo2/target-a/draft-b",
+                                       "mimo2/target-a/draft-a/old-norm-abi", ""}) {
+        auto wrong = bound;
+        wrong.session_identity = target_or_draft;
+        try_restore(wrong, "a.bin", C::SLoad::foreign);
+        Fake e;
+        C c(e, wrong);
+        check(c.resume(ids) == 0 && e.at == 0, "foreign native parks cannot restart with matching tokens");
+    }
+    try_restore(bound, "legacy.bin", C::SLoad::foreign);
+    inputs_match = false;
+    try_restore(bound, "a.bin", C::SLoad::foreign);
+    inputs_match = true;
+
+    auto bare = options({});
+    try_restore(bare, "a.bin", C::SLoad::foreign);
+    try_restore(bare, "legacy.bin", C::SLoad::ok);
+
+    File::Restore in;
+    check(in.open(dir / "a.bin", 512) && in.index(), "native receipt snapshots bound source");
+    in.file.reset();
+    std::filesystem::copy_file(dir / "a.bin", dir / "replacement.bin");
+    std::filesystem::rename(dir / "a.bin", dir / "original.bin");
+    std::filesystem::rename(dir / "replacement.bin", dir / "a.bin");
+    check(!in.reopen_same(dir / "a.bin"), "phase reopen refuses even a byte-identical replaced file");
+}
+
 }  // namespace
 
 int main() {
@@ -1971,6 +2078,7 @@ int main() {
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() / ("poly-sessions-" + std::to_string(tick));
     std::filesystem::create_directories(dir);
+    bound_mimo_state(dir / "bound-mimo-state");
     for (int cap : {4,5,6})
         for (bool disk : {false,true}) fixed_milestones(dir/("milestone-"+std::to_string(cap)+"-"+std::to_string(disk)),cap,disk);
 

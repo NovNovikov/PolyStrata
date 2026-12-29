@@ -14,6 +14,8 @@
 // packed size, so the reader knows the record's exact span in the file and can refuse a truncated one.
 #pragma once
 #include "transfer_audit.hpp"
+#include "strata/artifact/file_revision.hpp"
+#include <string_view>
 
 #include <cerrno>
 #include <chrono>
@@ -44,6 +46,7 @@ namespace strata::poly {
 struct SessionView {
     std::vector<int32_t> seq;
     int64_t prompt = 0;
+    std::string identity;     // empty for legacy files
     uint64_t sb = 0, rb = 0;   // the engine's state_bytes() and row_bytes() that wrote the payloads
     struct Mark {
         int64_t pos;
@@ -66,6 +69,12 @@ public:
     static constexpr uint32_t kVersionPacked = 3;     // the payloads packed: a run of zeros is a count
     static constexpr uint32_t kVersionDelta = 4;      // the payloads packed, and the header names the parent
     static constexpr uint32_t kVersionBranch = 5;     // the parent's part ends where this file's rows begin
+    // Packed v5 layout with a bounded load identity after the parent/branch fields (even for a base file).
+    static constexpr uint32_t kVersionBound = 6;
+    static constexpr size_t kIdentityMax = 32 * 1024;
+    static bool branch_version(uint32_t v) { return v == kVersionBranch || v == kVersionBound; }
+    static bool parent_version(uint32_t v) { return v == kVersionDelta || branch_version(v); }
+    static bool packed_version(uint32_t v) { return v == kVersionPacked || parent_version(v); }
     static constexpr size_t kParentBytes = 64;        // the parent's name in the header, zero-padded
 
     // The server's stdin/stdout is UTF-8. Do not lose characters to the Windows
@@ -171,6 +180,7 @@ public:
         uint64_t n_rows = 0;        // how many rows' records there are
         uint32_t version = 0;       // the file's version
         std::string parent;         // the file this one adds to; empty: it holds the whole conversation
+        std::string identity;
         uint64_t branch_at = 0;     // where this file's rows begin: the parent's part ends there
         size_t bytes = 0;        // the payloads plus the header, as the file is sized
     };
@@ -184,6 +194,7 @@ public:
         int64_t file_bytes = 0;  // descriptor size; negative on a storage error
         uint32_t version = 0;
         std::string parent;
+        std::string identity;
         uint64_t branch_at = 0;
     };
 
@@ -215,7 +226,7 @@ public:
             if (!get(f, r.pos) || !get(f, r.bytes)) return false;
             r.header = 16;
         }
-        if (version == kVersionPacked || version == kVersionDelta || version == kVersionBranch) {
+        if (packed_version(version)) {
             if (!get(f, r.packed)) return false;
             r.header += 8;
         } else {
@@ -246,8 +257,14 @@ public:
                              const std::vector<StreamRows>& rows, WStat* st = nullptr,
                              const std::function<void(uint64_t, uint64_t)>& say = {},
                              const std::string& parent = {}, uint64_t branch_at = 0,
-                             const ParkWrite* park = nullptr, uint64_t max_file_bytes = UINT64_MAX) {
+                             const ParkWrite* park = nullptr, uint64_t max_file_bytes = UINT64_MAX,
+                             std::string_view identity = {}) {
         if (st) *st = WStat{};
+        if (identity.size() > kIdentityMax) {
+            if (st) st->fail = "the model identity does not fit the session header";
+            return false;
+        }
+        const bool bound = !identity.empty();
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (ec) return false;
@@ -379,10 +396,10 @@ public:
             packer.limit(limit - (uint64_t) pos - header);
             return true;
         };
-        bool ok = put(f, kMagic) && put(f, delta ? kVersionBranch : kVersionPacked) &&
+        bool ok = put(f, kMagic) && put(f, bound ? kVersionBound : delta ? kVersionBranch : kVersionPacked) &&
                   put(f, (uint64_t) seq.size()) && put(f, (uint64_t) prompt) && put(f, sb) && put(f, rb) &&
                   put(f, (uint64_t) marks.size()) && put(f, (uint64_t) rows.size());
-        if (ok && delta) {   // the parent's name, zero-padded: the file adds to that one
+        if (ok && (delta || bound)) {   // the parent's name, zero-padded: the file adds to that one
             char field[kParentBytes] = {0};
             if (parent.size() >= kParentBytes) {
                 fail = "the parent's name does not fit the header";
@@ -392,7 +409,10 @@ public:
                 ok = PA_FWRITE(field, 1, kParentBytes, f) == kParentBytes;
             }
         }
-        if (ok && delta) ok = put(f, branch_at);   // where this file's rows begin
+        if (ok && (delta || bound)) ok = put(f, branch_at);
+        if (ok && bound)
+            ok = put(f, (uint32_t) identity.size()) &&
+                 PA_FWRITE(identity.data(), 1, identity.size(), f) == identity.size();
         if (ok && !seq.empty())
             ok = PA_FWRITE(seq.data(), 4, seq.size(), f) == seq.size();
         // A record's header names its payload's packed size, which is only known once the payload is written:
@@ -514,14 +534,13 @@ public:
     static bool head_ok(const std::filesystem::path&, FILE* f, Head0& v, uint64_t& room) {
         uint32_t magic = 0, version = 0;
         if (!get(f, magic) || !get(f, version) || magic != kMagic ||
-            (version != kVersion && version != kVersionPacked && version != kVersionDelta &&
-             version != kVersionBranch) ||
+            (version != kVersion && !packed_version(version)) ||
             !get(f, v.n_seq) || !get(f, (uint64_t&) v.prompt) || !get(f, v.sb) || !get(f, v.rb) ||
             !get(f, v.n_marks) || !get(f, v.n_rows))
             return false;
         v.version = version;
         uint64_t head_bytes = 56;
-        if (version == kVersionDelta || version == kVersionBranch) {   // the parent's name follows the counts
+        if (parent_version(version)) {   // the parent's name follows the counts
             char name[kParentBytes];
             if (PA_FREAD(name, 1, kParentBytes, f) != kParentBytes) return false;
             const void* nul = std::memchr(name, 0, kParentBytes);
@@ -529,9 +548,16 @@ public:
             v.parent.assign(name, at);
             head_bytes += kParentBytes;
         }
-        if (version == kVersionBranch) {   // where this file's rows begin
+        if (branch_version(version)) {   // where this file's rows begin
             if (!get(f, v.branch_at)) return false;
             head_bytes += 8;
+        }
+        if (version == kVersionBound) {
+            uint32_t n = 0;
+            if (!get(f, n) || !n || n > kIdentityMax) return false;
+            v.identity.resize(n);
+            if (PA_FREAD(v.identity.data(), 1, n, f) != n) return false;
+            head_bytes += sizeof n + n;
         }
         // A concurrent atomic SAVE may already have replaced this path. Mixing
         // its new size with our old header can falsely reject a valid file as
@@ -544,7 +570,8 @@ public:
 #endif
         if (v.file_bytes < 0) return false;
         const auto file_bytes = (uint64_t) v.file_bytes;
-        room = file_bytes >= head_bytes ? file_bytes - head_bytes : 0;   // the header's own bytes come off first
+        if (file_bytes < head_bytes) return false;
+        room = file_bytes - head_bytes;   // the header's own bytes come off first
         if (v.n_seq > room / 4) return false;            // the seq's bytes alone will not fit this file
         room -= v.n_seq * 4;
         // each record carries its own fields (a state 16 bytes, a rows block 32): the counts of records the
@@ -581,7 +608,7 @@ public:
         std::unique_ptr<FILE, FileClose> file(f);
         uint32_t magic = 0, version = 0;
         if (!get(f, magic) || !get(f, version) || magic != kMagic ||
-            (version != kVersionDelta && version != kVersionBranch))
+            !parent_version(version))
             return std::ferror(f) ? std::nullopt : std::optional<std::string>("");   // no valid parent field
         char name[kParentBytes + 1] = {0};
         if (!seek(f, 56, SEEK_SET) || PA_FREAD(name, 1, kParentBytes, f) != kParentBytes)
@@ -611,6 +638,7 @@ public:
         h.sb = open.sb;
         h.rb = open.rb;
         h.parent = open.parent;
+        h.identity = open.identity;
         h.branch_at = open.branch_at;
         h.version = open.version;
         return h;
@@ -632,6 +660,12 @@ public:
         uint64_t through = 0;   // last covered row plus one, including an optional parent prefix
         int64_t end = 0;
         size_t scratch = 0;
+        std::optional<strata::FileRevision> revision;
+
+        bool same_revision() const {
+            return head.version != kVersionBound ||
+                   (revision && revision == strata::stream_revision(file.get()));
+        }
 
         bool reopen(const std::filesystem::path& path) {
             FILE* f = nullptr;
@@ -644,10 +678,15 @@ public:
             return f != nullptr;
         }
 
+        bool reopen_same(const std::filesystem::path& path) {
+            return reopen(path) && same_revision();
+        }
+
         bool open(const std::filesystem::path& path, uint64_t max_tokens, bool piece = false) {
             if (!reopen(path)) return false;
             FILE* f = file.get();
-            if (!head_ok(path, f, head, room) || (!piece && (!head.parent.empty() || head.branch_at)) ||
+            revision = strata::stream_revision(f);
+            if (!head_ok(path, f, head, room) || !same_revision() || (!piece && (!head.parent.empty() || head.branch_at)) ||
                 !head.n_seq || head.n_seq > max_tokens || head.n_seq > SIZE_MAX / 4 ||
                 (!piece && (!head.n_marks || !head.n_rows)) ||
                 head.n_marks > head.n_seq || head.n_rows > head.n_seq ||
@@ -761,6 +800,7 @@ public:
         h.sb = open.sb;
         h.rb = open.rb;
         h.parent = open.parent;
+        h.identity = open.identity;
         h.branch_at = open.branch_at;
         h.version = open.version;
         h.n_rows = open.n_rows;
@@ -816,6 +856,7 @@ public:
         v.prompt = open.prompt;
         v.sb = open.sb;
         v.rb = open.rb;
+        v.identity = open.identity;
         v.seq.resize((size_t) open.n_seq);
         bool ok = !open.n_seq || PA_FREAD(v.seq.data(), 4, (size_t) open.n_seq, f) == (size_t) open.n_seq;
         v.marks.resize((size_t) open.n_marks);
@@ -868,6 +909,7 @@ public:
         head.sb = open.sb;
         head.rb = open.rb;
         head.parent = open.parent;
+        head.identity = open.identity;
         head.branch_at = open.branch_at;
         for (uint64_t i = 0; ok && i < open.n_marks; ++i) {
             Raw raw;
@@ -909,7 +951,7 @@ public:
     // version 3 payload is packed.  False: the bytes are not the payload they say.
     static bool unpack(uint32_t version, const uint8_t* in, size_t in_bytes, uint8_t* dst, uint64_t bytes) {
         audit::HostSpan audit_unpack(__FILE__, __LINE__, "session-unpack", bytes);
-        if (version != kVersionPacked && version != kVersionDelta && version != kVersionBranch) {
+        if (!packed_version(version)) {
             if (in_bytes != bytes) return false;
             if (bytes) PA_MEMCPY(dst, in, (size_t) bytes);
             return true;
@@ -962,6 +1004,7 @@ public:
         head.sb = open.sb;
         head.rb = open.rb;
         head.parent = open.parent;
+        head.identity = open.identity;
         head.branch_at = open.branch_at;
         head.version = open.version;
         head.n_rows = open.n_rows;

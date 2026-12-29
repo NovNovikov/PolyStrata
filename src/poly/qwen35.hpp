@@ -41,7 +41,7 @@ protected:
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
-    void block_rows(int64_t pos, int n) override;
+    void block_rows(int64_t pos, int n, const int32_t* tokens, const float* previous) override;
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
     int64_t turn(int64_t row) const override;

@@ -6,6 +6,12 @@
 Q2_K gates and ups and MXFP4 downs, 117.7 GB in two files (the first holds the metadata and the tokenizer, the
 second every tensor). Vision and audio are not run. The model's MTP head ships as a small separate file
 (`mtp-MiMo-V2.6-Flash-MOPD-Q4_0.gguf`, 1.2 GB) and runs as the draft block's guesser through `--draft-model`.
+A target GGUF with several embedded NextN layers remains target-only unless a matching separate
+`--draft-model` is supplied; the engine warns instead of silently ignoring those layers. The MTP
+join takes the target's residual before the LM head's output norm. The head still sees its normalized
+input. Checkpoints made by builds that saved the normalized draft row must not be used by the new
+draft path.
+
 
 ## What the architecture needs
 
@@ -261,3 +267,15 @@ concurrent activity, allocation overhead, or device/driver failures.
 A malformed packed record is checked before modifying the device. A device
 failure or new I/O fault after writes have started is fatal, not an ordinary
 refusal: resuming from a partially overwritten KV would be incorrect.
+
+
+### Disk session compatibility
+
+MiMo's native checkpoints (manual SAVE, automatic semantic / prompt-end saves and disk parks) bind their state
+to the loaded target and effective drafter GGUF revisions, every split shard, the native state ABI and effective
+inference settings. A restart of the same files can reuse a saved prefix. A model or drafter replacement, a
+cache-affecting option change, or a legacy checkpoint without an identity instead gives a cold read; old
+files are not silently restored or deleted. This is an open-file identity (file ID, size, write/change times
+and a header sample), not a whole-model checksum. Do not edit GGUFs in place while an engine is using them.
+Disk saves are disabled when the input revision cannot be established or routing can skip experts according
+to their current residency. In-memory checkpoints and unrelated model formats are unchanged.

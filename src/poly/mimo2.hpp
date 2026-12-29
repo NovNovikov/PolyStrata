@@ -36,6 +36,7 @@ protected:
     void layer_head(Layer& L, int il, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
+    bool draft_uses_residual() const override { return true; }
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
@@ -48,7 +49,7 @@ protected:
     void load_drafter() override;
     int draft_layers() const override { return n_draft_; }
     bool draft_file_needs_router() const override { return false; }   // the MTP block's layer is dense
-    void block_rows(int64_t pos, int n) override;
+    void block_rows(int64_t pos, int n, const int32_t* tokens, const float* previous) override;
     void block_attend(int64_t pos, int n) override;
     void draft_step(int32_t token, int i) override;
 

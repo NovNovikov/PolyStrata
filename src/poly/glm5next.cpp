@@ -666,7 +666,7 @@ void Glm5Next::layer_head(Layer& L, int il, int n) {
 // The draft block is one more sparse-attention layer.  Its rows are written by draft_rows() and read by
 // draft_step(), both outside the recorded launches: their positions come from the host.
 void Glm5Next::block_attend(int64_t pos, int n) { dsa(blocks_[(size_t) n_layer_], pos, n, nullptr); }
-void Glm5Next::block_rows(int64_t pos, int n) { dsa_store(blocks_[(size_t) n_layer_], pos, n, nullptr); }
+void Glm5Next::block_rows(int64_t pos, int n, const int32_t*, const float*) { dsa_store(blocks_[(size_t) n_layer_], pos, n, nullptr); }
 
 // The sparse attention's recorded launches are sized for a bucket of rows; a KDA layer's are the same at
 // every position and need no bucket of their own.

@@ -190,7 +190,27 @@ public:
         file.read_at(file.data_start() + t.offset + offset, dst, n);
         read_bytes_ += n;
     }
-    void close_data() { for (auto& f : files_) f->close_data(); closed_ = true; }
+    void close_data() {
+        sealed_ = revisions_match();
+        for (auto& f : files_) f->close_data();
+        closed_ = true;
+    }
+    const GgufFile& file(size_t i) const { return *files_.at(i); }
+    bool revisions_match() const {
+        if (closed_) return sealed_;
+        for (const auto& f : files_)
+            if (!f->opening_revision() || f->current_revision() != f->opening_revision()) return false;
+        return true;
+    }
+    bool revisions_changed() const {
+        // An unknown stamp is safe for generation, but not for persisted state.
+        if (closed_) return false;
+        for (const auto& f : files_) {
+            const auto now = f->current_revision();
+            if (now && f->opening_revision() && now != f->opening_revision()) return true;
+        }
+        return false;
+    }
     uint64_t read_bytes() const { return read_bytes_; }
     bool closed() const { return closed_; }
     void bind(const TensorInfo& t, const uint8_t* p) { borrowed_[t.name] = p; }
@@ -240,7 +260,7 @@ public:
     }
 
 private:
-    bool mapped_ = true, closed_ = false;
+    bool mapped_ = true, closed_ = false, sealed_ = false;
     mutable uint64_t read_bytes_ = 0;
     mutable std::unordered_map<std::string, std::vector<uint8_t>> small_;
     std::unordered_map<std::string, const uint8_t*> borrowed_;

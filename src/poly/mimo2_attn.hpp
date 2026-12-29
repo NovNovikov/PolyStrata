@@ -12,8 +12,18 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
+
+#include "mimo2_attn_workspace.hpp"
 
 namespace strata::poly {
+
+/// Submission/capture failed. No later projection may consume this result,
+/// and a serving worker must not resume a potentially partially written state.
+class Mimo2AttentionError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 /// One launch over a call's fused-qkv rows: every token's row of `row` floats splits into its q (n_head heads
 /// of dim_k), its k (kv_heads heads of dim_k) and its v (kv_heads heads of dim_v); q and k leave with ggml's
@@ -25,17 +35,35 @@ void mimo2_rope_split(const float* src, int row, int rows, float* q, float* k, f
                       int n_head, int kv_heads, int n_rot, float theta_scale, int64_t pos, void* stream,
                       const long long* at = nullptr);
 
-/// Causal attention over the two caches, the tokens from position `pos`: token t attends its own rows and the
-/// ones before, with `window` only the last `window` of them, and with `ring` the sequence's row p lies at cache
-/// row p % ring.  q: n_head * dim_k a token; kcache: kv_heads * dim_k halves a row; vcache: kv_heads * dim_v
-/// halves a row; out: n_head * dim_v a token.  `scale` multiplies the products.  `sinks`, when given, is
-/// n_head floats: each head's softmax sum carries its sink logit.  With `at` the first token's position is on
-/// the card and the launch is sized for `room` rows, as kernels::attend()'s recorded launches are.
-/// dim_k and dim_v are multiples of 32, dim_k of no more than 256/32 values a lane.
-void mimo2_attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
-                  float* out, int dim_k, int dim_v, int n_head, int kv_heads, float scale, void* stream,
-                  int window = 0, int ring = 0, const long long* at = nullptr, int room = 0,
-                  const float* sinks = nullptr);
+/// One engine/stream/device's attention resources. Construct outside graph
+/// capture; wait for its stream and retire its graphs before destruction.
+class Mimo2Attention {
+public:
+    explicit Mimo2Attention(void* stream);
+    ~Mimo2Attention();
+    Mimo2Attention(const Mimo2Attention&) = delete;
+    Mimo2Attention& operator=(const Mimo2Attention&) = delete;
+
+    /// Causal attention over the two caches, with the position read from
+    /// `at` when replayed. A key row p lives at p % ring for a ring cache.
+    /// q: n_head * dim_k floats per token. kcache/vcache: kv_heads times
+    /// dim_k/dim_v halves per row. out: n_head * dim_v floats per token.
+    /// The optional sinks weigh no value, one float per query head.
+    void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
+                float* out, int dim_k, int dim_v, int n_head, int kv_heads, float scale,
+                int window = 0, int ring = 0, const long long* at = nullptr, int room = 0,
+                const float* sinks = nullptr);
+
+private:
+    Mimo2Partials partials_;
+    void* stream_ = nullptr;
+    void* trace_start_ = nullptr;
+    void* trace_end_ = nullptr;
+    int device_ = -1;
+    bool mma_ready_ = false, told_cold_ = false, told_oom_ = false;
+    bool told_k_ = false, told_b_ = false, told_g_ = false;
+    unsigned told_warps_ = 0;
+};
 
 /// How many warps a block of the decode attend gets: "" for the kernel's own four, "auto" for the count that
 /// fills the card (about 4096 warps divided by the call's blocks), or 4, 8, 16, 32.  Set once from the command

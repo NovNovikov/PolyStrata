@@ -698,6 +698,6 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
 
 // The draft block is one more attention layer.
 void Qwen35::block_attend(int64_t pos, int n) { attn(blocks_[(size_t) n_layer_], pos, n); }
-void Qwen35::block_rows(int64_t pos, int n) { attn_store(blocks_[(size_t) n_layer_], pos, n); }
+void Qwen35::block_rows(int64_t pos, int n, const int32_t*, const float*) { attn_store(blocks_[(size_t) n_layer_], pos, n); }
 
 }  // namespace strata::poly

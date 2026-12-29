@@ -62,6 +62,9 @@ struct CacheOptions {
     int fail_blob_at = 0;                ///< a test's lever: the N-th blob allocation comes out null; 0: none
     // A standalone auto mount can block on two different files; report each phase separately.
     std::function<void(const char*, uint64_t)> restore_wait;
+    bool session_identity_required = false;
+    std::string session_identity;
+    std::function<bool()> session_sources_current;
 };
 
 template<class E>
@@ -69,10 +72,14 @@ class Conversations {
 public:
     Conversations(E& engine, CacheOptions o)
         : e_(engine), o_(std::move(o)), slots_((size_t) std::max(o_.park_slots, 0) + 1) {
+        if (!o_.session_dir.empty() && !disk_identity_ready()) {
+            disk_note("session parking unavailable; the loaded MiMo inputs cannot be identified");
+            o_.session_dir.clear();   // RAM parks still work
+        }
         if (!o_.session_dir.empty() && store_.lock(o_.session_dir)) {
             scan_disk();
             SessionStore::Catalog catalog;
-            if (!catalog.scan(o_.session_dir, e_.state_bytes(), e_.row_bytes())) {
+            if (!catalog.scan(o_.session_dir, e_.state_bytes(), e_.row_bytes(), o_.session_identity)) {
                 disk_note("session directory could not be fully measured; no files removed");
             } else if (catalog.bytes > disk_budget() && o_.log) {
                 std::fprintf(o_.log, "strata-poly: session directory is already over budget: %llu of %llu bytes "
@@ -358,6 +365,10 @@ public:
         published = false;
         if (written_marks) written_marks->clear();
         if (flaw) *flaw = nullptr;
+        if (!disk_identity_ready()) {
+            if (flaw) *flaw = "the loaded MiMo input revision is unavailable or has changed; reload the model";
+            return SOut::io;
+        }
         const std::string file_name = SessionStore::Catalog::key(name);
         const auto is_park_temp = [&] {
             return file_name.size() > 4 && file_name.compare(file_name.size() - 4, 4, ".tmp") == 0 &&
@@ -491,7 +502,8 @@ public:
         if (prompt_only) prefix.assign(s.seq.begin(), s.seq.begin() + end);
         const bool ok = SessionFile::write_stream(dir, name, std::min(s.prompt, end), e_.state_bytes(), e_.row_bytes(),
                                                   prompt_only ? prefix : s.seq,
-                                                  parts, rows, &st, emit, {}, 0, nullptr, max_file_bytes);
+                                                  parts, rows, &st, emit, {}, 0, nullptr, max_file_bytes,
+                                                  o_.session_identity);
         file_bytes = st.bytes;
         published = st.published;
         if (ok) {
@@ -530,7 +542,7 @@ public:
     /// `tokens` and `bytes` name what the mount's own RESTORED line names: the file's tokens, its size.
     bool holds_file(const std::filesystem::path& path, int64_t& tokens, size_t& bytes) const {
         const Slot& live = slots_[cur_];
-        if (!live.held || live.seq.empty()) return false;   // no engine state to answer with
+        if (!disk_identity_ready() || !live.held || live.seq.empty()) return false;   // no engine state to answer with
         std::error_code ec;
         if (!std::filesystem::is_regular_file(path, ec)) return false;
         std::optional<SessionFile::Head> head;
@@ -540,7 +552,8 @@ public:
             return false;   // the real RESTORE reports the memory refusal
         }
         if (!head || !head->parent.empty()) return false;   // a chain file holds only part of a conversation
-        if (head->sb != e_.state_bytes() || head->rb != e_.row_bytes()) return false;
+        if (head->sb != e_.state_bytes() || head->rb != e_.row_bytes() ||
+            head->identity != o_.session_identity) return false;
         const int64_t n = (int64_t) head->seq.size();
         if (n == 0 || n > (int64_t) live.seq.size()) return false;   // the file runs deeper: read it
         if (std::memcmp(head->seq.data(), live.seq.data(), (size_t) n * sizeof(int32_t)) != 0) return false;
@@ -702,6 +715,12 @@ private:
         }
     };
 
+    bool disk_identity_ready() const {
+        return (!o_.session_identity_required || (!o_.session_identity.empty() &&
+                  o_.session_identity.size() <= SessionFile::kIdentityMax)) &&
+               (!o_.session_sources_current || o_.session_sources_current());
+    }
+
     SLoad mount(const std::filesystem::path& path, int64_t floor_mib, std::string& err, int64_t& tokens,
                 size_t& file_bytes, bool& touched, AutoRestore* query) {
         SessionFile::Restore in;
@@ -713,8 +732,16 @@ private:
             err = "unreadable: invalid or incomplete stand-alone session";
             return SLoad::unreadable;
         };
+        if (!disk_identity_ready()) {
+            err = "the loaded MiMo input revision is unavailable or has changed; reload the model";
+            return SLoad::foreign;
+        }
         if (!in.open(path, o_.restore_max_tokens)) return invalid();
         file_bytes = (size_t) in.head.file_bytes;
+        if (in.head.identity != o_.session_identity) {
+            err = "session belongs to a different or unidentified model/draft state ABI";
+            return SLoad::foreign;
+        }
         if (in.head.sb != e_.state_bytes() || in.head.rb != e_.row_bytes()) {
             err = "the model or its shapes have changed since the file was written";
             return SLoad::unreadable;
@@ -873,6 +900,7 @@ private:
         if (!keep_rows && in.head.version != SessionFile::kVersion)
             for (size_t i = 0; i < in.rows; ++i)
                 if (!in.decode(in.row(i), nullptr, decoder)) return invalid();
+        if (!in.same_revision() || !disk_identity_ready()) return invalid();
         for (size_t i = 0; i < in.rows; ++i) {
             const auto& r = in.row(i);
             if (!keep_rows && !in.decode(r, buffer.data(), decoder)) return invalid();
@@ -902,6 +930,7 @@ private:
             }
             e_.load_rows(src, r.pos, r.count, r.pos, std::min(r.keep, in.end - r.pos));
         }
+        if (!in.same_revision() || !disk_identity_ready()) return invalid();
         e_.load_state(candidate.marks.back().state->data(), in.end);
         candidate.held = true;
         candidate.stamp = ++clock_;
@@ -1445,7 +1474,7 @@ private:
         std::vector<Info> infos;
         for (const auto& [when, path] : files) {
             const std::optional<SessionFile::Head> h = SessionFile::read_head(path);
-            if (!h || h->seq.empty()) continue;
+            if (!h || h->seq.empty() || h->identity != o_.session_identity) continue;
             infos.push_back({path, when, (uint64_t) h->rows_last, h->branch_at, h->version, h->parent, h->mark_pos});
         }
         std::vector<std::string> continued;   // the files that are a part of another's chain
@@ -1453,7 +1482,7 @@ private:
             if (child.parent.empty()) continue;
             for (const Info& parent : infos) {
                 if (SessionFile::to_utf8(parent.path.filename()) != child.parent) continue;
-                const bool strict = child.version == SessionFile::kVersionBranch
+                const bool strict = SessionFile::branch_version(child.version)
                                         ? (child.branch_at && child.branch_at == parent.rows_last)
                                         : child.version == SessionFile::kVersionDelta;
                 if (strict) continued.push_back(child.parent);
@@ -1471,7 +1500,7 @@ private:
             const std::string name = SessionFile::to_utf8(path.filename());
             if (std::find(continued.begin(), continued.end(), name) != continued.end()) continue;   // a chain's part
             const std::optional<SessionFile::Head> h = SessionFile::read_head(path);
-            if (!h || h->seq.empty()) continue;
+            if (!h || h->seq.empty() || h->identity != o_.session_identity) continue;
             if (h->sb != e_.state_bytes() || h->rb != e_.row_bytes()) continue;
             Slot& s = slots_[at];
             s.seq = h->seq;
@@ -1487,7 +1516,7 @@ private:
             // A strict continuation hides its parent as a separate slot, not the
             // semantic checkpoints of that parent. Include the inherited prefix.
             auto parent = h->parent;
-            uint64_t ceiling = h->version == SessionFile::kVersionBranch ? h->branch_at : s.seq.size();
+            uint64_t ceiling = SessionFile::branch_version(h->version) ? h->branch_at : s.seq.size();
             for (size_t n = 0; !parent.empty() && n < infos.size(); ++n) {
                 const auto it = std::find_if(infos.begin(), infos.end(), [&](const Info& info) {
                     return SessionFile::to_utf8(info.path.filename()) == parent;
@@ -1495,7 +1524,7 @@ private:
                 if (it == infos.end()) break;
                 for (const int64_t p : it->marks)
                     if (p > 0 && (uint64_t) p <= ceiling) s.disk_marks.push_back(p);
-                if (it->version == SessionFile::kVersionBranch) ceiling = std::min(ceiling, it->branch_at);
+                if (SessionFile::branch_version(it->version)) ceiling = std::min(ceiling, it->branch_at);
                 parent = it->parent;
             }
             std::sort(s.disk_marks.begin(), s.disk_marks.end());
@@ -1525,7 +1554,7 @@ private:
         audit::Scope audit_phase("restore");
         audit::HostSpan audit_span(__FILE__, __LINE__, "session-restore-total");
         std::vector<std::filesystem::path> chain;
-        if (!SessionFile::chain_of(o_.session_dir / SessionFile::from_utf8(s.disk), chain)) return false;
+        if (!disk_identity_ready() || !SessionFile::chain_of(o_.session_dir / SessionFile::from_utf8(s.disk), chain)) return false;
         if ((uint64_t) need > o_.restore_max_tokens) return false;
         auto room = o_.restore_available ? o_.restore_available() : std::optional<uint64_t>(UINT64_MAX);
         if (!room) return false;
@@ -1545,8 +1574,9 @@ private:
             // sees only the selected prefix; indexing never allocates a token list.
             if (!in.open(*it, INT64_MAX, true) ||
                 !RestoreBudget::add(temporary, in.index_bytes()) || temporary > *room ||
-                in.head.sb != e_.state_bytes() || in.head.rb != e_.row_bytes()) return false;
-            part.from = in.head.version == SessionFile::kVersionBranch ? in.head.branch_at : through;
+                in.head.sb != e_.state_bytes() || in.head.rb != e_.row_bytes() ||
+                in.head.identity != o_.session_identity) return false;
+            part.from = SessionFile::branch_version(in.head.version) ? in.head.branch_at : through;
             if (part.from > through || !in.index(part.from, true)) return false;
             through = in.through;
             // Do not exhaust the Windows CRT file table on a long delta chain.
@@ -1745,7 +1775,7 @@ private:
         for (auto& part : staged.chain) {
             auto& in = part.in;
             if (part.to < part.from) continue;
-            if (!in.file && !in.reopen(part.path)) return false;
+            if (in.file ? !in.same_revision() : !in.reopen_same(part.path)) return false;
             if (!in.matches(s.seq, std::min((size_t) need, (size_t) part.to))) return false;
             for (size_t j = 0; j < in.marks; ++j) {
                 const auto& m = in.records[j];
@@ -1778,6 +1808,7 @@ private:
                         return false;
                 }
             }
+            if (!in.same_revision()) return false;
             if (chain.size() > 64) in.file.reset();
         }
         const auto by_pos = [](const Checkpoint& a, const Checkpoint& b) { return a.pos < b.pos; };
@@ -1798,16 +1829,17 @@ private:
             auto& in = part.in;
             const int64_t end = std::min<int64_t>(need, (int64_t) part.to);
             if ((int64_t) part.from >= end) continue;
-            if (!in.file && !in.reopen(part.path)) return false;
+            if (in.file ? !in.same_revision() : !in.reopen_same(part.path)) return false;
             for (size_t j = 0; j < in.rows; ++j) {
                 const auto& r = in.row(j);
                 if (r.pos >= end) break;
                 if (!in.decode(r, staged.rows.data(), staged.decoder)) return false;
                 e_.load_rows(staged.rows.data(), r.pos, r.count, r.pos, std::min(r.keep, end - r.pos));
             }
+            if (!in.same_revision()) return false;
             in.file.reset();
         }
-        return true;
+        return disk_identity_ready();
     }
 
     uint64_t disk_budget() const {
@@ -1825,9 +1857,10 @@ private:
                     const std::vector<SessionFile::StreamRows>& rows, SessionFile::WStat& st,
                     const std::string& parent, uint64_t first_new) {
         auto skip = [&](const char* reason) { st.fail = reason; return false; };
+        if (!disk_identity_ready()) return skip("the loaded MiMo input revision is unavailable or has changed");
         if (!store_.lock(o_.session_dir)) return skip("the session directory is locked or not writable");
         SessionStore::Catalog catalog;
-        if (!catalog.scan(o_.session_dir, e_.state_bytes(), e_.row_bytes()))
+        if (!catalog.scan(o_.session_dir, e_.state_bytes(), e_.row_bytes(), o_.session_identity))
             return skip("the session directory could not be fully measured");
         catalog.protect(cur().disk);
         if (keep < slots_.size()) catalog.protect(slots_[keep].disk);
@@ -1895,7 +1928,8 @@ private:
         const SessionFile::ParkWrite policy{std::min(budget - locked, free - reserve - margin), admit,
                                              o_.fail_session_publish};
         const bool ok = SessionFile::write_stream(o_.session_dir, name, prompt, e_.state_bytes(), e_.row_bytes(),
-                                                  seq, parts, rows, &st, {}, parent, first_new, &policy);
+                                                  seq, parts, rows, &st, {}, parent, first_new, &policy,
+                                                  UINT64_MAX, o_.session_identity);
         if (refused) st.fail = refused;
         // Only a completely staged and published park can replace the cache. If publication succeeded but
         // the directory flush failed, preserve both old and new; the next park will remeasure and retry.

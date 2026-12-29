@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace strata::poly {
 namespace {
@@ -37,6 +38,13 @@ constexpr int WARP = 32;
 constexpr int kMaxRot = 256;      // a rope block keeps a head's turned part in shared
 constexpr int kMaxDims = 256;     // dim_k values a rope block keeps in shared
 constexpr int kMmaRows = 64;      // rows from which the tensor cores' tile has enough blocks to win
+
+void checked(cudaError_t result, const char* what) {
+    if (result != cudaSuccess) {
+        (void)cudaGetLastError(); // callers get the exception, not the same stale status on the next launch
+        throw Mimo2AttentionError(std::string("mimo2 attention: ") + what + ": " + cudaGetErrorString(result));
+    }
+}
 
 // The tensor cores' m16n8k16 step and ldmatrix need Turing; AMD builds have neither and never launch these
 // kernels (the entry checks the card).  Turing runs the step as two of k = 8 on the same registers.
@@ -183,6 +191,14 @@ mimo2_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restric
     const int C = splits > 1 ? ((n_keys + splits - 1) / splits + 63) & ~63 : n_keys;
     const int k0 = splits > 1 ? blockIdx.z * C : 0;
     const int k1 = splits > 1 ? min(k0 + C, n_keys) : n_keys;
+    if (splits > 1 && k0 >= k1) {
+        // An empty slice is the identity of the merge. A fabricated max=0
+        // would underflow real negative logits when the slices are rescaled.
+        float* ps = part + ((size_t(t) * n_head + h) * splits + blockIdx.z) * (dim_v + 2);
+        if (threadIdx.x == 0) { ps[0] = -INFINITY; ps[1] = 0.f; }
+        for (int i = int(threadIdx.x); i < dim_v; i += int(blockDim.x)) ps[2 + i] = 0.f;
+        return;
+    }
 
     const float* qh = q + (size_t(t) * n_head + h) * dim_k;
     const uint16_t* kc = kcache + size_t(kvh) * dim_k;  // + row * kv_heads * dim_k
@@ -318,15 +334,26 @@ __global__ void mimo2_attend_reduce_kernel(const float* __restrict__ part, float
     const float* ps = part + (size_t(t) * n_head + h) * splits * (dim_v + 2);
     const int stride = dim_v + 2;
     float m = sinks ? sinks[h] : -INFINITY;
-    for (int s = 0; s < splits; ++s) m = fmaxf(m, ps[size_t(s) * stride]);
+    for (int s = 0; s < splits; ++s) {
+        const float* slice = ps + size_t(s) * stride;
+        if (slice[1] != 0.f) m = fmaxf(m, slice[0]);
+    }
     if (m == -INFINITY) m = 0.f;
     float sum = sinks ? expf(sinks[h] - m) : 0.f;
-    for (int s = 0; s < splits; ++s) sum += ps[size_t(s) * stride + 1] * expf(ps[size_t(s) * stride] - m);
+    for (int s = 0; s < splits; ++s) {
+        const float* slice = ps + size_t(s) * stride;
+        if (slice[1] != 0.f) sum += slice[1] * expf(slice[0] - m);
+    }
     float* o = out + (size_t(t) * n_head + h) * dim_v;
     for (int i = int(threadIdx.x); i < dim_v; i += int(blockDim.x)) {
         float v = 0.f;
-        for (int s = 0; s < splits; ++s) v += ps[size_t(s) * stride + 2 + i] * expf(ps[size_t(s) * stride] - m);
-        o[i] = v / sum;
+        for (int s = 0; s < splits; ++s) {
+            const float* slice = ps + size_t(s) * stride;
+            if (slice[1] != 0.f) v += slice[2 + i] * expf(slice[0] - m);
+        }
+        // No key and no sink is a zero-weight row, not 0/0. Nonfinite
+        // inputs do not get silently converted to zeros by this sentinel.
+        o[i] = sum == 0.f ? 0.f : v / sum;
     }
 }
 
@@ -582,52 +609,32 @@ mimo2_attend_mma_kernel(const float* __restrict__ q, const uint16_t* __restrict_
 void mimo2_rope_split(const float* src, int row, int rows, float* q, float* k, float* v, int dim_k, int dim_v,
                       int n_head, int kv_heads, int n_rot, float theta_scale, int64_t pos, void* stream,
                       const long long* at) {
-    if (dim_k > kMaxDims || n_rot > kMaxRot || n_rot % 2 || dim_k % 4)
+    if (dim_k <= 0 || dim_v <= 0 || dim_k > kMaxDims || n_rot < 0 ||
+        n_rot > dim_k || n_rot > kMaxRot || n_rot % 2 || dim_k % 4 || n_head <= 0 || kv_heads <= 0)
         throw std::invalid_argument("mimo2_rope_split: bad head dimensions");
-    if (at && !rows) throw std::invalid_argument("mimo2_rope_split: no rows");
+    if (rows <= 0) return;
     const dim3 grid(n_head + 2 * kv_heads, rows);
     mimo2_rope_split_kernel<<<grid, 192, 0, (cudaStream_t) stream>>>(
         src, row, q, k, v, dim_k, dim_v, n_head, kv_heads, n_rot, theta_scale, (long long) pos, at);
+    checked(cudaGetLastError(), "RoPE launch");
 }
 
 namespace {
-// The card answers once: the tensor cores want Ampere or later, and the shared memory the tile wants wants
-// asking once per kernel too.
-bool mma_ready() {
-    static const bool ready = [] {
+// The shared-memory opt-in is CUDA-device state, not a process-global yes/no.
+bool configure_mma(int dev) {
 #if !defined(__HIPCC__) && STRATA_MIMO_MMA
-        int dev = 0, cc_major = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
-        if (cc_major < 8) return false;     // the tile's cp.async and m16n8k16 are Ampere's
-        return cudaFuncSetAttribute(mimo2_attend_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    int(MMA_SMEM)) == cudaSuccess;
+    int cc = 0, bytes = 0;
+    checked(cudaDeviceGetAttribute(&cc, cudaDevAttrComputeCapabilityMajor, dev), "compute capability");
+    if (cc < 8) return false;
+    checked(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev), "MMA shared memory limit");
+    if (bytes < int(MMA_SMEM)) return false;
+    checked(cudaFuncSetAttribute(mimo2_attend_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 int(MMA_SMEM)), "MMA shared memory configuration");
+    return true;
 #else
-        return false;
+    (void)dev;
+    return false;
 #endif
-    }();
-    return ready;
-}
-
-// STRATA_MIMO_ATTN_TRACE=1: every attend prints its chosen kernel and its CUDA time to stderr.  The events
-// and the wait they ask for exist only while tracing - an untraced call launches exactly what it would have
-// launched without the knob.  The engine calls attend from its own thread alone, so one pair of events is
-// enough for the whole process.
-struct Trace {
-    cudaEvent_t a = nullptr, b = nullptr;
-    bool on = false;
-    Trace() {
-        const char* e = getenv("STRATA_MIMO_ATTN_TRACE");
-        on = e && e[0] == '1';
-        if (on && cudaEventCreate(&a) != cudaSuccess) a = nullptr;
-        if (on && cudaEventCreate(&b) != cudaSuccess) b = nullptr;
-        if (!a || !b) on = false;
-    }
-};
-
-Trace& trace() {
-    static Trace t;
-    return t;
 }
 
 // STRATA_MIMO_ATTN_NO_MMA=1: the entry never picks the tensor-core tile - the bench's own control, and the
@@ -707,19 +714,39 @@ int split_group() {
     return n == 4 || n == 8 || n == 16 ? n : n == 1 ? 8 : 0;
 }
 
-// the partials' home, allocated once and grown, never freed: an answer's attend is captured into a CUDA
-// graph, and a cudaMalloc inside a capture fails - so a call that meets an unwarmed workspace while the
-// stream is capturing runs with splits 1 instead, the launch every earlier build used, and says so once.
-struct Partials {
-    float* p = nullptr;
-    size_t floats = 0;
-    bool told_cold = false;
-};
-Partials& partials() {
-    static Partials w;
-    return w;
-}
 }  // namespace
+
+Mimo2Attention::Mimo2Attention(void* stream) : stream_(stream) {
+    checked(cudaGetDevice(&device_), "query CUDA device");
+    // A user disabling MMA must be able to start even if that optional
+    // kernel's shared-memory configuration is unsupported on their card.
+    mma_ready_ = !mma_off() && configure_mma(device_);
+    const char* trace = std::getenv("STRATA_MIMO_ATTN_TRACE");
+    if (trace && trace[0] == '1') {
+        cudaEvent_t start = nullptr, end = nullptr;
+        checked(cudaEventCreate(&start), "create trace start");
+        try {
+            checked(cudaEventCreate(&end), "create trace end");
+        } catch (...) {
+            cudaEventDestroy(start);
+            throw;
+        }
+        trace_start_ = start;
+        trace_end_ = end;
+    }
+}
+
+Mimo2Attention::~Mimo2Attention() {
+    // Engine::~Engine has already waited for this stream and destroyed the
+    // graphs/templates holding all generations' addresses.
+    int old = -1;
+    if (cudaGetDevice(&old) != cudaSuccess) return;
+    if (old != device_ && cudaSetDevice(device_) != cudaSuccess) return;
+    partials_.release([](float* p) { (void)cudaFree(p); });
+    if (trace_start_) cudaEventDestroy((cudaEvent_t)trace_start_);
+    if (trace_end_) cudaEventDestroy((cudaEvent_t)trace_end_);
+    if (old != device_) cudaSetDevice(old);
+}
 
 void mimo2_attend_warps(const char* setting) {
     if (!setting || !*setting) {
@@ -734,27 +761,42 @@ void mimo2_attend_warps(const char* setting) {
     g_warps[n] = 0;
 }
 
-void mimo2_attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
-                  float* out, int dim_k, int dim_v, int n_head, int kv_heads, float scale, void* stream,
-                  int window, int ring, const long long* at, int room, const float* sinks) {
-    if (dim_k % WARP || dim_v % WARP || dim_v > 8 * WARP || dim_k > kMaxDims)
+void Mimo2Attention::attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
+                            float* out, int dim_k, int dim_v, int n_head, int kv_heads, float scale,
+                            int window, int ring, const long long* at, int room, const float* sinks) {
+    if (dim_k <= 0 || dim_v <= 0 || dim_k % WARP || dim_v % WARP || dim_v > 8 * WARP || dim_k > kMaxDims)
         throw std::invalid_argument("mimo2_attend: a head's values must split over a warp");
-    if (n_head % kv_heads) throw std::invalid_argument("mimo2_attend: the heads do not divide");
+    if (n_head <= 0 || kv_heads <= 0 || n_head % kv_heads) throw std::invalid_argument("mimo2_attend: the heads do not divide");
     // one block per query head and token: a position on the card changes where the rows read, not how many
     // there are - and a room over 65535 (gridDim.y's ceiling) would refuse the launch outright
     (void) room;
     if (rows < 1) return;
-    const cudaStream_t st = (cudaStream_t) stream;
+    // The explicit stream is immutable. The check also covers device changes
+    // on a shared caller thread, including the default stream's null handle.
+    int current = -1;
+    checked(cudaGetDevice(&current), "query CUDA device");
+    if (current != device_) throw Mimo2AttentionError("mimo2 attention: wrong CUDA device for the workspace");
+    const auto st = (cudaStream_t)stream_;
+    const auto is_capturing = [&] {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        if (st) checked(cudaStreamIsCapturing(st, &status), "query graph capture");
+        if (status == cudaStreamCaptureStatusInvalidated)
+            throw Mimo2AttentionError("mimo2 attention: stream capture has been invalidated");
+        return status != cudaStreamCaptureStatusNone;
+    };
     const bool mma = rows >= kMmaRows && dim_k == 192 && dim_v == 128 && n_head % MMA_G == 0 &&
-                     (n_head / kv_heads) % MMA_G == 0 && !mma_off() && mma_ready();
-    Trace& tr = trace();
-    if (tr.on) cudaEventRecord(tr.a, st);
+                     (n_head / kv_heads) % MMA_G == 0 && !mma_off() && mma_ready_;
+    // An event synchronization would invalidate a captured stream; the graph
+    // is not a timing sample anyway. All event errors in eager runs are fatal.
+    const bool traced = trace_start_ && !is_capturing();
+    if (traced) checked(cudaEventRecord((cudaEvent_t)trace_start_, st), "record trace start");
 #if !defined(__HIPCC__) && STRATA_MIMO_MMA
     if (mma) {
         const dim3 grid((rows + MMA_T - 1) / MMA_T, n_head / MMA_G);
         mimo2_attend_mma_kernel<<<grid, 4 * WARP, MMA_SMEM, st>>>(
             q, kcache, vcache, (long long) pos, rows, out, n_head, kv_heads, scale * 1.44269504f, window,
             ring, at, sinks);
+        checked(cudaGetLastError(), "MMA launch");
     } else
 #endif
     {
@@ -766,9 +808,8 @@ void mimo2_attend(const float* q, const uint16_t* kcache, const uint16_t* vcache
         if (batch > 1 && warps > 16) warps = 16;
         // one line per warp count, so a run's log says the launch changed without a print per attend: the
         // default 4 never prints, and a run that set the variable but met no split launch prints nothing either
-        static int told = 0;
-        if (warps != 4 && (told & (1 << (warps / 4))) == 0) {
-            told |= 1 << (warps / 4);
+        if (warps != 4 && (told_warps_ & (1u << (warps / 4))) == 0) {
+            told_warps_ |= 1u << (warps / 4);
             const char* from = getenv("STRATA_MIMO_ATTN_WARPS");
             std::fprintf(stderr, "strata-poly: mimo2-attend: split kernel at %d warps a block, %d blocks a"
                                  " token (%s=%s)\n", warps, n_head, from ? "STRATA_MIMO_ATTN_WARPS" :
@@ -779,41 +820,39 @@ void mimo2_attend(const float* q, const uint16_t* kcache, const uint16_t* vcache
         if (splits > 1 && size_t(n_head) * rows >= 4096) splits = 1;   // the card is full already
         float* part = nullptr;
         if (splits > 1) {
-            Partials& pw = partials();
             const size_t need = size_t(rows) * n_head * splits * (dim_v + 2);
-            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-            cudaStreamIsCapturing(st, &cs);
-            if (need > pw.floats && cs != cudaStreamCaptureStatusNone) {
-                splits = 1;                       // no cudaMalloc inside a capture: that head takes the
-                if (!pw.told_cold) {              // launch every earlier build used, once said aloud
-                    pw.told_cold = true;
-                    std::fprintf(stderr, "strata-poly: mimo2-attend: the split-k workspace was not ready "
-                                         "when a graph was captured - that head runs with one slice\n");
+            const bool capturing = is_capturing();
+            part = partials_.get(need, capturing, [](size_t count) -> float* {
+                float* next = nullptr;
+                const cudaError_t e = cudaMalloc(&next, count * sizeof(float));
+                if (e == cudaErrorMemoryAllocation) {
+                    // Safe, explicit fallback: this was a workspace
+                    // allocation, not a kernel launch that might have run.
+                    (void)cudaGetLastError();
+                    return nullptr;
                 }
-            } else if (need > pw.floats) {
-                // grow without freeing: a captured graph holds the address it launched with, so the old
-                // buffer must stay valid as long as the process does.  The shapes that reach here are a
-                // handful (rows 1..8 times the splits the rule gives) and each buffer is megabytes.
-                pw.p = nullptr;
-                if (cudaMalloc(&pw.p, need * sizeof(float)) == cudaSuccess) pw.floats = need;
-                else {
-                    splits = 1;                   // out of card room: the old launch still answers
-                    part = nullptr;
+                checked(e, "allocate Split-K workspace");
+                return next;
+            });
+            if (!part) {
+                splits = 1;
+                bool& told = capturing ? told_cold_ : told_oom_;
+                if (!told) {
+                    told = true;
+                    std::fprintf(stderr, "strata-poly: mimo2-attend: Split-K workspace %s; using one slice\n",
+                                 capturing ? "was not ready before graph capture" : "could not grow (out of VRAM)");
                 }
             }
-            part = splits > 1 ? pw.p : nullptr;
-            static int told_k = 0;
-            if (splits > 1 && !told_k) {
-                told_k = 1;
+            if (splits > 1 && !told_k_) {
+                told_k_ = true;
                 std::fprintf(stderr, "strata-poly: mimo2-attend: split kernel walks a head's keys in %d"
                                      " block groups, merged after (STRATA_MIMO_ATTN_SPLITK=%s)\n",
                              splits, getenv("STRATA_MIMO_ATTN_SPLITK"));
             }
         }
         const dim3 grid(n_head, rows, splits);
-        static int told_b = 0;
-        if (batch > 1 && !told_b) {
-            told_b = 1;
+        if (batch > 1 && !told_b_) {
+            told_b_ = true;
             std::fprintf(stderr, "strata-poly: mimo2-attend: split kernel takes %d keys a warp's round"
                                  " (STRATA_MIMO_ATTN_BATCH=%s)\n", batch, getenv("STRATA_MIMO_ATTN_BATCH"));
         }
@@ -822,9 +861,8 @@ void mimo2_attend(const float* q, const uint16_t* kcache, const uint16_t* vcache
             dim_v % WARP == 0 && dim_k % 2 == 0) {
             // the grouped launch: the group's heads share every staged KV row, so the same keys cross the
             // wires once per token instead of once per head.  Same partial layout, same reduce kernel.
-            static int told_g = 0;
-            if (!told_g) {
-                told_g = 1;
+            if (!told_g_) {
+                told_g_ = true;
                 std::fprintf(stderr, "strata-poly: mimo2-attend: grouped kernel, %d heads a block, %d keys"
                                      " a shared tile (STRATA_MIMO_ATTN_GROUP=%s)\n", n_head / kv_heads, tile,
                              getenv("STRATA_MIMO_ATTN_GROUP"));
@@ -853,26 +891,23 @@ void mimo2_attend(const float* q, const uint16_t* kcache, const uint16_t* vcache
                 default: go(mimo2_attend_split_kernel<1>);
             }
         }
-        if (splits > 1)
+        // A failed first launch must not submit the reduction, which would
+        // otherwise consume stale partials and could override the status.
+        checked(cudaGetLastError(), tile ? "split/group launch" : "split launch");
+        if (splits > 1) {
             mimo2_attend_reduce_kernel<<<dim3(n_head, rows), 128, 0, st>>>(part, out, n_head, dim_v, splits,
                                                                            sinks);
-        // a launch that does not fit - registers, shared, grid - fails here and nowhere else: the
-        // buffers keep what they held before and every number downstream is quietly wrong.  The engine
-        // says so the moment it happens; the check is a per-thread-state read, no sync.
-        if (cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-            std::fprintf(stderr, "strata-poly: mimo2-attend: LAUNCH FAILED (%s): rows=%d warps=%d splits=%d"
-                                 " batch=%d - the attend did not run\n", cudaGetErrorString(e), rows, warps,
-                         splits, batch);
-    }
-    if (tr.on) {
-        cudaEventRecord(tr.b, st);
-        if (cudaEventSynchronize(tr.b) == cudaSuccess) {
-            float ms = 0.f;
-            cudaEventElapsedTime(&ms, tr.a, tr.b);
-            std::fprintf(stderr, "mimo2-attend: kernel=%s rows=%d %s pos=%lld %.2f ms\n",
-                         mma ? "tiled_mma" : "split", rows, window > 0 ? "swa" : "global",
-                         at ? (long long) -1 : (long long) pos, double(ms));   // pos on the card stays there
+            checked(cudaGetLastError(), "Split-K reduce launch");
         }
+    }
+    if (traced) {
+        checked(cudaEventRecord((cudaEvent_t)trace_end_, st), "record trace end");
+        checked(cudaEventSynchronize((cudaEvent_t)trace_end_), "wait for attention");
+        float ms = 0.f;
+        checked(cudaEventElapsedTime(&ms, (cudaEvent_t)trace_start_, (cudaEvent_t)trace_end_), "read trace time");
+        std::fprintf(stderr, "mimo2-attend: kernel=%s rows=%d %s pos=%lld %.2f ms\n",
+                     mma ? "tiled_mma" : "split", rows, window > 0 ? "swa" : "global",
+                     at ? (long long) -1 : (long long) pos, double(ms));
     }
 }
 

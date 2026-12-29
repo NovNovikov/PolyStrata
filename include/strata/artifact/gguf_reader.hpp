@@ -36,6 +36,10 @@
 #include <cerrno>
 
 #include "strata/artifact/gguf_split.hpp"
+#include "strata/artifact/file_revision.hpp"
+#ifdef _WIN32
+#include <mutex>
+#endif
 #include "strata/core/geometry.hpp"
 #include "strata/artifact/model_family.hpp"
 
@@ -407,6 +411,11 @@ public:
     void read_at(uint64_t offset, void* dst, size_t bytes) const {
         if (offset > size_ || bytes > size_ - offset) throw std::runtime_error("GGUF: read outside " + path_);
         auto* out = (uint8_t*) dst;
+#ifdef _WIN32
+        // Explicit-offset reads are shared by the loader and the staging workers. The synchronous Win32
+        // file pointer is per handle; keep each seek/read pair together.
+        const std::lock_guard<std::mutex> read_lock(read_mu_);
+#endif
         while (bytes) {
 #ifdef _WIN32
             if (!file_) throw std::runtime_error("GGUF: data file is closed: " + path_);
@@ -427,6 +436,26 @@ public:
             bytes -= (size_t) got;
         }
     }
+    /// Pinned to the actual descriptor that supplied the weights, including across path replacement.
+    const std::optional<FileRevision>& opening_revision() const { return revision_; }
+    std::optional<FileRevision> current_revision() const {
+#ifdef _WIN32
+        return file_revision((HANDLE) file_);
+#else
+        return file_revision(fd_);
+#endif
+    }
+    uint64_t header_probe() const {
+        uint64_t tag = 14695981039346656037ull;
+        uint8_t bytes[4096];
+        const size_t n = (size_t) std::min<uint64_t>(data_start_, sizeof bytes);
+        for (const uint64_t offset : {uint64_t(0), data_start_ - n}) {
+            if (base_) std::memcpy(bytes, base_ + offset, n);
+            else read_at(offset, bytes, n);
+            for (size_t i = 0; i < n; ++i) tag = (tag ^ bytes[i]) * 1099511628211ull;
+        }
+        return tag;
+    }
     void close_data() { close(); }
     bool mapped() const { return base_ != nullptr; }
 
@@ -437,7 +466,11 @@ private:
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path_);
         LARGE_INTEGER li{};
-        GetFileSizeEx(h, &li);
+        if (!GetFileSizeEx(h, &li)) {
+            CloseHandle(h);
+            throw std::runtime_error("GetFileSizeEx failed");
+        }
+        revision_ = file_revision(h);
         size_ = (uint64_t)li.QuadPart;
         if (!mapped_) {
             file_ = h;
@@ -464,6 +497,7 @@ private:
         struct stat st{};
         if (fstat(fd, &st) != 0) throw std::runtime_error("fstat failed");
         size_ = (uint64_t)st.st_size;
+        revision_ = file_revision(fd);
         if (!mapped_) {
             try { parse(); } catch (...) { close(); throw; }
             return;
@@ -548,9 +582,11 @@ private:
 #ifdef _WIN32
     void* file_ = nullptr;
     void* map_ = nullptr;
+    mutable std::mutex read_mu_;
 #else
     int fd_ = -1;
 #endif
+    std::optional<FileRevision> revision_;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };

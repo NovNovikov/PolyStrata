@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <limits>
 #include <vector>
 
@@ -193,16 +195,17 @@ void test_layer(int n_head, int n_kv, bool swa, long long pos, int rows, bool wi
     float* dsinks = swa ? upload(sinks) : nullptr;
     float* dout_d = nullptr;
     cudaMalloc(&dout_d, size_t(rows) * n_head * kDimV * sizeof(float));
+    Mimo2Attention attention(nullptr);
     if (with_at) {
         cudaMemcpy(at_d, &pos, sizeof(long long), cudaMemcpyHostToDevice);
         // the room the engine would give a recorded launch at this position: the sizes that ran the
         // grid past gridDim.y's ceiling before (window layers a small one, global layers room(n))
-        mimo2_attend(dq_d, (uint16_t*) dkc, (uint16_t*) dvc, 0, rows, dout_d, kDimK, kDimV, n_head, n_kv,
-                     1.f / std::sqrt((float) kDimK), nullptr, swa ? kWindow : 0, ring, at_d,
+        attention.attend(dq_d, (uint16_t*) dkc, (uint16_t*) dvc, 0, rows, dout_d, kDimK, kDimV, n_head, n_kv,
+                     1.f / std::sqrt((float) kDimK), swa ? kWindow : 0, ring, at_d,
                      room ? room : std::max(rows, 8), swa ? dsinks : nullptr);
     } else {
-        mimo2_attend(dq_d, (uint16_t*) dkc, (uint16_t*) dvc, pos, rows, dout_d, kDimK, kDimV, n_head, n_kv,
-                     1.f / std::sqrt((float) kDimK), nullptr, swa ? kWindow : 0, ring, nullptr, 0,
+        attention.attend(dq_d, (uint16_t*) dkc, (uint16_t*) dvc, pos, rows, dout_d, kDimK, kDimV, n_head, n_kv,
+                     1.f / std::sqrt((float) kDimK), swa ? kWindow : 0, ring, nullptr, 0,
                      swa ? dsinks : nullptr);
     }
     const std::vector<float> got = download(dout_d, size_t(rows) * n_head * kDimV);
@@ -275,9 +278,10 @@ void test_graph() {
     cudaMalloc(&d_got, size_t(ROWS) * NH * kDimV * sizeof(float));
     const float scale = 1.f / std::sqrt((float) kDimK);
     const size_t out_n = size_t(ROWS) * NH * kDimV;
+    Mimo2Attention attention(nullptr);
     const auto direct = [&](long long p, float* dst) {
         cudaMemcpy(dat, &p, sizeof(long long), cudaMemcpyHostToDevice);
-        mimo2_attend(dq, dkc, dvc, p, ROWS, dst, kDimK, kDimV, NH, NKV, scale, nullptr, 0, 0, dat, 1024,
+        attention.attend(dq, dkc, dvc, p, ROWS, dst, kDimK, kDimV, NH, NKV, scale, 0, 0, dat, 1024,
                      nullptr);
         cudaDeviceSynchronize();
     };
@@ -285,8 +289,9 @@ void test_graph() {
     cudaMemcpy(dat, &pos_a, sizeof(long long), cudaMemcpyHostToDevice);
     cudaStream_t s = nullptr;
     cudaStreamCreate(&s);
+    Mimo2Attention captured_attention(s);
     cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
-    mimo2_attend(dq, dkc, dvc, 0, ROWS, d_got, kDimK, kDimV, NH, NKV, scale, (void*) s, 0, 0, dat, 1024,
+    captured_attention.attend(dq, dkc, dvc, 0, ROWS, d_got, kDimK, kDimV, NH, NKV, scale, 0, 0, dat, 1024,
                  nullptr);
     cudaGraph_t graph = nullptr;
     const bool captured = cudaStreamEndCapture(s, &graph) == cudaSuccess && graph;
@@ -301,8 +306,8 @@ void test_graph() {
             direct(p, d_ref);
             const std::vector<float> got = download(d_got, out_n), ref = download(d_ref, out_n);
             for (size_t i = 0; i < out_n; ++i)
-                if (!std::isnan(got[i]) && !std::isinf(got[i]))
-                    worst = std::max(worst, double(std::fabs(got[i] - ref[i])));
+                worst = !std::isfinite(got[i]) || !std::isfinite(ref[i])
+                    ? INFINITY : std::max(worst, double(std::fabs(got[i] - ref[i])));
         }
     } else
         worst = 1.;
@@ -313,9 +318,125 @@ void test_graph() {
     cudaFree(dq); cudaFree(dkc); cudaFree(dvc); cudaFree(dat); cudaFree(d_ref); cudaFree(d_got);
 }
 
+void require(cudaError_t status, const char* where) {
+    if (status != cudaSuccess) throw std::runtime_error(std::string(where) + ": " + cudaGetErrorString(status));
+}
+
+struct Env {
+    const char* key;
+    std::string before;
+    bool existed;
+    Env(const char* k, const char* value) : key(k), existed(std::getenv(k) != nullptr) {
+        if (existed) before = std::getenv(k);
+        set(value);
+    }
+    void set(const char* value) const {
+#if defined(_WIN32)
+        _putenv_s(key, value ? value : "");
+#else
+        if (value) setenv(key, value, 1);
+        else unsetenv(key);
+#endif
+    }
+    ~Env() { set(existed ? before.c_str() : nullptr); }
+};
+
+// The sole real key scores -120: a fictitious zero maximum in an empty
+// slice underflows its weight and used to give NaN. Replay the Split-K graph
+// after growing to a different allocation, using the old workspace address.
+void test_empty_split_and_growth() {
+    Env split("STRATA_MIMO_ATTN_SPLITK", "2"), group("STRATA_MIMO_ATTN_GROUP", "0");
+    Env trace("STRATA_MIMO_ATTN_TRACE", "1");  // timing must not synchronize a captured stream
+    Env warp("STRATA_MIMO_ATTN_WARPS", "4"), batch("STRATA_MIMO_ATTN_BATCH", "1");
+    constexpr int d = 32, rows = 2;
+    std::vector<float> q(rows * d, 0.f);
+    std::vector<uint16_t> k(rows * d, 0), v(rows * d, __half_as_ushort(__float2half_rn(3.f)));
+    q[0] = q[d] = 1.f;
+    k[0] = k[d] = __half_as_ushort(__float2half_rn(-120.f));
+    float* dq = upload(q);
+    uint16_t *dk = upload(k), *dv = upload(v);
+    float* dout = nullptr;
+    require(cudaMalloc(&dout, rows * d * sizeof(float)), "allocate split regression output");
+    cudaStream_t stream = nullptr;
+    require(cudaStreamCreate(&stream), "create split regression stream");
+    {
+        Mimo2Attention attention(stream);
+        const auto call = [&](int n) {
+            attention.attend(dq, dk, dv, 0, n, dout, d, d, 1, 1, 1.f);
+        };
+        call(1);  // warm enough workspace for two slices of one row
+        require(cudaStreamSynchronize(stream), "warm split-K");
+        const auto compare = [&](const char* description, int n) {
+            double diff = 0.;
+            for (float x : download(dout, n * d))
+                diff = !std::isfinite(x) ? INFINITY : std::max(diff, double(std::fabs(x - 3.f)));
+            report(description, diff, 0.);
+        };
+        compare("empty Split-K slice / one real score -120", 1);
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        require(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin split capture");
+        call(1);
+        require(cudaStreamEndCapture(stream, &graph), "end split capture");
+        require(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate split graph");
+
+        call(2);  // forces growth, must not free the graph's original slot
+        require(cudaStreamSynchronize(stream), "grow split workspace");
+        compare("grown Split-K workspace", 2);
+        require(cudaGraphLaunch(exec, stream), "replay retained split workspace");
+        require(cudaStreamSynchronize(stream), "wait for retained split workspace");
+        compare("replay uses retained Split-K workspace", 1);
+        require(cudaGraphExecDestroy(exec), "destroy split execution");
+        require(cudaGraphDestroy(graph), "destroy split graph");
+
+        group.set("8");
+        call(1);
+        require(cudaStreamSynchronize(stream), "wait for grouped split");
+        compare("empty grouped Split-K slice", 1);
+    }
+    require(cudaStreamDestroy(stream), "destroy split regression stream");
+    cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout);
+}
+
+void test_failed_submission(int devices) {
+    Env group("STRATA_MIMO_ATTN_GROUP", "0"), trace("STRATA_MIMO_ATTN_TRACE", "0");
+    Mimo2Attention attention(nullptr);
+    bool rope = false, split = false;
+    // A block grid's y limit is 65535: this is a synchronous submission
+    // rejection, so none of these intentionally inaccessible inputs run.
+    try {
+        mimo2_rope_split(nullptr, 96, 65536, nullptr, nullptr, nullptr, 32, 32, 1, 1, 0, 1.f, 0, nullptr);
+    } catch (const Mimo2AttentionError&) { rope = true; }
+    try {
+        attention.attend(nullptr, nullptr, nullptr, 0, 65536, nullptr, 32, 32, 1, 1, 1.f);
+    } catch (const Mimo2AttentionError&) { split = true; }
+    report("RoPE invalid launch is fatal", rope ? 0. : 1., 0.);
+    report("Split invalid launch is fatal", split ? 0. : 1., 0.);
+    if (devices > 1) {
+        require(cudaSetDevice(1), "select second CUDA device");
+        bool rejected = false;
+        try {
+            attention.attend(nullptr, nullptr, nullptr, 0, 1, nullptr, 32, 32, 1, 1, 1.f);
+        } catch (const Mimo2AttentionError&) { rejected = true; }
+        report("a workspace cannot cross CUDA devices", rejected ? 0. : 1., 0.);
+        test_empty_split_and_growth();
+        require(cudaSetDevice(0), "return to first CUDA device");
+    }
+}
+
 }  // namespace
 
 int main() {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) {
+        std::puts("SKIP: no CUDA device");
+        return 77;
+    }
+    require(cudaSetDevice(0), "select first CUDA device");
+    test_failed_submission(devices);
+    test_empty_split_and_growth();
+
     // a global layer: 4 kv heads, no window, rows from 0; then one deep in a long conversation.
     // 8 query heads: cheap cases where only the split, the ring and the window edges are under test
     test_layer(8, 4, false, 0, 1, false);

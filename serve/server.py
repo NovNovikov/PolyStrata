@@ -372,10 +372,11 @@ class EngineNonFinite(ValueError):
 
 class SessionRefused(ValueError):
     """Disk sessions: the engine refused or failed a SAVE / RESTORE and is still in step (`SERR <kind> <published>
-    <reason>`).  `kind` is the engine's category - invalid (400), storage (507), memory (503), io (500); `published`:
+    <reason>`).  `kind` is the engine's category - invalid (400), incompatible (409), storage (507), memory (503),
+    io (500); `published`:
     a save whose new file already replaced the old one before a later step (the folder flush) failed."""
 
-    STATUS = {"invalid": 400, "storage": 507, "memory": 503, "io": 500}
+    STATUS = {"invalid": 400, "incompatible": 409, "storage": 507, "memory": 503, "io": 500}
 
     def __init__(self, kind: str, message: str, published: bool = False):
         super().__init__(message)
@@ -898,6 +899,7 @@ class StrataEngine:
         self.poly_milestone_cap = None  # only set by this process's READY
         self.poly_prompt_end_v1 = False
         self.poly_load_stamp = None
+        self.poly_checkpoint_stamp = None  # native MiMo identity or "unavailable"
         self.poly_auto_images_v1 = False
         self.poly_auto_v1 = False
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
@@ -971,15 +973,22 @@ class StrataEngine:
                 self.max_context = int(f[1])
                 self.poly_auto_v1 = "poly_auto_v1" in f[2:]
                 self.poly_prompt_end_v1 = "poly_prompt_end_v1" in f[2:]
-                if self.poly_prompt_end_v1:
-                    at_ready = PromptEnds.model_stamp(self)
-                    self.poly_load_stamp = (at_ready if load_stamp is None or load_stamp == at_ready
-                                            else os.urandom(16).hex())
                 self.poly_auto_images_v1 = "poly_auto_images_v1" in f[2:]
                 for feature in f[2:]:
                     k, sep, v = feature.partition("=")
                     if k == "poly_milestones" and sep and v.isascii() and v.isdecimal():
                         self.poly_milestone_cap = int(v)
+                    elif k == "poly_mimo_state_v1" and sep:
+                        self.poly_checkpoint_stamp = (v if len(v) == 32 and
+                                                      all(c in "0123456789abcdef" for c in v) else "unavailable")
+                if self.poly_checkpoint_stamp is not None:
+                    # Do not replace a resident worker's stamp when the pathname is changed on disk.
+                    self.poly_load_stamp = (os.urandom(16).hex() if self.poly_checkpoint_stamp == "unavailable"
+                                            else "mimo-state-v1:" + self.poly_checkpoint_stamp)
+                elif self.poly_prompt_end_v1:
+                    at_ready = PromptEnds.model_stamp(self)
+                    self.poly_load_stamp = (at_ready if load_stamp is None or load_stamp == at_ready
+                                            else os.urandom(16).hex())
                 if self.poly_milestone_cap is not None and 0 < self.poly_milestone_cap < 5:
                     print(f"[strata] --prompt-cache {self.poly_milestone_cap}: reserve one prompt-end slot; "
                           "semantic priority: latest, system root, current then preceding milestone; "
@@ -3985,6 +3994,7 @@ class Service:
         """Whether automatic disk sessions may run: --slot-save-auto with a path, solo engine only."""
         return bool(self.slot_save_auto and self.slot_save_path
                     and not getattr(self.engine, "batch", 0)
+                    and getattr(self.engine, "poly_checkpoint_stamp", None) != "unavailable"
                     and hasattr(self.engine, "session_file"))
 
     def _select_prompt_end(self, ids, sampling, cap):
@@ -4022,6 +4032,9 @@ class Service:
     def auto_session_keys(self, ids, sampling) -> str:
         """The fingerprint a stored session must match: model plus the sampling a state depends on.
 
+        New MiMo workers also bind every mode to their negotiated native load identity; the native
+        session still compares the full revision and accepts only its own state ABI.
+
         Pure sampling knobs (SAMPLING_KNOBS) left the fingerprint on 11-11: what a stored state holds
         depends on the TOKENS, not on how the next answer is drawn, and the engine re-verifies every
         restore by identity, tokens and pictures itself - so a knob change could only ever REFUSE a
@@ -4047,6 +4060,9 @@ class Service:
         Also deliberately WITHOUT the pictures' keys (#2228).
         """
         keys = self._state_keys(sampling)
+        stamp = getattr(self.engine, "poly_load_stamp", None)
+        if stamp is not None and getattr(self.engine, "poly_checkpoint_stamp", None) is not None:
+            keys += "\nloaded-poly-inputs:" + stamp
         if (sampling or {}).get("_poly_end_mode") is True:
             # Old saves have no frozen-P provenance. Do not mix their policy or
             # templates/models sharing a friendly name in one automatic store.
@@ -4277,8 +4293,8 @@ class Service:
             # A RAM refusal is not about the file. Trust the protocol category, not
             # diagnostic wording; keep the text fallback for older engines.
             kind = getattr(e, "kind", None)
-            if kind in ("memory", "io") or "not enough RAM" in str(e):
-                reason = "I/O" if kind == "io" else "RAM"
+            if kind in ("memory", "io", "incompatible") or "not enough RAM" in str(e):
+                reason = {"io": "I/O", "incompatible": "model/draft identity"}.get(kind, "RAM")
                 self.auto_log(f"auto slot restore skipped ({session}): {e} (kept for retry: {reason})")
                 return 0
             self.auto_log(f"auto slot restore rejected ({session}): {e}")
@@ -8723,8 +8739,10 @@ def main() -> int:
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     tok = load_tokenizer(tpath) or ByteTokenizer()
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
-    overrides = {"checkpoint_mode": a.checkpoint_mode, "fit_max_tokens": a.fit_max_tokens or None, "idle_unload_s": a.idle_unload,
+    overrides = {"fit_max_tokens": a.fit_max_tokens or None, "idle_unload_s": a.idle_unload,
                  "min_free_vram_mib": a.min_free_vram_mib, "before_load": a.before_load}
+    if a.checkpoint_mode is not None:
+        overrides["checkpoint_mode"] = a.checkpoint_mode
     try:
         settings = model_settings(cfg, overrides)       # #37: the model's own settings, read again at every switch
     except ValueError as e:

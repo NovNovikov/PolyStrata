@@ -34,11 +34,14 @@
 #include <vector>
 
 namespace strata {
+class GgufFile;
 struct TensorInfo;
 struct MetaValue;
 }
 
 namespace strata::poly {
+
+class Mimo2Attention;
 
 class Shards;
 class ResidentMemory;
@@ -369,6 +372,11 @@ public:
     // A sequence's state, to leave the sequence and come back to it.  The recurrent layers have a state that
     // every token changes.  Each token also leaves a row in the attention caches, which stays as it was written.
     // On several cards: the first card's part, then the next one's.
+    /// Poly MiMo disk state is bound to the exact loaded target/drafter revision and state ABI.
+    bool checkpoint_identity_required() const;
+    std::string checkpoint_identity() const;
+    bool checkpoint_sources_current() const;
+
     size_t state_bytes() const { return card_state_bytes() + (next_ ? next_->state_bytes() : 0); }
     size_t row_bytes() const { return card_row_bytes() + (next_ ? next_->row_bytes() : 0); }
     /// The recurrent state at pos(), state_bytes() long.
@@ -494,6 +502,9 @@ protected:
     virtual void layer_tail(Layer& L, int il, int n) = 0;
     /// The model's output for `rows` tokens from row `first` of the call, normed: what the output matrix takes.
     virtual void output_rows(int first, int rows, float* h) = 0;
+    /// MiMo NextN pairs its token with the last layer's residual, not the normed head input.
+    /// This path has a single residual stream. Batch decode also keeps this draft history.
+    virtual bool draft_uses_residual() const { return false; }
     /// A token's experts and their weights from its scores at layer il's router.  `token` is the token the row is
     /// for, or -1 where it has none (a picture's row, the draft block).  tmp: 2 * n_expert_ floats of scratch.  A
     /// prompt batch's tokens are routed by several threads at once: it changes nothing of the engine's.
@@ -525,7 +536,9 @@ protected:
     /// The draft block's attention for n tokens from position `pos`.  xn_ and xq_ hold its normed input; ao_ gets
     /// its output, and the tokens leave their rows in its caches.  block_rows() only leaves the rows.
     virtual void block_attend(int64_t pos, int n) { (void) pos, (void) n; }
-    virtual void block_rows(int64_t pos, int n) { (void) pos, (void) n; }
+    virtual void block_rows(int64_t pos, int n, const int32_t* tokens, const float* previous) {
+        (void) pos; (void) n; (void) tokens; (void) previous;
+    }
     /// Which recording of a layer's head fits n tokens from pos().  Launches that are sized by the rows they read
     /// are recorded once for each size (room()), and the architecture numbers the sizes from 0.
     virtual int head_key(int il, int n) const { (void) il, (void) n; return 0; }
@@ -581,6 +594,8 @@ protected:
     void load_moe(int il, bool shared = true);
     void alloc();
     void shared_scratch();
+    float* target_tail_rows(int first, int rows, bool want_head);
+    void copy_draft_residual(int first, int rows, float* dst);
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     void draft_rows(const int32_t* tokens, int first, int n);
     void guess_block(int32_t token);
@@ -707,6 +722,7 @@ protected:
 #endif
 
     Options opt_;
+    std::string checkpoint_sources_;  ///< captured once from the descriptors used at load
     std::unique_ptr<Shards> gg_;
     std::unique_ptr<ResidentMemory> resident_;
     std::unique_ptr<ResidentDma> expert_dma_;
@@ -747,6 +763,9 @@ protected:
     void* ev_row_[8] = {}; ///< one for each token a window can have
     std::vector<void*> dev_allocs_, host_allocs_;
     std::map<void*, size_t> dev_sizes_, host_sizes_;  ///< live cudaMalloc / cudaMallocHost requests, not cumulative
+    // MiMo's captured Split-K launches hold workspace addresses. The base
+    // destructor retires those launches before destroying this owner.
+    std::unique_ptr<Mimo2Attention> mimo_attention_;
     std::vector<void*> graphs_;   ///< live graph owners; replacing an execution reuses its entry
     std::map<void*, size_t> graph_form_; ///< compact execution's current template, across bind()
     std::map<std::tuple<int, int, size_t>, void*> graph_templates_; ///< bound sequence, layer, full form -> source graph
@@ -1004,6 +1023,7 @@ protected:
         const uint8_t* base;
         size_t bytes;
         std::string path;
+        const GgufFile* file;  ///< original opened source; the same revision as base's mapping
     };
     std::vector<FileView> views_;   ///< the mapped files, for read_file()
     // With Options::ram_experts_mib, the experts outside kept_ that an answer gives the CPU: read from the files into

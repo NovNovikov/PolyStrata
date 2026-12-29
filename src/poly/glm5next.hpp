@@ -36,7 +36,7 @@ protected:
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
-    void block_rows(int64_t pos, int n) override;
+    void block_rows(int64_t pos, int n, const int32_t* tokens, const float* previous) override;
     const Names* tensor_alias(const char* name) const override;
     const Names* meta_alias(const char* key) const override;
 

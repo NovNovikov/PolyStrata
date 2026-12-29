@@ -13,11 +13,15 @@ from __future__ import annotations
 
 import json
 import re
+import struct
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if __package__ in ("", None):
+    sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
+from serve.model_artifacts import arg as _arg, draft_enabled, split_paths
 
 # what an architecture is run by, and what the registry calls it
 BACKENDS = {
@@ -33,22 +37,20 @@ BACKENDS = {
 }
 # a routed expert's tensors: they stay in the file and are held in VRAM as far as it has room
 EXPERT = re.compile(r"\.ffn_(gate|up|down|gate_up)_exps\.weight$")
-_seen: dict = {}   # (path, size, mtime) -> what the file says
-
-
-def _arg(args: list, flag: str):
-    """The value after `flag` in an engine's argument list, or None."""
-    return args[args.index(flag) + 1] if flag in args[:-1] else None
+_seen: dict = {}   # (path, file identity, size and timestamps) -> what the file says
 
 
 def _gguf(path: Path) -> dict:
     """What a GGUF says of itself: read once per file as it is now."""
     st = path.stat()
-    key = (str(path), st.st_size, st.st_mtime_ns)
+    key = (str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     if key in _seen:
         return _seen[key]
     from gguf_reader import GGUFFile
     g = GGUFFile(path)
+    after = path.stat()
+    if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != key[1:]:
+        raise OSError(f"{path.name}: model changed during preflight")
     m = g.metadata
     arch = str(m.get("general.architecture") or "")
     dense = experts = 0
@@ -70,11 +72,43 @@ def _gguf(path: Path) -> dict:
         "experts": m.get(arch + ".expert_count"),
         "experts_used": m.get(arch + ".expert_used_count"),
         "mtp": bool(m.get(arch + ".nextn_predict_layers")),
+        "nextn": m.get(arch + ".nextn_predict_layers") or 0,
+        "split_no": m.get("split.no"),
+        "split_count": m.get("split.count"),
+        "draft_tensors": frozenset(t.name for t in g.tensors if ".nextn." in t.name),
         "dense_bytes": dense, "expert_bytes": experts, "parts": parts,
         "types": g.by_type(),
     }
     _seen[key] = out
     return out
+
+
+def _gguf_set(path: Path):
+    first = _gguf(path)
+    if first["split_no"] not in (0, None):
+        raise ValueError(f"{path.name}: expected the first shard (split.no=0)")
+    parts = split_paths(path, first["parts"])
+    tensors = set(first["draft_tensors"])
+    for i, piece in enumerate(parts[1:], 1):
+        if not piece.is_file():
+            raise FileNotFoundError(f"missing shard {i + 1} of {len(parts)} ({piece})")
+        tail = _gguf(piece)
+        if tail["split_no"] not in (i, None) or tail["split_count"] not in (len(parts), None):
+            raise ValueError(f"{piece.name}: split metadata does not match shard {i + 1}")
+        tensors.update(tail["draft_tensors"])
+    return first, tensors
+
+
+def _mimo_draft(g, trunk_tensors, draft_tensors):
+    layers, nextn = int(g["layers"] or 0), int(g["nextn"])
+    prefix = f"blk.{layers - nextn}.nextn."
+    # This mirrors Engine::load_shape's choice: exactly one embedded block outranks an external
+    # one. An unsupported embedding/head disables the block rather than reporting MTP enabled.
+    used = trunk_tensors if nextn == 1 and prefix + "eh_proj.weight" in trunk_tensors else draft_tensors
+    if draft_tensors is not None and (used is None or prefix + "eh_proj.weight" not in used):
+        raise ValueError(f"draft GGUF lacks {prefix}eh_proj.weight")
+    return bool(used is not None and prefix + "eh_proj.weight" in used and
+                prefix + "embed_tokens.weight" not in used and prefix + "shared_head_head.weight" not in used)
 
 
 def _params(label) -> tuple[str | None, str | None]:
@@ -113,6 +147,7 @@ def describe(config: Path) -> dict | None:
     path = (cwd / model) if model and not Path(model).is_absolute() else Path(model) if model else None
     exe = Path(cfg["exe"]) if Path(cfg["exe"]).is_absolute() else cwd / cfg["exe"]
     ctx = _arg(args, "--max-context") or _arg(args, "--ctx")
+    draft_path = _arg(args, "--draft-model") if draft_enabled(args) else None
     e = {
         "id": str(cfg.get("model_name") or Path(config).stem.replace("strata-", "", 1)),
         "config": str(config),
@@ -121,7 +156,7 @@ def describe(config: Path) -> dict | None:
         "context": int(ctx) if ctx and str(ctx).isdigit() else None,
         "multimodal": bool(cfg.get("vision")),
         "aliases": _aliases(cfg.get("aliases")),
-        "mtp": bool(_arg(args, "--draft-model")) and "--no-draft" not in args,
+        "mtp": False,
         "ram_gb": None, "vram_gb": None,
         "status": "available", "problem": None,
     }
@@ -135,15 +170,25 @@ def describe(config: Path) -> dict | None:
             e["status"], e["problem"] = "unavailable", f"the model file is missing ({path})"
         else:
             try:
-                g = _gguf(path)
-            except (OSError, ValueError, KeyError) as err:
+                g = _gguf(path)   # keep the detected backend even when the remaining files are absent
+                e["backend"] = g["backend"]
+                g, primary_tensors = _gguf_set(path)
+                draft_tensors = None
+                if draft_path:
+                    dpath = cwd / Path(draft_path)
+                    if not dpath.is_file():
+                        raise FileNotFoundError(f"missing draft model ({dpath})")
+                    _, draft_tensors = _gguf_set(dpath)
+                if draft_enabled(args):
+                    e["mtp"] = (_mimo_draft(g, primary_tensors, draft_tensors) if g["backend"] == "mimo2"
+                                else bool(draft_path or g["mtp"]))
+            except (OSError, ValueError, KeyError, TypeError, struct.error) as err:
                 e["status"], e["problem"] = "unavailable", f"the model file cannot be read ({err})"
             else:
                 e["backend"] = g["backend"]
                 e["display_name"] = g["display_name"]
                 e["params_total"], e["params_active"] = _params(g["size_label"])
                 e["quantization"] = _quant(path.name, g["types"])
-                e["mtp"] = (e["mtp"] or g["mtp"]) and "--no-draft" not in args
                 if g["parts"] == 1:
                     # the file is read in place: all of it is file cache at most, and VRAM holds the dense
                     # weights whole and the experts as far as the card has room
@@ -152,6 +197,8 @@ def describe(config: Path) -> dict | None:
                                     "all": round((g["dense_bytes"] + g["expert_bytes"]) / 1e9 + 1.0, 1)}
                 if not g["runnable"]:
                     e["status"], e["problem"] = "unavailable", f"no engine here runs a '{g['backend']}' model"
+    if e["status"] != "available":
+        e["mtp"] = False
     # the name setup gave it, else the file's own (a file's can be a converter's leftover), else the id
     e["display_name"] = cfg.get("display_name") or e["display_name"] or e["id"]
     return e

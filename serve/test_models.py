@@ -19,12 +19,12 @@ from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, MockEngine, ModelBusy, Service, SwitchFailed, serve
 
 
-def gguf(path: Path, **meta) -> Path:
+def gguf(path: Path, *, tensor_names=(), **meta) -> Path:
     """A GGUF with metadata and no tensors: what the registry reads of a model file."""
     def text(s):
         b = s.encode()
         return struct.pack("<Q", len(b)) + b
-    out = b"GGUF" + struct.pack("<IQQ", 3, 0, len(meta))
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensor_names), len(meta))
     for key, v in meta.items():
         key = key.replace("__", ".")
         if isinstance(v, bool):
@@ -33,6 +33,9 @@ def gguf(path: Path, **meta) -> Path:
             out += text(key) + struct.pack("<II", 4, v)
         else:
             out += text(key) + struct.pack("<I", 8) + text(v)
+    for i, name in enumerate(tensor_names):
+        out += text(name) + struct.pack("<IQIQ", 1, 1, 0, 32 * i)
+    out += b"\0" * ((-len(out)) % 32 + 32 * len(tensor_names))
     path.write_bytes(out)
     return path
 
@@ -112,6 +115,40 @@ class Registry(unittest.TestCase):
         (self.root / "models.json").write_text(json.dumps({"gemma": {"display_name": "Gemma 4", "status": "x"}}))
         g = registry.find(registry.discover(self.root), "gemma")
         self.assertEqual((g["display_name"], g["status"]), ("Gemma 4", "available"))
+
+    def test_mimo_registry_checks_target_and_draft_shards_and_effective_enable(self):
+        target = self.root / "MiMo-00001-of-00002.gguf"
+        later = self.root / "MiMo-00002-of-00002.gguf"
+        draft = self.root / "draft-00001-of-00002.gguf"
+        draft_later = self.root / "draft-00002-of-00002.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name, split__count=2, split__no=0,
+                      mimo2__block_count=51, mimo2__nextn_predict_layers=3)
+        base = json.loads(cfg.read_text())
+        def check(extra, status, mtp, problem=None):
+            cfg.write_text(json.dumps({**base, "args": base["args"] + extra}))
+            found = registry.describe(cfg)
+            self.assertEqual((found["backend"], found["status"], found["mtp"]), ("mimo2", status, mtp))
+            if problem is not None:
+                self.assertIn(problem, found["problem"])
+
+        check(["--draft-model", draft.name], "unavailable", False, "MiMo-00002")
+        gguf(later, split__count=2, split__no=1)
+        check(["--draft-model", draft.name], "unavailable", False, "missing draft model")
+        check(["--draft-model", draft.name, "--no-draft"], "available", False)
+        check(["--draft-model", draft.name, "--window", "3", "--window", "1"], "available", False)
+        check(["--draft-model", draft.name, "--prompt-batch", "1"], "available", False)
+        check([], "available", False)  # three embedded layers do not enable this one-layer engine
+        gguf(draft, general__architecture="mimo2", split__count=2, split__no=0)
+        check(["--draft-model", draft.name], "unavailable", False, "draft-00002")
+        gguf(draft_later, split__count=2, split__no=0)
+        check(["--draft-model", draft.name], "unavailable", False, "split metadata")
+        gguf(draft_later, split__count=2, split__no=1)
+        check(["--draft-model", draft.name], "unavailable", False, "blk.48.nextn.eh_proj.weight")
+        gguf(draft_later, split__count=2, split__no=1, tensor_names=["blk.48.nextn.eh_proj.weight"])
+        check(["--draft-model", draft.name], "available", True)
+        gguf(draft_later, split__count=2, split__no=1, tensor_names=["blk.48.nextn.eh_proj.weight",
+                                                                   "blk.48.nextn.embed_tokens.weight"])
+        check(["--draft-model", draft.name], "available", False)
 
     def test_find_takes_a_name_a_file_or_the_one_match(self):
         models = registry.discover(self.root)

@@ -9,11 +9,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import tempfile
 from pathlib import Path
 
 from serve.slot_save_auto import prefix_hashes
+from serve.model_artifacts import arg, draft_enabled, split_paths
 
 
 def _digest(obj):
@@ -59,25 +59,32 @@ class PromptEnds:
         if not spawn or not identity:
             return _digest(identity)
         args, cwd = spawn[1], spawn[2] or "."
-        path = (Path(cwd) / identity).absolute()
         explicit = "--model" in args
-        split = re.fullmatch(r"(.*)-00001-of-(\d{5})\.gguf", path.name)
-        count = max(1, int(split[2])) if split else 1
+        sources = [("target", identity)]
+        if draft_enabled(args) and arg(args, "--draft-model"):
+            sources.append(("draft", arg(args, "--draft-model")))
         stamps = []
-        for i in range(1, count + 1):
-            f = path if i == 1 else path.with_name(f"{split[1]}-{i:05d}-of-{split[2]}.gguf")
-            try:
-                st = f.stat()
-                stamps.append([str(f), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
-            except OSError:
-                # Can't establish cross-process compatibility for a declared model.
-                if explicit:
-                    return os.urandom(16).hex()
-                stamps.append(str(f))
-        # Same shape and weights do not imply the same KV when expert routing
-        # or the KV representation changed. A checkpoint count is not such a knob.
-        flags = {k: v for k, v in zip(args, args[1:]) if k in
-                 ("--tail-skip", "--skip-weight", "--cache-bias", "--kv")}
+        try:
+            for role, name in sources:
+                path = (Path(cwd) / name).absolute()
+                shards = []
+                for f in split_paths(path):
+                    st = f.stat()
+                    if not f.is_file() or not st.st_ino:
+                        raise ValueError("unidentifiable model source")
+                    shards.append([str(f), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+                stamps.append([role, shards])
+        except (OSError, ValueError):
+            # No repeatable cross-process label for an incomplete/inaccessible declared input.
+            if explicit:
+                return os.urandom(16).hex()
+            stamps = sources
+        # This is a conservative fallback for older binaries and mock/protocol adapters. A new
+        # MiMo process advertises the native descriptor identity instead; that is authoritative.
+        flags = {k: arg(args, k) for k in ("--tail-skip", "--skip-weight", "--cache-bias", "--kv",
+                  "--window", "--prompt-batch", "--max-context", "--read-chunk-tokens", "--decode-attn-warps")
+                 if k in args}
+        flags["draft_enabled"] = draft_enabled(args)
         env = spawn[4] if len(spawn) > 4 and spawn[4] is not None else os.environ
         if "STRATA_ROUTE_TAIL_SKIP" in env:
             flags["--tail-skip"] = env["STRATA_ROUTE_TAIL_SKIP"]

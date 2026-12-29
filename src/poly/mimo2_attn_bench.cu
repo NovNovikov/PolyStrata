@@ -89,12 +89,13 @@ Card card(int max_rows, long long max_depth) {
 double timed(const Card& c, int rows, long long pos, int kv_heads, int window, int ring, float* out, int iters) {
     const float scale = 1.f / std::sqrt((float) kDimK);
     double best = 1e30;
+    Mimo2Attention attention(nullptr);
     cudaEvent_t a, b;
     cudaEventCreate(&a);
     cudaEventCreate(&b);
     for (int i = 0; i < iters; ++i) {
         cudaEventRecord(a);
-        mimo2_attend(c.q, c.kc, c.vc, pos, rows, out, kDimK, kDimV, kNHead, kv_heads, scale, nullptr,
+        attention.attend(c.q, c.kc, c.vc, pos, rows, out, kDimK, kDimV, kNHead, kv_heads, scale,
                      window, ring, nullptr, 0, window > 0 ? nullptr : nullptr);
         cudaEventRecord(b);
         cudaEventSynchronize(b);

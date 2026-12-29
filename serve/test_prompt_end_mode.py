@@ -1,6 +1,7 @@
 """Prompt-end mode regressions through Service with synthetic tokens."""
 import contextlib
 import json
+import os
 import re
 import tempfile
 import threading
@@ -326,6 +327,43 @@ class ProvenanceMode(unittest.TestCase):
             self.assertNotEqual(scope(capture(engine())), scope(capture(engine(("--tail-skip", "2")))))
             self.assertEqual(scope(capture(engine())), scope(capture(engine(("--prompt-cache", "4")))))
 
+    def test_effective_draft_shards_affect_legacy_load_stamp(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "target.gguf"
+            first = Path(root) / "draft-00001-of-00002.gguf"
+            second = Path(root) / "draft-00002-of-00002.gguf"
+            for f in (target, first, second):
+                f.write_bytes(b"identical size")
+            args = ["--model", target.name, "--draft-model", first.name]
+            def stamp(extra=()):
+                spawn = ("strata-poly", [*args, *extra], root, None, {})
+                return PromptEnds.model_stamp(SimpleNamespace(spawn=spawn, model_path=target.name))
+            active, disabled = stamp(), stamp(("--window", "1"))
+            self.assertEqual(stamp(), active)
+            other = Path(root) / "replacement"
+            other.write_bytes(b"diff data size")
+            stat = second.stat()
+            os.utime(other, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            other.replace(second)
+            self.assertNotEqual(stamp(), active)
+            self.assertEqual(stamp(("--window", "1")), disabled)
+
+    def test_native_scope_shared_by_semantic_and_prompt_end(self):
+        with tempfile.TemporaryDirectory() as root:
+            def service(stamp):
+                engine = FakeEngine()
+                engine.poly_load_stamp = "mimo-state-v1:" + stamp
+                engine.poly_checkpoint_stamp = stamp
+                svc = Service(engine, ByteTokenizer(), ChatTemplate(Path(__file__).with_name("chat_template.jinja")))
+                svc.slot_save_auto, svc.slot_save_path = True, root
+                return svc
+            for extra in ({}, {"_poly_end_mode": True}):
+                key = service("a" * 32).auto_session_keys([5,6], extra)
+                self.assertEqual(key, service("a" * 32).auto_session_keys([5,6], extra))
+                self.assertNotEqual(key, service("b" * 32).auto_session_keys([5,6], extra))
+            self.assertFalse(service("unavailable").auto_cache_on())
+
     def test_damaged_journal_and_index_are_optional(self):
         with tempfile.TemporaryDirectory() as root:
             a = "a" * 64
@@ -395,8 +433,10 @@ class HttpPromptEndMode(unittest.TestCase):
             path.write_text(NATIVE.replace("{% if enable_thinking is false %}<think></think>{% endif %}", ""), encoding="utf8")
 
             @contextlib.contextmanager
-            def listen():
+            def listen(stamp="a" * 32):
                 engine = FakeEngine()
+                engine.poly_load_stamp = "mimo-state-v1:" + stamp
+                engine.poly_checkpoint_stamp = stamp
                 engine.poly_milestone_cap = 5
                 engine.poly_prompt_end_v1 = True
                 engine.poly_auto_v1 = True
@@ -443,3 +483,8 @@ class HttpPromptEndMode(unittest.TestCase):
                 self.assertEqual(engine.last["reused"], e1)
                 self.assertEqual(engine.saved_marks[-3:], [p1, engine.saved - 2, engine.saved])
                 self.assertTrue(any(x.startswith("AUTORESTORE ") for x in engine.proc.sent))
+
+            with listen("b" * 32) as (engine, url):
+                request(url, h)
+                self.assertEqual(engine.last["reused"], 0)
+                self.assertFalse(any(x.startswith("AUTORESTORE ") for x in engine.proc.sent))

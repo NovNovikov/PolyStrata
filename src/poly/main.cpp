@@ -7,6 +7,7 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
 #include "engine.hpp"
+#include "checkpoint_identity.hpp"
 #include "mimo2_attn.hpp"
 #include "transfer_audit_cuda.hpp"
 #include "guesses.hpp"
@@ -719,7 +720,14 @@ int serve(Session& ss, const Options& o) {
     if (!ss.flags.o.session_dir.empty())
         std::printf("INFO session_dir=%s session_max_mib=%lld\n", SessionFile::to_utf8(ss.flags.o.session_dir).c_str(),
                     (long long) ss.flags.o.session_max_mib);
-    std::printf("READY %d stop poly_auto_v1 poly_milestones=%d poly_prompt_end_v1 poly_auto_images_v1\n", engine.max_context(), ss.flags.o.checkpoints);
+    std::printf("READY %d stop poly_auto_v1 poly_milestones=%d poly_prompt_end_v1 poly_auto_images_v1",
+                engine.max_context(), ss.flags.o.checkpoints);
+    if (ss.flags.o.session_identity_required) {
+        const auto& identity = ss.flags.o.session_identity;
+        const auto hint = identity.empty() ? std::string("unavailable") : strata::poly::checkpoint_hint(identity);
+        std::printf(" poly_mimo_state_v1=%s", hint.c_str());
+    }
+    std::putchar('\n');
     std::fflush(stdout);
 
     static Lines lines;   // its thread may still be in a read when this function returns
@@ -992,7 +1000,8 @@ int serve(Session& ss, const Options& o) {
                             return 1;
                         }
                         using Load = strata::poly::Conversations<Engine>::SLoad;
-                        refuse(in == Load::no_ram ? "memory" : in == Load::io ? "io" : "invalid", false, err);
+                        refuse(in == Load::no_ram ? "memory" : in == Load::io ? "io" :
+                               in == Load::foreign ? "incompatible" : "invalid", false, err);
                     } else {
                         std::fprintf(stderr, "strata-poly: session restored %lld tokens, %zu bytes from %s in "
                                              "%.1f ms\n",
@@ -1239,6 +1248,13 @@ int serve(Session& ss, const Options& o) {
             }
         } catch (const std::exception& e) {
             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
+            if (dynamic_cast<const strata::poly::Mimo2AttentionError*>(&e)) {
+                // A failed CUDA dispatch can leave a partly updated KV or
+                // invalidated capture. Do not recover by reusing any slot.
+                std::printf("ERR %s\n", e.what());
+                std::fflush(stdout);
+                return 1;
+            }
             // the engine's state is unknown now: the conversation it was reading is lost
             ss.kept.drop();
             try { engine.reset(); } catch (const std::exception&) {}
@@ -1841,6 +1857,15 @@ int main(int argc, char** argv) {
             else
                 std::fprintf(stderr, "strata-poly: conversation cache off: not enough free RAM to park conversations "
                                      "(--conversation-cache-mib N asks for one anyway)\n");
+        }
+        if (engine.checkpoint_identity_required()) {
+            cache.o.session_identity_required = true;
+            cache.o.session_identity = engine.checkpoint_identity();
+            if (cache.o.session_identity.size() > SessionFile::kIdentityMax) cache.o.session_identity.clear();
+            cache.o.session_sources_current = [&engine] { return engine.checkpoint_sources_current(); };
+            if (cache.o.session_identity.empty())
+                std::fprintf(stderr, "strata-poly: MiMo disk sessions disabled: unverified input revision "
+                                     "or routing that depends on live expert residency\n");
         }
         Session ss(engine, eos, cache, lookup);
         if (!follow.empty()) ss.follow = &follow; // explicit replay also applies to GEN in --serve tests

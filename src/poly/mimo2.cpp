@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -69,13 +70,20 @@ void Mimo2::load_geometry() {
         kv_[(size_t) il] = h;
         n_kv_max_ = std::max(n_kv_max_, h);
     }
-    // the block that guesses ahead, when it comes from another file: its geometry is that file's, and its file
-    // may chain several blocks after the model's (MiMo's MTP gives three, over all 51 layers of its own count)
+    // The enabled draft blocks use the geometry of the file that owns them. load_shape() can
+    // select one embedded block, but a chain is supported only from a separate draft file.
+    if (!block_ && opt_.draft && opt_.window != 1 && opt_.draft_model.empty()) {
+        const MetaValue* embedded = find("nextn_predict_layers");
+        if (embedded && embedded->u > 1)
+            std::fprintf(stderr, "strata-poly: MiMo's %llu embedded MTP layers are not active; "
+                                 "pass a matching separate --draft-model to enable MTP\n",
+                         (unsigned long long) embedded->u);
+    }
     n_draft_ = 1;
-    if (block_ && block_ != gg_.get()) {
+    if (block_) {
         const MetaValue* bp = meta_in(*block_, "attention.sliding_window_pattern");
         const MetaValue* bh = meta_in(*block_, "attention.head_count_kv");
-        need(bp && bh && bp->type == MetaType::ARRAY && bh->type == MetaType::ARRAY,
+        need(bp && bh && (block_ == gg_.get() || (bp->type == MetaType::ARRAY && bh->type == MetaType::ARRAY)),
              "the draft model gives no per-layer window pattern or key heads");
         const MetaValue* nn = meta_in(*block_, "nextn_predict_layers");
         const MetaValue* bc = meta_in(*block_, "block_count");
@@ -171,6 +179,7 @@ int Mimo2::widest() const { return n_head_ * std::max(dim_k_, dim_v_); }
 // The caches: a global layer keeps a row a position, a window layer a ring of the rows a call can read.  The
 // two sides differ in width - dim_k values a key head, dim_v a value head - so they are sized apart.
 void Mimo2::alloc_caches() {
+    if (!mimo_attention_) mimo_attention_ = std::make_unique<Mimo2Attention>(st_);
     ring_ = std::min(opt_.max_context, window_ + rows_);
     keep_ = std::min(window_, ring_);
     size_t rings = 0;   // a window layer's rows are a ring, whatever the sequence's length
@@ -374,7 +383,7 @@ void Mimo2::attn(Block& B, int64_t pos, int n) {
     store(k_, B, pos, n, false);
     store(v_, B, pos, n, true);
     const float scale = 1.f / std::sqrt((float) dim_k_);
-    mimo2_attend(q_, B.keys, B.vals, pos, n, att_, dim_k_, dim_v_, n_head_, B.n_kv, scale, st_,
+    mimo_attention_->attend(q_, B.keys, B.vals, pos, n, att_, dim_k_, dim_v_, n_head_, B.n_kv, scale,
                  B.swa ? window_ : 0, B.swa ? ring_ : 0, at, sized, B.swa ? fp(B.sinks) : nullptr);
     lin(B.wo, att_, ao_, n);
     if (value_scale_ != 1.f) axpy(ao_, value_scale_, ao_, n * n_embd_, false, st_);
@@ -402,8 +411,8 @@ void Mimo2::attn_rows(Block& B, int n) {
         pos_ = r.pos;
         const int sized = B.swa ? std::min(window_, opt_.max_context) : room(1);
         pos_ = keep;
-        mimo2_attend(q_ + i * hq, kc, vc, r.pos, 1, att_ + i * (size_t) n_head_ * dim_v_, dim_k_, dim_v_, n_head_,
-                     B.n_kv, scale, st_, window, ring, ai, sized, B.swa ? fp(B.sinks) : nullptr);
+        mimo_attention_->attend(q_ + i * hq, kc, vc, r.pos, 1, att_ + i * (size_t) n_head_ * dim_v_, dim_k_, dim_v_, n_head_,
+                     B.n_kv, scale, window, ring, ai, sized, B.swa ? fp(B.sinks) : nullptr);
     }
     lin(B.wo, att_, ao_, n);
     if (value_scale_ != 1.f) axpy(ao_, value_scale_, ao_, n * n_embd_, false, st_);
@@ -417,7 +426,8 @@ void Mimo2::attn_rows(Block& B, int n) {
 void Mimo2::load_drafter() {
     Engine::load_drafter();
     const TensorInfo* n = tensor(n_layer_, "layer_output_norm.weight");
-    if (n) d_head_ = upload(n, blk(n_layer_, "layer_output_norm.weight"), n_embd_, 1, kF32);
+    if (n && !tensor(n_layer_, "nextn.shared_head_norm.weight"))
+        d_head_ = upload(n, blk(n_layer_, "layer_output_norm.weight"), n_embd_, 1, kF32);
     // the first block joins and answers with the parts the engine loaded for it; every further block of the
     // chain carries its own nextn trio and its own answer norm, which the shared parts hold no place for
     Block& first = blocks_[(size_t) n_layer_];
@@ -432,8 +442,13 @@ void Mimo2::load_drafter() {
                               n_embd_, kAnyMat);
         B.nextn_enorm = upload(tensor(il, "nextn.enorm.weight"), blk(il, "nextn.enorm.weight"), n_embd_, 1, kF32);
         B.nextn_hnorm = upload(tensor(il, "nextn.hnorm.weight"), blk(il, "nextn.hnorm.weight"), n_embd_, 1, kF32);
-        const TensorInfo* on = tensor(il, "layer_output_norm.weight");
-        B.out_norm = on ? upload(on, blk(il, "layer_output_norm.weight"), n_embd_, 1, kF32) : out_norm_;
+        const char* norm = "nextn.shared_head_norm.weight";
+        const TensorInfo* on = tensor(il, norm);
+        if (!on) {
+            norm = "layer_output_norm.weight";
+            on = tensor(il, norm);
+        }
+        B.out_norm = on ? upload(on, blk(il, norm), n_embd_, 1, kF32) : out_norm_;
     }
 }
 
@@ -457,11 +472,9 @@ void Mimo2::block_qkv(Block& B, int64_t pos, int n) {
 // a window of never-written ring places on a session's first guess - the card hands out cudaMalloc memory
 // as it lies - and a rejected guess would stand in a later token's place: a window's place is read before
 // its position is next reached, and the training of these blocks knows only streams of real tokens.
-void Mimo2::block_rows(int64_t pos, int n) {
+void Mimo2::block_rows(int64_t pos, int n, const int32_t* tokens, const float* previous) {
     block_qkv(blocks_[(size_t) n_layer_], pos, n);
-    if (!tok_) return;   // without the read's tokens nothing can be joined: the first block's rows, as before
     const size_t e = (size_t) n_embd_;
-    const int first = (int) (pos - pos_);   // tok_'s row 0 stands at pos_, as every read leaves it
     // Every chained block joins the model's own output row with the token's embedding - the same
     // draft_input() builds, only with its own norms - so no row of the loop below waits on another and the
     // whole call goes through batched, one pass a depth.  The walk this replaces ran a dozen small
@@ -478,11 +491,11 @@ void Mimo2::block_rows(int64_t pos, int n) {
             ev_hr_ = ev;
         } else
             ck(PA_WAIT_EVENT((cudaEvent_t) ev_hr_), "embed");
-        for (int t = 0; t < n; ++t) input(tok_[first + t], pos + t, h_r_ + (size_t) t * e);
+        for (int t = 0; t < n; ++t) input(tokens[t], pos + t, h_r_ + (size_t) t * e);
         ck(PA_COPY(cur_, h_r_, (size_t) n * e * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
         ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
         rms_norm(cur_, fp(B.nextn_enorm), r_, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
-        rms_norm(hn_ + (size_t) first * e, fp(B.nextn_hnorm), r_ + e, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
+        rms_norm(previous, fp(B.nextn_hnorm), r_ + e, n_embd_, n, rms_eps_, st_, 2 * n_embd_);
         float* x = r_ + 2 * (size_t) n * e;   // the joined rows first, the residual after them, as draft_input()
         lin(B.nextn_proj, r_, x, n);
         rms_norm(x, fp(layers_[(size_t) il].attn_norm), xn_, n_embd_, n, rms_eps_, st_);
@@ -495,7 +508,7 @@ void Mimo2::block_rows(int64_t pos, int n) {
 void Mimo2::block_attend_to(Block& B, int64_t pos, int n) {
     block_qkv(B, pos, n);
     const float scale = 1.f / std::sqrt((float) dim_k_);
-    mimo2_attend(q_, B.keys, B.vals, pos, n, att_, dim_k_, dim_v_, n_head_, B.n_kv, scale, st_,
+    mimo_attention_->attend(q_, B.keys, B.vals, pos, n, att_, dim_k_, dim_v_, n_head_, B.n_kv, scale,
                  B.swa ? window_ : 0, B.swa ? ring_ : 0, nullptr, 0, B.swa ? fp(B.sinks) : nullptr);
     lin(B.wo, att_, ao_, n);
     if (value_scale_ != 1.f) axpy(ao_, value_scale_, ao_, n * n_embd_, false, st_);

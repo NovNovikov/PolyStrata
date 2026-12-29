@@ -137,7 +137,7 @@ public:
             return name;
         }
 
-        bool scan(const std::filesystem::path& dir, uint64_t sb, uint64_t rb) {
+        bool scan(const std::filesystem::path& dir, uint64_t sb, uint64_t rb, std::string_view identity = {}) {
             std::error_code ec;
             std::filesystem::directory_iterator it(dir, ec), end;
             if (ec == std::errc::no_such_file_or_directory) return true;
@@ -155,7 +155,7 @@ public:
                 if (k.size() > 4 && k.compare(k.size() - 4, 4, ".bin") == 0) {
                     if (const auto h = SessionFile::read_fixed_head(f.path)) {
                         f.parent = key(h->parent);
-                        f.removable = h->n_seq && h->sb == sb && h->rb == rb &&
+                        f.removable = h->n_seq && h->sb == sb && h->rb == rb && h->identity == identity &&
                                       (owned(name) || old_name(name, *h, f.path));
                     } else if (auto hint = SessionFile::read_parent_hint(f.path)) {
                         f.parent = key(std::move(*hint));

@@ -115,6 +115,9 @@ int main() {
     {
         strata::GgufFile mapped(file.string()), direct(file.string(), false);
         check(mapped.mapped() && !direct.mapped());
+        check(mapped.opening_revision() && mapped.opening_revision() == direct.opening_revision());
+        check(mapped.header_probe() == direct.header_probe());
+        check(direct.current_revision() == direct.opening_revision());
         check(fails([&] { direct.tensor_data(*direct.find("weight")); }));
         check(mapped.data_start() == direct.data_start() && direct.tensors().size() == 1);
         check(mapped.find("weight")->shape == direct.find("weight")->shape);
@@ -126,6 +129,7 @@ int main() {
         check(read[0] == -2);
         check(fails([&] { direct.read_at(direct.file_size() - 1, read, 4); }));
         direct.close_data();
+        check(!direct.current_revision());
         check(fails([&] { direct.read_at(direct.data_start(), read, 4); }));
         check(direct.find("weight") != nullptr);
         direct.close_data(); // destruction and an explicit close are safe together

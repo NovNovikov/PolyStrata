@@ -1,6 +1,8 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#include "draft_tail.hpp"
+#include "checkpoint_identity.hpp"
 #include "stage_copy.hpp"
 
 #include "deepseek4.hpp"
@@ -10,6 +12,7 @@
 #include "lfm2moe.hpp"
 #include "flint.hpp"
 #include "mimo2.hpp"
+#include "mimo2_attn.hpp"
 #include "mmq.hpp"
 #include "qwen35.hpp"
 #include "runtime.hpp"
@@ -704,6 +707,7 @@ Engine::~Engine() {
     for (void* g : graphs_) cudaGraphExecDestroy((cudaGraphExec_t) g);
     for (const auto& entry : graph_templates_)
         if (entry.second) cudaGraphDestroy((cudaGraph_t) entry.second);
+    mimo_attention_.reset();
     blas_destroy(blas_);
     if (swap_st_) cudaStreamDestroy(cs(swap_st_));
     if (up_) cudaStreamDestroy(cs(up_));
@@ -1742,6 +1746,61 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
 }
 
 // The file a tensor is in.
+bool Engine::checkpoint_identity_required() const {
+    const auto* arch = gg_ ? gg_->get("general.architecture") : nullptr;
+    return arch && arch->s == "mimo2";
+}
+
+bool Engine::checkpoint_sources_current() const {
+    if (!checkpoint_identity_required()) return true;
+    return !checkpoint_sources_.empty() && gg_->revisions_match() && (!dg_ || dg_->revisions_match()) &&
+           (!next_ || next_->checkpoint_sources_current());
+}
+
+std::string Engine::checkpoint_identity() const {
+    if (!checkpoint_identity_required() || !checkpoint_sources_current()) return {};
+    CheckpointKey key;
+    // Bump when MiMo changes the meaning or packing of persisted hidden/KV state (including MTP hn_).
+    key.text("poly-mimo2-state/pre-output-norm/v1");
+#if defined(STRATA_GPU_METAL)
+    key.text("metal");
+#elif defined(STRATA_USE_HIP)
+    key.text("hip");
+#elif defined(STRATA_GPU_SYCL)
+    key.text("sycl");
+#else
+    key.text("cuda");
+#endif
+    for (const Engine* e = this; e; e = e->next_.get()) {
+        const auto& o = e->opt_;
+        // Drop-a-routed-expert modes can change the function of a token as the expert cache evolves.
+        // Its live residency map is not part of this disk state.
+        if (o.tail_skip || o.skip_weight > 0) return {};
+        key.text(e->checkpoint_sources_);  // target shards, then selected separate draft shards (if any)
+        key.number(e->lo_);
+        key.number(e->hi_);
+        key.number(e->draft_);
+        key.number(e->block_guess_);
+        key.number(o.max_context);
+        key.number(o.window);
+        key.number(o.prompt_batch);
+        key.number(o.read_chunk_tokens);
+        key.number(o.no_disk);
+        key.number(o.tail_skip);
+        key.number(static_cast<uint64_t>(o.kv_format));
+        key.float_bits(o.skip_weight);
+        key.float_bits(o.cache_bias);
+        key.text(o.decode_attn_warps);
+    }
+    // These can choose a different attention or quantized-expert computation path.
+    for (const char* knob : {"STRATA_MIMO_ATTN_NO_MMA", "STRATA_MIMO_ATTN_WARPS", "STRATA_MIMO_ATTN_SPLITK",
+                             "STRATA_MIMO_ATTN_BATCH", "STRATA_MIMO_ATTN_GROUP", "STRATA_POLY_STAGED_TILES"}) {
+        const char* v = std::getenv(knob);
+        key.text(v ? v : "");
+    }
+    return key.data();
+}
+
 const Shards& Engine::home(const TensorInfo& t) const {
     return block_ && gg_->find(t.name) != &t ? *block_ : *gg_;
 }
@@ -3144,8 +3203,6 @@ void Engine::load(const Options& o) {
     gg_ = std::make_unique<Shards>(opt_.model, !opt_.no_disk);
     if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1)
         dg_ = std::make_unique<Shards>(opt_.draft_model, !opt_.no_disk);
-    gg_ = std::make_unique<Shards>(opt_.model);
-    if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1) dg_ = std::make_unique<Shards>(opt_.draft_model);
 #if defined(STRATA_GPU_METAL)
     if (opt_.kv_format == KvFmt::kAuto) {
         const MetaValue* arch = gg_->get("general.architecture");
@@ -3165,6 +3222,22 @@ void Engine::load(const Options& o) {
                  opt_.kv_format == KvFmt::kQ8_0 ? "q8_0" : "fp16");
 #endif
     if (block_ != dg_.get()) dg_.reset();
+    if (checkpoint_identity_required()) {
+        CheckpointKey inputs;
+        bool proven = true;
+        for (const Shards* sh : {gg_.get(), dg_.get()}) {
+            inputs.number(sh ? sh->paths().size() : 0);
+            if (!sh) continue;
+            for (size_t n = 0; n < sh->paths().size(); ++n) {
+                const auto& file = sh->file(n);
+                if (!file.opening_revision()) { proven = false; break; }
+                for (uint64_t field : *file.opening_revision()) inputs.number(field);
+                inputs.number(file.data_start());
+                inputs.number(file.header_probe());
+            }
+        }
+        if (proven) checkpoint_sources_ = inputs.data();
+    }
     hi_ = end_ < 0 ? n_layer_ : end_;
     if (opt_.no_disk && opt_.vram_reserve_mib < 0) {
         size_t free = 0, total = 0;
@@ -3321,6 +3394,9 @@ void Engine::load(const Options& o) {
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
     // mapping the attention caches - finds what it expects.
     ck(PA_WAIT_STREAM(cs(st_)), "the load");
+    if (checkpoint_identity_required() &&
+        (gg_->revisions_changed() || (dg_ && dg_->revisions_changed())))
+        throw std::runtime_error("MiMo GGUF changed while it was loading; reload an immutable model");
     // The card has the dense weights now, and the CPU does not read them again.
     for (const auto& [p, n] : uploaded_) drop_pages(p, n);
     uploaded_ = {};
@@ -3445,7 +3521,7 @@ void Engine::load(const Options& o) {
             if (!sh) continue;
             const auto v = sh->views();
             for (size_t i = 0; i < v.size(); ++i)
-                if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i]});
+                if (v[i].first) views_.push_back({v[i].first, v[i].second, sh->paths()[i], &sh->file(i)});
         }
     }
     for (size_t il = 0; il < layers_.size(); ++il) {
@@ -3988,6 +4064,15 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n) const {
         if (src >= f.base && src + n <= f.base + f.bytes) v = &f;
     if (!v) return false;
     const uint64_t off = (uint64_t) (src - v->base);
+#ifndef _WIN32
+    // A rename can replace a POSIX pathname while the mapping still names the previous inode. MiMo's
+    // streamed experts must come from the same descriptor as its mmap and its checkpoint revision.
+    if (checkpoint_identity_required()) {
+        try { v->file->read_at(off, dst, n); }
+        catch (const std::runtime_error&) { return false; }
+        return true;
+    }
+#endif
 #ifdef _WIN32
     struct Handles {
         std::map<std::string, HANDLE> h;
@@ -5818,8 +5903,8 @@ void Engine::run(const int32_t* tokens, int n) {
 // A row a sequence.  A layer's head is the sequence's own: its row of the buffers (shift_rows()) with the sequence
 // bound, recorded and replayed by sequence and row (the sequence's Layer::heads).  The router's copy, the experts
 // and the layer's tail take the rows together, as a call of n tokens does: an expert two sequences route to is
-// read once for both.  The draft block is not run: a sequence that guesses again later finds its block's rows of
-// these tokens missing, which makes its guesses worse and its tokens no different.  On several cards each takes the
+// read once for both. MiMo also maintains the draft rings and raw target tail for a later solo continuation.
+// The other architectures keep their existing batch path. On several cards each takes the
 // rows from the one before it, a row a sequence in the same order (pass_ from its start), and the last one gives the
 // logits.
 void Engine::step(const int* seqs, const int32_t* tokens, int n) {
@@ -5950,8 +6035,17 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n) {
            "logits");
         ck(PA_WAIT_STREAM(cs(st_)), "step");
     }
+    const bool preserve_draft = !next_ && draft_ && draft_uses_residual();
+    if (preserve_draft) {
+        // Save all target rows before the first block join borrows r_. The sequence state owns
+        // both its previous row (slot 0) and the target output just computed (slot 1).
+        for (int i = 0; i < n; ++i)
+            copy_draft_residual(i, 1, seq_state(seqs[i], hn_ + n_embd_));
+    }
     for (int i = 0; i < n; ++i) {
         use(seqs[i]);
+        if (preserve_draft)
+            draft_rows(tokens + i, ahead_pos_ == pos_ && tokens[i] == ahead_tok_ ? 1 : 0, 1);
         pos_ = at[(size_t) i] + 1;
         ahead_pos_ = -1;
     }
@@ -6008,10 +6102,9 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     if (want_logits || draft_) {
         const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump;
         const int m = draft_ ? n : 1;
-        float* h = draft_ ? hn_ + n_embd_ : xn_;
         const auto tail = [&] {
-            output_rows(n - m, m, h);
-            dbg("out_norm", n_layer_, h, n_embd_);
+            float* h = target_tail_rows(n - m, m, want_logits || opt_.dump);
+            if (h) dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
             lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
             finish_logits(logits_, 1);
@@ -6212,7 +6305,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 if (il < n_layer_) {
                     layer(il, call.m);
                 } else {
-                    output_rows(0, call.m, hn_ + n_embd_);
+                    target_tail_rows(0, call.m, false);
                     draft_rows(tokens + call.at, ahead_pos_ == pos_ && tokens[call.at] == ahead_tok_ ? 1 : 0, call.m);
                     ++read_draft_calls_;
                 }
@@ -6321,8 +6414,7 @@ void Engine::window(const int32_t* tokens, int t) {
         next_->window(tokens, t);
         return;
     }
-    float* h = draft_ ? hn_ + n_embd_ : xn_;
-    output_rows(0, t, h);
+    float* h = target_tail_rows(0, t, true);
     lin(output_, h, wlogits_, t);
     finish_logits(wlogits_, t);
     ck(PA_COPY(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
@@ -6389,6 +6481,19 @@ void Engine::keep(int n) {
     win_ = 0;
 }
 
+void Engine::copy_draft_residual(int first, int rows, float* dst) {
+    // All callers on this path have one residual stream, with one full output per target token.
+    ck(PA_COPY(dst, r_ + (size_t) first * n_embd_, (size_t) rows * n_embd_ * sizeof(float),
+               cudaMemcpyDeviceToDevice, cs(st_)), "draft hidden rows");
+}
+
+float* Engine::target_tail_rows(int first, int rows, bool want_head) {
+    return target_draft_tail(first, rows, want_head, draft_ && draft_uses_residual(),
+                             draft_ ? hn_ + n_embd_ : nullptr, xn_,
+                             [&](int at, int n, float* dst) { copy_draft_residual(at, n, dst); },
+                             [&](int at, int n, float* dst) { output_rows(at, n, dst); });
+}
+
 // The draft block's input for n tokens: each token's embedding and the model's output for the token before it
 // (h, a row a token), each normed, the two side by side through the block's projection.  Returns the block's
 // residual, and leaves its normed attention input in xn_ and xq_.  r_ is free between the model's calls, and the
@@ -6426,8 +6531,10 @@ float* Engine::draft_input(const int32_t* tokens, int64_t row, const float* h, i
 void Engine::draft_rows(const int32_t* tokens, int first, int n) {
     const size_t e = (size_t) n_embd_;
     if (block_layer_ && first < n) {
-        draft_input(tokens + first, pos_ + first, hn_ + (size_t) first * e, n - first);
-        block_rows(pos_ + first, n - first);
+        const float* previous = hn_ + (size_t) first * e;
+        draft_input(tokens + first, pos_ + first, previous, n - first);
+        // Keep owns its window's tokens; run() may have left tok_ at a replayed suffix.
+        block_rows(pos_ + first, n - first, tokens + first, previous);
     }
     PA_COPY2_KERNEL(hn_ + (size_t) n * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
     ahead_pos_ = -1;
