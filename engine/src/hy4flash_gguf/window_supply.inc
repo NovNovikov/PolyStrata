@@ -9,6 +9,7 @@ struct WindowLayer {
     std::atomic<uint32_t> served{0};
     int32_t last_ids[kWindowEntries]={};
     int last_tokens=0;
+    DeferredWindowRoutes<kWindowTokens,kWindowTopK> deferred_routes;
     ~WindowLayer() {
         if(device.index)cudaFree(device.index);
         if(host)cudaFreeHost(host);
@@ -49,6 +50,13 @@ struct Hy4FlashWindowExecutor {
     int device=0, tokens=0;
     bool defer_heat=false;
     bool pending_heat=false;
+    bool defer_admission=false;
+    DeferredStageOwnership<kMaxPools,kWindowStage> staged;
+    uint64_t deferred_rounds=0, deferred_accepted_bytes=0, deferred_rejected_bytes=0;
+    double deferred_promotion_ms=0;
+    uint64_t deferred_promote_h2d=0, deferred_promote_d2d=0, deferred_promote_d2h=0;
+    uint64_t deferred_admitted=0, deferred_evicted=0, deferred_denied=0;
+    WindowRouteCounts deferred_counts{};
     double cycles_per_ms=0;   ///< the device clock, for the mailbox's stall counters
     unsigned long long windows=0, entries=0, unique=0, transfers=0, bytes=0;
     ~Hy4FlashWindowExecutor() { if(worker.joinable())std::terminate(); if(staging)cudaFreeHost(staging); }
@@ -100,6 +108,18 @@ void stop_window() {
                      c->cpu_stall,c->pcie_stall,c->cost.a,c->cost.c,c->cost.d,c->cost.g0,c->cost.g);
     }
     cudaStreamSynchronize(copy);strata::hy4_flash::own::device_sync();
+    if(window_exec.deferred_rounds) {
+        const auto& c=window_exec.deferred_counts;
+        std::fprintf(stderr,"HY4_DFLY_EXPERT_TOTAL rounds=%llu accepted_hits=%llu speculative_hits=%llu "
+            "accepted_misses=%llu speculative_misses=%llu accepted_stage_h2d=%llu rejected_stage_h2d=%llu "
+            "promote_h2d=%llu promote_d2d=%llu evict_d2h=%llu admitted=%llu evicted=%llu denied=%llu promotion_ms=%.3f\n",
+            (unsigned long long)window_exec.deferred_rounds,(unsigned long long)c.accepted_hits,(unsigned long long)c.speculative_hits,
+            (unsigned long long)c.accepted_misses,(unsigned long long)c.speculative_misses,
+            (unsigned long long)window_exec.deferred_accepted_bytes,(unsigned long long)window_exec.deferred_rejected_bytes,
+            (unsigned long long)window_exec.deferred_promote_h2d,(unsigned long long)window_exec.deferred_promote_d2d,
+            (unsigned long long)window_exec.deferred_promote_d2h,(unsigned long long)window_exec.deferred_admitted,
+            (unsigned long long)window_exec.deferred_evicted,(unsigned long long)window_exec.deferred_denied,window_exec.deferred_promotion_ms);
+    }
     std::fprintf(stderr,"HY4_FLASH_WINDOW_STATS layers=%llu entries=%llu unique=%llu transfers=%llu h2d_bytes=%llu\n",
         window_exec.windows,window_exec.entries,window_exec.unique,window_exec.transfers,window_exec.bytes);
 }
@@ -339,7 +359,9 @@ void window_loop() {
                 if(owner[i]==i)distinct[nd++]=i;
                 if(slot>=0) {
                     if(slot>=permanent||key_of[q.g0+slot]!=key){window_fail("hit owner mismatch");return;}
-                    claimed[q.g0+slot]=group_mark;used[q.g0+slot]=1;m.index[0][i]=slot;++hits;
+                    claimed[q.g0+slot]=group_mark;
+                    if(!window_exec.defer_admission)used[q.g0+slot]=1;
+                    m.index[0][i]=slot;++hits;
                 } else ++misses;
             }
             a.last_tokens=window_exec.tokens;
@@ -351,13 +373,21 @@ void window_loop() {
                 cpu->pending=&a; cpu->epoch=epoch; cpu->tokens=tokens; cpu->count=cpu_count;
                 cpu->cv.notify_one();
             }
+            if(window_exec.defer_admission) {
+                a.deferred_routes.tokens=tokens;
+                for(int i=0;i<count;++i) {
+                    a.deferred_routes.ids[i]=ids[i];
+                    a.deferred_routes.source[i]=m.index[0][i]>=0?WindowRoute::hit:
+                        (cpu_count && (m.cpu_mask[i/kWindowTopK]&(1u<<(i%kWindowTopK))))?WindowRoute::cpu:WindowRoute::staged;
+                }
+            }
             std::vector<Miss> jobs; jobs.reserve(nd);
             for(int j=0;j<nd;++j) {
                 const int i=distinct[j];if(m.index[0][i]>=0)continue;
                 if(cpu_count && (m.cpu_mask[i/kWindowTopK] & (1u<<(i%kWindowTopK))))continue;
                 const int key=a.block*n_expert+ids[i];int slot=-1;
-                if(q.next_free<permanent)slot=q.next_free++;
-                else if(hot_cache) {
+                if(!window_exec.defer_admission && q.next_free<permanent)slot=q.next_free++;
+                else if(!window_exec.defer_admission && hot_cache) {
                     slot=heat.victim(key,q.g0,permanent,q.hot_hand,key_of,claimed,group_mark);
                     if(slot<0)++hot_rejected;else ++hot_admitted;
                 }
@@ -370,7 +400,7 @@ void window_loop() {
                 for(int r=i;r<count;++r)if(owner[r]==i)m.index[ph][r]=slot;
                 jobs.push_back({ids[i],slot,0,old});
             }
-            async_map_dirty=true;
+            if(!window_exec.defer_admission)async_map_dirty=true;
             flag_store(&m.plan_ready,epoch);
             pcie_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-branch_t0).count();
             if(trace)std::fprintf(stderr,"WINDOW plan layer=%d jobs=%zu\n",a.block,jobs.size());
@@ -442,6 +472,10 @@ void window_loop() {
                         n_fetch+=cnt;
                         h2d_bytes+=cnt*(a.stride[0]+a.stride[1]+a.stride[2]);
                     }
+                    // Only the most recent writer to an overflow slot remains
+                    // usable when the verifier finishes, across all layers.
+                    if(window_exec.defer_admission)for(int j=first;j<end;++j)
+                        window_exec.staged.wrote(a.pool,jobs[j].slot-permanent,a.block*n_expert+jobs[j].expert);
                     window_exec.transfers+=end-first;
                     window_exec.bytes+=(end-first)*(a.stride[0]+a.stride[1]+a.stride[2]);
                 }
@@ -495,27 +529,175 @@ void window_loop() {
     }
     }catch(const std::exception& e){window_fail(e.what());}
 }
+// Copy a still-live staged expert into a permanent slot. The complement
+// exchange follows the exact same ownership invariant as transfer_exclusive:
+// save the victim before overwrite; publish the RAM/GPU change after sync.
+bool promote_staged_expert(WindowLayer& a,const Miss& m,int staging_slot,uint64_t& d2h) {
+    auto& q=pools[a.pool];
+    const int key=a.block*n_expert+m.expert;
+    const auto absent=core::detail::kNoCacheComplement;
+    // If the outgoing weight already has valid immutable host backing,
+    // keeping that copy is sufficient (also supports the full-RAM policy).
+    const bool swap=exclusive && m.outgoing_key>=0 && ram_offset[m.outgoing_key]==absent;
+    uint8_t* const ram=direct_ram_base();
+    if(exclusive && ram_offset[key]==absent)return false;
+    if(swap && ram && q.ram_spare==absent)return false;
+    size_t pos=0;
+    for(int r=0;r<3;++r) {
+        auto* dst=static_cast<uint8_t*>(tier.p)+q.plane[r]+size_t(m.slot)*q.stride_r[r];
+        auto* src=static_cast<uint8_t*>(tier.p)+q.plane[r]+size_t(staging_slot)*q.stride_r[r];
+        if(swap) {
+            void* victim=ram?ram+q.ram_spare+pos:exchange+slot_bytes+pos;
+            if(copy_ram_async(victim,dst,q.stride_r[r],cudaMemcpyDeviceToHost,copy)!=cudaSuccess)return false;
+            d2h+=q.stride_r[r];
+        }
+        if(cudaMemcpyAsync(dst,src,a.stride[r],cudaMemcpyDeviceToDevice,copy)!=cudaSuccess)return false;
+        pos+=q.stride_r[r];
+    }
+    if(!resident_copy_sync(copy))return false;
+    if(swap) {
+        if(ram) {
+            const auto incoming=ram_offset[key];
+            ram_offset[m.outgoing_key]=q.ram_spare;
+            q.ram_spare=incoming;
+            ram_offset[key]=absent;
+        } else {
+            std::memcpy(ram_pool.get()+ram_offset[key],exchange+slot_bytes,q.slot_bytes);
+            if(!core::detail::exchange_cache_complement(ram_offset,key,m.outgoing_key))return false;
+        }
+        ++exchanges;resident_eviction_d2h+=q.slot_bytes;
+    }
+    d2d_bytes+=a.stride[0]+a.stride[1]+a.stride[2];
+    return true;
+}
+bool replay_window_admissions(int rows) {
+    auto& w=window_exec;
+    const auto started=std::chrono::steady_clock::now();
+    WindowRouteCounts counts{};
+    uint64_t accepted_bytes=0,rejected_bytes=0,ph2d=0,pd2d=0,d2h=0,admitted=0,evicted=0,denied=0;
+    if(++group_mark==0){std::fill(claimed.begin(),claimed.end(),0);group_mark=1;}
+    // Protect every accepted resident hit for the entire replay, not just
+    // this layer: a preceding layer must not evict a later accepted reader.
+    for(const auto& ptr:w.layers)if(ptr) {
+        const auto& a=*ptr;
+        const auto& q=pools[a.pool];
+        if(a.deferred_routes.tokens!=w.tokens){window_fail("missing deferred routing ledger");return false;}
+        for(int i=0;i<rows*kWindowTopK;++i) {
+            const int key=a.block*n_expert+a.deferred_routes.ids[i],slot=slot_of[key];
+            if(slot>=0){claimed[q.g0+slot]=group_mark;used[q.g0+slot]=1;}
+        }
+    }
+    for(auto& ptr:w.layers) {
+        if(!ptr)continue;
+        auto& a=*ptr;
+        auto& q=pools[a.pool];
+        const int permanent=q.n-q.overflow;
+        bool ok=true;
+        const uint64_t bytes=a.stride[0]+a.stride[1]+a.stride[2];
+        const auto add=a.deferred_routes.commit(rows,[&](int id) {
+            if(!ok)return;
+            const int key=a.block*n_expert+id;
+            const auto outcome=commit_deferred_expert(key,q.g0,permanent,q.next_free,q.hot_hand,hot_cache,
+                heat,slot_of,key_of,used,claimed,group_mark,[&](int slot,int old) {
+            return resident_promotion_transaction(resident_dma_failed,[&] {
+            const Miss m{id,slot,0,old};
+            const int live=w.staged.find(a.pool,key);
+            // An exclusive hot victim needs D2H only when it has no host backing.
+            const bool complement_swap=exclusive && old>=0 &&
+                ram_offset[old]==core::detail::kNoCacheComplement;
+            if(live>=0) {
+                if(!promote_staged_expert(a,m,permanent+live,d2h)){return false;}
+                pd2d+=bytes;
+            } else if(exclusive) {
+                if(!transfer_exclusive(a.block,a.stride,{m})){return false;}
+                ph2d+=bytes;
+                if(complement_swap)d2h+=q.slot_bytes;
+            } else {
+                size_t pos=0;
+                for(int r=0;r<3;++r) {
+                    const void* src=gg->at(a.base[r]+uint64_t(id)*a.stride[r],a.stride[r]);
+                    if(!src){return false;}
+                    if(w.staging && !gg->is_pinned_ptr(src,a.stride[r])) {
+                        std::memcpy(w.staging+pos,src,a.stride[r]);src=w.staging+pos;
+                    }
+                    char* dst=static_cast<char*>(tier.p)+q.plane[r]+slot*q.stride_r[r];
+                    if(gg->copy_expert_async(dst,src,a.stride[r],copy)!=cudaSuccess){return false;}
+                    pos+=q.stride_r[r];
+                }
+                if(!resident_copy_sync(copy)){return false;}
+                h2d_bytes+=bytes;++n_fetch;ph2d+=bytes;
+            }
+            return true;
+            },[&]{return drain_promotion_streams();});
+            });
+            using Result=DeferredAdmission::Result;
+            if(outcome.result==Result::failed){ok=false;return;}
+            if(outcome.result==Result::denied){++denied;if(hot_cache)++hot_rejected;return;}
+            if(outcome.result!=Result::admitted)return;
+            if(!outcome.free_slot && hot_cache)++hot_admitted;
+            if(outcome.victim>=0){++evictions;++evicted;}
+            async_map_dirty=true;++admitted;
+        });
+        if(!ok){window_fail("accepted expert promotion");return false;}
+        counts.accepted_hits+=add.accepted_hits;counts.speculative_hits+=add.speculative_hits;
+        counts.accepted_misses+=add.accepted_misses;counts.speculative_misses+=add.speculative_misses;
+        accepted_bytes+=add.accepted_staged*bytes;rejected_bytes+=add.speculative_staged*bytes;
+    }
+    const double promotion_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+    w.deferred_promotion_ms+=promotion_ms;
+    ++w.deferred_rounds;w.deferred_accepted_bytes+=accepted_bytes;w.deferred_rejected_bytes+=rejected_bytes;
+    w.deferred_promote_h2d+=ph2d;w.deferred_promote_d2d+=pd2d;w.deferred_promote_d2h+=d2h;
+    w.deferred_admitted+=admitted;w.deferred_evicted+=evicted;w.deferred_denied+=denied;
+    w.deferred_counts.accepted_hits+=counts.accepted_hits;w.deferred_counts.speculative_hits+=counts.speculative_hits;
+    w.deferred_counts.accepted_misses+=counts.accepted_misses;w.deferred_counts.speculative_misses+=counts.speculative_misses;
+    if(std::getenv("STRATA_HY4_FLASH_DFLY_EXPERT_LOG"))std::fprintf(stderr,
+        "HY4_DFLY_EXPERT_ROUND rows=%d committed=%d accepted_hits=%llu speculative_hits=%llu accepted_misses=%llu speculative_misses=%llu "
+        "accepted_stage_h2d=%llu rejected_stage_h2d=%llu promote_h2d=%llu promote_d2d=%llu evict_d2h=%llu admitted=%llu evicted=%llu denied=%llu promotion_ms=%.3f\n",
+        w.tokens,rows,(unsigned long long)counts.accepted_hits,(unsigned long long)counts.speculative_hits,
+        (unsigned long long)counts.accepted_misses,(unsigned long long)counts.speculative_misses,
+        (unsigned long long)accepted_bytes,(unsigned long long)rejected_bytes,(unsigned long long)ph2d,(unsigned long long)pd2d,
+        (unsigned long long)d2h,(unsigned long long)admitted,(unsigned long long)evicted,(unsigned long long)denied,promotion_ms);
+    return true;
+}
+void discard_window_admission() {
+    if(!window_exec.defer_admission || !drain_window())return;
+    window_exec.pending_heat=false;
+    window_exec.staged.clear();
+    for(auto& a:window_exec.layers)if(a)a->deferred_routes.reset();
+}
 void observe_window_heat(int accepted_rows) {
-    if (!hot_cache || !window_exec.pending_heat) return;
+    if ((!hot_cache && !window_exec.defer_admission) || !window_exec.pending_heat) return;
     if (!drain_window()) { window_exec.pending_heat = false; return; }
     window_exec.pending_heat = false;
     const int rows = std::clamp(accepted_rows, 0, window_exec.tokens);
-    if (rows <= 0) return;
-    heat.advance_tokens((uint64_t) rows);
-    const int entries = rows * kWindowTopK;
-    for (auto& ptr : window_exec.layers) {
-        if (!ptr || ptr->last_tokens < rows) continue;
-        const int base_key = ptr->block * n_expert;
-        for (int i = 0; i < entries; ++i) {
-            const int id = ptr->last_ids[i];
-            if (id >= 0 && id < n_expert) heat.observe((std::size_t) (base_key + id));
+    if (hot_cache && rows > 0) {
+        heat.advance_tokens((uint64_t) rows);
+        const int entries = rows * kWindowTopK;
+        for (auto& ptr : window_exec.layers) {
+            if (!ptr || ptr->last_tokens < rows) continue;
+            const int base_key = ptr->block * n_expert;
+            for (int i = 0; i < entries; ++i) {
+                const int id = ptr->last_ids[i];
+                if (id >= 0 && id < n_expert) heat.observe((std::size_t) (base_key + id));
+            }
         }
     }
+    if(window_exec.defer_admission) {
+        replay_window_admissions(rows);
+        window_exec.staged.clear();
+        for(auto& a:window_exec.layers)if(a)a->deferred_routes.reset();
+    }
 }
-bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float clamp,bool defer_heat=false) {
+bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float clamp,bool defer_heat=false,bool defer_admission=false) {
     if(!drain_async()||!drain_window())return false;
     window_exec.pending_heat=false;
     window_exec.defer_heat=defer_heat;
+    window_exec.defer_admission=defer_admission;
+    if(defer_admission) {
+        if(peer.ready())return false; // peer heat is a separate policy
+        window_exec.staged.clear();
+        for(auto& a:window_exec.layers)if(a){a->last_tokens=0;a->deferred_routes.reset();}
+    }
     for(int pi=0;pi<n_pools;++pi)if(pools[pi].overflow<kWindowStage)return false;
     if(window_exec.layers.empty()) {
         // A returned prefill loan can enter verify before any ordinary open_block call.

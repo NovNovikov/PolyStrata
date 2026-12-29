@@ -533,9 +533,9 @@ int run_dfly_cli(const char* path, const Geometry& g, const char* pack, const st
     std::printf("\n");
     const double dec_tok = produced.size() > 1 ? (double) (produced.size() - 1) : 0.0;
     std::printf("                 prefill %.0f ms; decode %.0f ms for %.0f tokens (%.2f t/s; propose %.0f ms, "
-                "verify %.0f ms)\n",
+                "verify %.0f ms, rewind %.0f ms, expert promotion %.0f ms)\n",
                 st.prefill_ms, st.decode_ms, dec_tok, st.decode_ms > 0 ? dec_tok * 1e3 / st.decode_ms : 0.0,
-                st.propose_ms, st.verify_ms);
+                st.propose_ms, st.verify_ms,st.rewind_ms,st.promotion_ms);
     if (fin == DflyFinish::stop || fin == DflyFinish::length) {
         std::printf("  generated     ");
         for (int32_t t : produced) std::printf(" %d", t);
@@ -785,7 +785,23 @@ int run_impl(int argc, char** argv) {
             }
         }
     }
+    fo.dfly_defer_expert_promotion = has_flag(argc, argv, "--dfly-defer-expert-promotion");
+    if (fo.dfly_defer_expert_promotion) {
+        if (!draft_kind || draft_max <= 0 || fo.gpu_mode != 0 || own::peer_device()>=0) {
+            std::fprintf(stderr, "hy4_flash: --dfly-defer-expert-promotion requires DFly and a single GPU\n");
+            return 2;
+        }
+        std::fprintf(stderr, "HY4_DFLY_EXPERT_PROMOTION deferred (accepted-prefix only)\n");
+    }
     fo.resident_experts = has_flag(argc, argv, "--resident-experts");
+    fo.resident_experts_full_ram=has_flag(argc,argv,"--resident-experts-full-ram");
+    if(fo.resident_experts_full_ram && (!fo.resident_experts || has_flag(argc,argv,"--no-resident-experts"))) {
+        std::fprintf(stderr,"hy4_flash: --resident-experts-full-ram requires --resident-experts (not --no-resident-experts)\n");return 2;
+    }
+    if(fo.resident_experts_full_ram && (fo.gpu_mode!=0 || own::peer_device()>=0 || arch_cfg.unified_memory)) {
+        std::fprintf(stderr,"hy4_flash: --resident-experts-full-ram requires a single discrete CUDA GPU, no peer or layer split\n");return 2;
+    }
+
     if (has_flag(argc, argv, "--expert-host") || std::getenv("STRATA_HY4_FLASH_EXPERT_HOST_GIB")) {
         std::fprintf(stderr, "hy4_flash: remove --expert-host / STRATA_HY4_FLASH_EXPERT_HOST_GIB; "
                              "use --resident-experts for GPU/RAM placement or omit it for full host preload\n");
@@ -2192,10 +2208,15 @@ int run_impl(int argc, char** argv) {
         // Refresh the memory report when the residency grows.
         if (dense.tier_filled != reported) {
             reported = dense.tier_filled;
-            if (dense.host_bytes != 0)
-                std::printf("  host tier      %.1f GiB of the expert range warmed into the page cache; a slice\n"
-                            "                 then costs a memcpy, not a cold read\n",
-                            (double) dense.host_bytes / (double) (1u << 30));
+            if (dense.host_bytes != 0) {
+                if(fo.resident_experts_full_ram)
+                    std::printf("  host tier      %.1f GiB immutable owning resident RAM (all expert weights)\n",
+                        (double)dense.host_bytes/(double)(1u<<30));
+                else
+                    std::printf("  host tier      %.1f GiB of the expert range warmed into the page cache; a slice\n"
+                                "                 then costs a memcpy, not a cold read\n",
+                                (double) dense.host_bytes / (double) (1u << 30));
+            }
             std::printf("  expert tier    %.2f GiB on the card: %d of %d slots filled, of %d experts total\n",
                         (double) dense.tier_bytes / (double) (1u << 30), dense.tier_filled,
                         dense.tier_slots, n_moe * g.n_experts);

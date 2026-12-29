@@ -150,6 +150,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--expert-vram", type=float, metavar="GiB", help="hy4-flash: resident GPU expert budget")
     g.add_argument("--resident-experts", action=argparse.BooleanOptionalAction, default=None,
                    help="hy4-flash: split trunk experts across GPU and RAM (default: full host preload)")
+    g.add_argument("--resident-experts-full-ram", action=argparse.BooleanOptionalAction, default=None,
+                   help="hy4-flash CUDA: keep every trunk expert in owning RAM, even GPU-cached experts; requires --resident-experts and more RAM")
     g.add_argument("--dfly-model", metavar="GGUF", help="hy4-flash external DFly2.1 Q8_0 draft GGUF (default ON when present beside model)")
     g.add_argument("--draft-tokens", type=int, metavar="N", help="hy4-flash: DFly2.1 / MTP speculative tokens per verify window (1..7)")
     g.add_argument("--data-dir", metavar="DIR", help="where downloaded model files are stored (default: Strata's data folder)")
@@ -339,7 +341,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
             s.draft_tokens = None
     elif s.dfly_model and (a.drafting not in (None, "dfly") or (a.mtp == "on" and a.drafting is None)):
         s.dfly_model = s.drafting = s.draft_tokens = s.mtp = None
-    for key in ("engine_path", "pack_path", "expert_vram", "resident_experts", "draft_tokens", "dfly_model"):
+    for key in ("engine_path", "pack_path", "expert_vram", "resident_experts", "resident_experts_full_ram", "draft_tokens", "dfly_model"):
         value = getattr(a, key, None)
         if value is not None:
             setattr(s, key, value)
@@ -552,8 +554,8 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                                     "A card with more memory takes 128K; --context sets another size."))
     elif not S.is_hy4_gguf(s) and s.drafting == "dfly":
         raise ValueError("--drafting dfly requires --family hy4-flash and --dfly-model GGUF")
-    elif not S.is_hy4_gguf(s) and (s.resident_experts or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "expert_vram", "dfly_model"))):
-        raise ValueError("--engine-path, --pack-path, --expert-vram, --dfly-model and --resident-experts are currently hy4-flash launch options.")
+    elif not S.is_hy4_gguf(s) and (s.resident_experts or s.resident_experts_full_ram or any(getattr(s, k) is not None for k in ("engine_path", "pack_path", "expert_vram", "dfly_model"))):
+        raise ValueError("--engine-path, --pack-path, --expert-vram, --dfly-model --resident-experts and --resident-experts-full-ram are currently hy4-flash launch options.")
     if s.family == "hy4-flash" and not s.model and not s.model_path:
         from strata_control import hy4_family, hy4_fit, hy4_gguf
         cards = comp.usable_gpus

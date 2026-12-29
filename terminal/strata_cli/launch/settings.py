@@ -180,6 +180,7 @@ class LaunchSettings:
     pack_path: str | None = None
     expert_vram: float | None = None           # hy4-flash resident expert budget, GiB
     resident_experts: bool = False             # split hy4-flash trunk experts across GPU and RAM
+    resident_experts_full_ram: bool | None = None  # optional opt-in; fresh configs default OFF
     dfly_model: str | None = None             # external hy4-flash draft GGUF
     draft_tokens: int | None = None            # hy4-flash speculative tokens per verify window (1..7)
     data_dir: str | None = None                # where model files are stored (None: the Strata default)
@@ -989,6 +990,8 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
                 parts.append(f'--{key.replace("_", "-")} "{value}"')
         if s.resident_experts:
             parts.append("--resident-experts")
+        if s.resident_experts_full_ram is not None:
+            parts.append("--resident-experts-full-ram" if s.resident_experts_full_ram else "--no-resident-experts-full-ram")
         if s.context:
             parts.append(f"--context {context_label(s.context).lower()}")
         if s.kv:

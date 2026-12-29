@@ -1235,6 +1235,9 @@ class StrataEngine:
             # anyway. Never serve a request on a silently different model.
             self.close()
             raise EngineDied("this engine did not load the requested Hy4.1 control vector; use the updated CUDA engine")
+        if "--dfly-defer-expert-promotion" in args and self.info.get("hy4_dfly_deferred_promotion") != 1:
+            self.close()
+            raise EngineDied("this engine did not enable deferred DFly expert promotion; use the updated CUDA engine")
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
@@ -4778,6 +4781,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     layer_split_value). `exe` is the engine program that will start: the drafter's flags follow what that program takes
     (strata_control/drafting.py engine_form). `announce=False` builds the arguments without the "[strata] drafting" lines
     and without leaving a note for the next engine start (the retry arguments of mtp_retry_args)."""
+    full_ram_flag="--resident-experts-full-ram"
+    full_ram_requested=(full_ram_flag in (cfg.get("args") or []) or full_ram_flag in (cfg.get("user_args") or []))
+    if full_ram_requested and not hy4_kind.native_config(cfg):
+        raise ValueError("--resident-experts-full-ram is only supported by native Hy4 GGUF")
     if qwen4_kind.needs_move_before_start(cfg):        # 0.2.34: a config that still names strata-q4-lite is moved before the start (main below); it never starts that program (a split leg neither)
         raise SystemExit("[strata] " + qwen4_kind.MOVE_FAILED_LINE.format(note="Run strata models move-to-main for it, then start it again."))
     if qwen4_kind.is_qwen4(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):    # Qwen4-35B-A3B runs on the Strata engine program: the generic start, then its sidecar / Loop / picture flags (serve/qwen4_kind.py)
@@ -4819,6 +4826,13 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if mine:
         args = user_args.merge(args, mine)
     if hy4_kind.native_config(cfg):
+        if full_ram_requested or full_ram_flag in args:
+            if full_ram_flag not in args or "--resident-experts" not in args or "--no-resident-experts" in args:
+                raise ValueError("--resident-experts-full-ram requires --resident-experts")
+            engine_exe=exe or cfg.get("exe")
+            probe=engine_binary(str(engine_exe),cfg) if engine_exe else None
+            if not probe or engine_has_text(probe,b"HY4_FLASH_RESIDENT storage=full-ram") is not True:
+                raise ValueError("--resident-experts-full-ram requires a rebuilt CUDA Hy4 engine; refusing a silent split fallback")
         parallel = cfg.get("parallel")
         if isinstance(parallel, int) and not isinstance(parallel, bool) and parallel > 1 and "--parallel" not in args:
             args += ["--parallel", str(parallel)]

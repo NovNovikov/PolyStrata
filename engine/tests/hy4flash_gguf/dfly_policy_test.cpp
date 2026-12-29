@@ -1,5 +1,6 @@
 // tests/hy4flash_gguf/dfly_policy_test.cpp - the confidence-gated Dfly window, host only (no device, no model).
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
+#include "strata/hy4flash_gguf/forward.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -19,6 +20,26 @@ void check(bool ok, const char* what) {
 
 int main() {
     using namespace strata::hy4_flash;
+
+    // Exact route policy used by eager resident startup and the warm
+    // target check that precedes the first sample/emit.
+    check(!dfly_deferred_path_error(false,false,true,false),"default-off no-window remains legal");
+    check(dfly_deferred_path_error(true,false,true,true)!=nullptr,"partial no-window rejected");
+    check(dfly_deferred_path_error(true,false,false,false)!=nullptr,"partial unavailable window rejected");
+    check(!dfly_deferred_path_error(true,false,false,true),"partial window allowed");
+    check(!dfly_deferred_path_error(true,true,true,false),"known-full tier has nothing to promote");
+
+    {
+        const OffloadCounters before{100,5,20,7,2,32,12};
+        const OffloadCounters verify{180,9,23,11,3,48,16};
+        const OffloadCounters replay{205,10,23,11,3,48,16}; // final accepted promotion DMA
+        OffloadCounters request{};
+        accumulate_offload(request,offload_since(before,verify));
+        accumulate_offload(request,offload_since(verify,replay));
+        check(request.expert_bytes==105 && request.transfers==5 && request.hits==3 && request.misses==4 &&
+              request.window_layers==1 && request.window_entries==16 && request.window_unique==4,
+              "final replay transfer counted once without adding fictitious route entries");
+    }
 
     // --draft-window's names.
     {

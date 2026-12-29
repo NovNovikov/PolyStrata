@@ -198,7 +198,7 @@ class Hy4Serve(unittest.TestCase):
         self.assertIn("reasoning_effort:no_think", prompt)
 
     def start_native(self, *, exe="strata", disk=False, vision=False, native="1", lock_busy=False,
-                     launch_greedy=False, sampling=None, reasoning_effort=None):
+                     launch_greedy=False, sampling=None, reasoning_effort=None, defer_promotion=False):
         cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         cfg["arch"] = "hy4flash" if exe == "strata-hy4" else "hy4-flash"
         launcher = Path(cfg["exe"])
@@ -216,6 +216,9 @@ class Hy4Serve(unittest.TestCase):
                        "--script", str(self.script), "--record", str(self.record)]
         if launch_greedy:
             cfg["args"].append("--greedy")
+        if defer_promotion:
+            cfg["user_args"] = ["--draft", "dfly", "--draft-model", "draft.gguf", "--draft-max", "3",
+                                "--dfly-defer-expert-promotion"]
         if sampling is not None:
             cfg["sampling"] = sampling
         if reasoning_effort is not None:
@@ -226,7 +229,7 @@ class Hy4Serve(unittest.TestCase):
             cfg["args"] += ["--vision-shard", str(self.dir / "vision.gguf")]
         path = self.dir / "test-hy4-native.json"
         path.write_text(json.dumps(cfg), encoding="utf-8")
-        self.start([self.ids_of("Hi." + END)], f"native={native} vision={int(vision)} checkpoint={int(disk and not lock_busy)}", path)
+        self.start([self.ids_of("Hi." + END)], f"native={native} vision={int(vision)} checkpoint={int(disk and not lock_busy)} defer_promotion={int(defer_promotion)}", path)
         return log_dir
 
     def test_native_sampling_and_cache_flags_on_both_launchers(self):
@@ -599,6 +602,24 @@ class Hy4Serve(unittest.TestCase):
         photo={"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(PNG).decode()}}
         image_msgs=[*msgs[:-1],{"role":"user","content":[{"type":"text","text":"Describe"},photo]}]
         self.assertIsNone(call(image_msgs)[0])
+
+    def test_dfly_deferred_promotion_opt_in_and_old_worker_rejection(self):
+        for exe in ("strata", "strata-hy4"):
+            directory = self.start_native(exe=exe, defer_promotion=True)
+            log = (directory / "engine.log").read_text(encoding="utf-8", errors="replace")
+            started = [line for line in log.splitlines() if "engine started" in line][-1]
+            self.assertIn("--draft dfly --draft-model draft.gguf --draft-max 3 --dfly-defer-expert-promotion", started)
+            status, data = self.get("/metrics")
+            self.assertEqual(status, 200, data)
+            self.assertEqual(json.loads(data)["engine"]["hy4_dfly_deferred_promotion"], 1)
+        self.stop()
+        config = self.dir / "test-hy4-native.json"
+        result = subprocess.run([sys.executable, str(SERVER), "--engine", "strata", "--config", str(config),
+                                 "--port", str(self.port)],
+                                cwd=self.dir, env=clean_env({"HY4_MOCK_CAPS":"native=old"}), capture_output=True,
+                                text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not enable deferred DFly expert promotion", result.stdout + result.stderr)
 
     def test_control_vector_startup_profile_and_rejected_request_toggle(self):
         old = self.cfg_path.read_text(encoding="utf-8")

@@ -1136,3 +1136,41 @@ def test_dfly_windows_defaults_only_disable_partial_window_graph(tmp_path, monke
     cfg["args"] = ["--mtp"]                # not an external DFly request
     cfg["user_env"] = []
     assert child_env(cfg)[graph] == "1"
+
+
+def test_resident_full_ram_opt_in_and_explicit_disable(tmp_path):
+    from serve.server import engine_args
+    model=tmp_path/"Hy4.1-flash-Q4_K_M.gguf";model.touch()
+    pack=tmp_path/"pack";pack.mkdir()
+    exe=tmp_path/"strata-hy4";exe.write_bytes(GGUF_ENGINE+b"HY4_FLASH_RESIDENT storage=full-ram");exe.chmod(0o755)
+    old=tmp_path/"old-strata-hy4";old.write_bytes(GGUF_ENGINE);old.chmod(0o755)
+    s=S.LaunchSettings(family="hy4-flash",model="Q4_K_M",model_path=str(model),engine_path=str(exe),
+        pack_path=str(pack),context=8192,expert_vram=3.15,resident_experts=True,resident_experts_full_ram=True,mtp="off")
+    with mock.patch.object(hy4_flash,"missing_pack",return_value=[]), \
+         mock.patch.object(hy4_flash,"header_fingerprint",return_value="fp"), \
+         mock.patch.object(ec,"detect_backend",return_value=("cuda","test")):
+        hy4_flash.defaults(s,computer())
+        cfg=hy4_flash.config(s,tmp_path)
+        flag="--resident-experts-full-ram"
+        assert cfg["args"].count(flag)==1 and flag in cfg["user_args"] and flag not in cfg["auto_args"]
+        assert S.LaunchSettings.from_dict(s.to_dict()).resident_experts_full_ram is True
+        assert flag in engine_args(cfg,str(exe),announce=False)
+        hy4_flash.apply_runtime_defaults(cfg,s,computer());assert cfg["args"].count(flag)==1
+        hy4_flash.apply_runtime_defaults(cfg,s.copy(resident_experts_full_ram=False),computer())
+        assert flag not in cfg["args"] and flag not in cfg["user_args"]
+        with pytest.raises(ValueError,match="requires --resident-experts"):
+            hy4_flash.defaults(s.copy(resident_experts=False),computer())
+        with pytest.raises(ValueError,match="rebuilt CUDA"):
+            hy4_flash.defaults(s.copy(engine_path=str(old)),computer())
+        with pytest.raises(ValueError,match="one discrete"):
+            hy4_flash.defaults(s.copy(gpus=[0,1]),computer())
+        raw={**cfg,"exe":str(old),"args":["--native",str(model),"--resident-experts",flag]}
+        with pytest.raises(ValueError,match="rebuilt CUDA"):
+            engine_args(raw,str(old),announce=False)
+        invalid={**raw,"exe":str(exe),"args":["--native",str(model),flag]}
+        with pytest.raises(ValueError,match="requires --resident-experts"):
+            engine_args(invalid,str(exe),announce=False)
+        assert flag not in hy4_flash.config(s.copy(resident_experts_full_ram=None),tmp_path)["args"]
+    parser=argparse.ArgumentParser();add_parsers(parser.add_subparsers())
+    args=parser.parse_args(["launch","--family","hy4-flash","--resident-experts","--resident-experts-full-ram"])
+    assert args.resident_experts and args.resident_experts_full_ram

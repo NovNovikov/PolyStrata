@@ -146,6 +146,8 @@ int serve_loop(const ServeState& s) {
                     s.conversation_cache_mib, s.conversation_cache_slots);
     std::printf("INFO hy4_flash_raw_completion=1 hy4_native_v=1 hy4_vision_bundle_hex=1 hy4_vision=%d hy4_image_token=120120\n",
                 !s.vision_shard.empty());
+    if(s.fo->dfly_defer_expert_promotion)
+        std::printf("INFO hy4_dfly_deferred_promotion=1\n");
     // Separate from the legacy cvec= capability: this profile has no
     // per-request switch and must never advertise one to an older client.
     if (!s.control_vector_layers.empty())
@@ -276,6 +278,7 @@ int serve_loop(const ServeState& s) {
 #endif
         const float* device_logits=nullptr;
         const auto t_prompt = std::chrono::steady_clock::now();
+        const auto resident_dma_before=s.fo->dense->offload;
         double prompt_ms = 0.0;
         const char* finish = "length";
         int produced = 0;
@@ -351,7 +354,7 @@ int serve_loop(const ServeState& s) {
         }
         long dfly_rounds = 0, dfly_one_row = 0, dfly_fallbacks = 0, dfly_kv0_chosen = 0;
         long dfly_drafted = 0, dfly_gated = 0;
-        double dfly_propose_ms = 0, dfly_verify_ms = 0;
+        double dfly_propose_ms = 0, dfly_verify_ms = 0, dfly_rewind_ms=0, dfly_promotion_ms=0;
         std::string dfly_k_hist;
         if (s.dfly != nullptr && !picture) {
             // Run the shared DFly loop for requests with an external drafter.
@@ -415,6 +418,11 @@ int serve_loop(const ServeState& s) {
             dfly_fallbacks = st.fallbacks;
             dfly_propose_ms = st.propose_ms;
             dfly_verify_ms = st.verify_ms;
+            dfly_rewind_ms=st.rewind_ms;dfly_promotion_ms=st.promotion_ms;
+            if(offload_stats) {
+                prompt_cost={st.prompt_offload,st.prompt_rows,st.prompt_passes,st.prefill_ms};
+                decode_cost={st.verify_offload,st.verify_rows,st.verify_passes,st.verify_ms+st.rewind_ms};
+            }
             dfly_kv0_chosen = st.kv0_chosen;
             dfly_drafted = st.drafted;
             dfly_gated = st.gated;
@@ -604,10 +612,10 @@ int serve_loop(const ServeState& s) {
             windows,drafts_accepted,drafts_offered,draft_ms,verify_ms,catchup_ms);
         if (s.dfly != nullptr && !picture)
             std::fprintf(stderr, "HY4_FLASH_DFLY_STATS rounds=%ld accepted=%ld offered=%ld one_row=%ld fallbacks=%ld "
-                         "propose_ms=%.3f verify_ms=%.3f kv_rounds=%s drafted=%ld gated=%ld kv0_chosen=%ld\n",
+                         "propose_ms=%.3f verify_ms=%.3f kv_rounds=%s drafted=%ld gated=%ld kv0_chosen=%ld rewind_ms=%.3f promotion_ms=%.3f\n",
                          dfly_rounds, drafts_accepted, drafts_offered, dfly_one_row, dfly_fallbacks, dfly_propose_ms,
                          dfly_verify_ms, dfly_k_hist.empty() ? "-" : dfly_k_hist.c_str(), dfly_drafted, dfly_gated,
-                         dfly_kv0_chosen);
+                         dfly_kv0_chosen,dfly_rewind_ms,dfly_promotion_ms);
         if(device_loop)std::fprintf(stderr,"HY4_FLASH_DEVICE_LOOP_TIME ms=%.3f (all phases of device loops; other phase counters exclude these loops)\n",device_loop_ms);
         if(offload_stats)for(auto item:{std::pair<const char*,Cost*>{"prompt",&prompt_cost},{"decode",&decode_cost}}){
             const auto& c=*item.second;
@@ -617,6 +625,13 @@ int serve_loop(const ServeState& s) {
                 (unsigned long long)c.c.hits,(unsigned long long)c.c.misses,
                 (unsigned long long)c.c.window_layers,(unsigned long long)c.c.window_entries,
                 (unsigned long long)c.c.window_unique,c.wall_ms,produced,device_loop?1:0);
+        }
+        if(s.fo->resident_experts) {
+            const auto& now=s.fo->dense->offload;
+            std::fprintf(stderr,"HY4_FLASH_RESIDENT_DMA request mode=%s miss_h2d_bytes=%llu eviction_d2h_bytes=%llu\n",
+                s.fo->resident_experts_full_ram?"full-ram":"split",
+                (unsigned long long)(now.resident_miss_h2d-resident_dma_before.resident_miss_h2d),
+                (unsigned long long)(now.resident_eviction_d2h-resident_dma_before.resident_eviction_d2h));
         }
         std::fflush(stdout);
         if(quit)return 0;

@@ -64,6 +64,7 @@ def _read_capabilities(exe: str) -> set[str]:
                 ("window_cpu", b"HY4_FLASH_WINDOW_CPU_STATS layers="),
                 ("window_borrow", b"prefill borrow: verify window drain failed"),
                 ("device_residual", b"STRATA_HY4_FLASH_PREFILL_LM_R"),
+                ("resident_full_ram", b"HY4_FLASH_RESIDENT storage=full-ram"),
                 ("draft", b"HY4_FLASH_MTP_GRAPH captured"),
                 ("conditional", b"window conditional body capture failed"),
                 ("vision", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
@@ -223,6 +224,19 @@ def apply_runtime_defaults(cfg: dict, s, computer) -> None:
     Keep provenance so a second resolution (e.g. enabling CPU experts or changing
     cards) can recompute our defaults without erasing the user's overrides.
     """
+    if getattr(s, "resident_experts_full_ram", None) is not None:
+        flag="--resident-experts-full-ram"
+        for field in ("args", "auto_args", "user_args"):
+            if field in cfg: cfg[field]=[a for a in cfg[field] if a!=flag]
+        if getattr(s, "resident_experts_full_ram", None):
+            if not s.resident_experts or "resident_full_ram" not in runtime_capabilities(str(cfg.get("exe", ""))):
+                raise ValueError("--resident-experts-full-ram requires --resident-experts and a rebuilt CUDA Hy4 engine")
+            if len(s.gpus or [0])!=1 or cfg.get("backend")!="cuda":
+                raise ValueError("--resident-experts-full-ram requires one discrete NVIDIA CUDA GPU")
+            args=cfg.setdefault("args",[])
+            if "--resident-experts" not in args: args.append("--resident-experts")
+            args.append(flag)
+            cfg.setdefault("user_args",[]).append(flag)
     env = cfg.setdefault("env", {})
     previous = cfg.pop("hy4_flash_runtime_defaults", {})
     user_env = set(cfg.get("user_env") or ())
@@ -443,6 +457,14 @@ def defaults(s, computer, src: Path | None = None):
     if s.parallel is not None and (not isinstance(s.parallel, int) or isinstance(s.parallel, bool) or not 1 <= s.parallel <= MAX_PARALLEL):
         raise ValueError(f"hy4-flash --parallel must be an integer between 1 and {MAX_PARALLEL} (default: 1).")
     require_gguf_engine(s, src)
+    if getattr(s, "resident_experts_full_ram", None):
+        if not s.resident_experts:
+            raise ValueError("--resident-experts-full-ram requires --resident-experts")
+        exe = find_engine(s, src or Path(__file__).resolve().parents[1])
+        if not exe or "resident_full_ram" not in runtime_capabilities(str(exe)):
+            raise ValueError("--resident-experts-full-ram requires a rebuilt CUDA Hy4 engine with full-RAM support")
+        if s.gpus and len(s.gpus) != 1:
+            raise ValueError("--resident-experts-full-ram requires one discrete NVIDIA CUDA GPU")
     pictures = s.vision in ("on", "gpu", "cpu")
     if s.vision not in (None, "off", "on", "gpu", "cpu"):
         raise ValueError("hy4-flash pictures accept --vision on, off, cpu, or gpu.")
@@ -518,6 +540,8 @@ def defaults(s, computer, src: Path | None = None):
     cards = [g for g in all_cards if g.get("vendor") == preferred_vendor] if preferred_vendor in SUPPORTED_VENDORS else all_cards
     if not cards:
         cards = all_cards
+    if getattr(s, "resident_experts_full_ram", None) and not any(g.get("vendor") == "nvidia" and not g.get("uma") for g in cards):
+        raise ValueError("--resident-experts-full-ram requires one discrete NVIDIA CUDA GPU")
     if (not cards or all(g.get("vendor") == "apple" for g in cards)) and sys.platform == "darwin":
         _metal_defaults(s, src)
         return
@@ -529,6 +553,8 @@ def defaults(s, computer, src: Path | None = None):
     card = next((g for g in cards if int(g.get("index", 0)) == s.gpus[0]), None)
     if card is None:
         raise ValueError(f"hy4-flash GPU {s.gpus[0]} is not an available GPU.")
+    if getattr(s, "resident_experts_full_ram", None) and (len(s.gpus)!=1 or card.get("vendor")!="nvidia" or card.get("uma")):
+        raise ValueError("--resident-experts-full-ram requires one discrete NVIDIA CUDA GPU")
     if len(s.gpus) == 2:
         peer_card = next((g for g in cards if int(g.get("index", 0)) == s.gpus[1]), None)
         if peer_card is None:
@@ -1252,6 +1278,13 @@ def config(s, src: Path) -> dict:
     if missing:
         raise ValueError(f"hy4-flash pack {pack} is incomplete: {', '.join(missing)}")
     mtp = s.mtp == "on"
+    if getattr(s, "resident_experts_full_ram", None):
+        if not s.resident_experts:
+            raise ValueError("--resident-experts-full-ram requires --resident-experts")
+        if s.gpus and len(s.gpus) != 1:
+            raise ValueError("--resident-experts-full-ram requires one discrete NVIDIA CUDA GPU")
+        if "resident_full_ram" not in runtime_capabilities(str(engine_path(s, src))):
+            raise ValueError("--resident-experts-full-ram requires a rebuilt CUDA Hy4 engine with full-RAM support")
     # The ENGINE decides this, not the platform.  `defaults()` takes the Metal path only when there is
     # no CUDA card as well, so keying this on sys.platform alone made the two disagree: planning a CUDA
     # target on a Mac got CUDA defaults and a Metal config.  A Metal build is the one that reads the
@@ -1279,6 +1312,8 @@ def config(s, src: Path) -> dict:
     # schema from the weights. HIP/SYCL/Metal have their own spellings.
     # Preserve the selected version in config metadata for the UI.
     draft_arg = "dfly" if backend == "cuda" else draft_kind
+    if getattr(s, "resident_experts_full_ram", None) and backend != "cuda":
+        raise ValueError("--resident-experts-full-ram is CUDA-only")
     parallel = int(s.parallel) if s.parallel is not None else DEFAULT_PARALLEL
     args = (["--native", str(model), "--pack", str(pack), "--context", str(s.context or DEFAULT_CONTEXT),
              "--expert-vram", str(s.expert_vram)] +
@@ -1286,10 +1321,13 @@ def config(s, src: Path) -> dict:
             (["--parallel", str(parallel)] if parallel > 1 else []) +
             vision_args +
             (["--resident-experts"] if s.resident_experts else []) +
+            (["--resident-experts-full-ram"] if getattr(s, "resident_experts_full_ram", None) else []) +
             (["--mtp", "--draft-tokens", str(s.draft_tokens or 3)] if mtp else []) +
             (["--draft", draft_arg, "--draft-model", s.dfly_model, "--draft-max", str(s.draft_tokens),
               "--draft-window", str(s.extra.get("--draft-window") or "confidence")] if s.dfly_model else []))
     user_args = _extract_user_args(s)
+    if getattr(s, "resident_experts_full_ram", None):
+        user_args.append("--resident-experts-full-ram")
     auto_args = [a for a in args if a not in user_args]
     build = detect_build(s)
     mname = f"hy4-flash-{build.lower()}" if build else "hy4-flash"

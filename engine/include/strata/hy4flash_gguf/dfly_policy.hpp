@@ -14,6 +14,15 @@ enum class DflyWindow { fixed, confidence };
 const char* dfly_window_name(DflyWindow w);
 bool dfly_window_parse(const std::string& s, DflyWindow& out);
 
+// A known-full tier has no misses to admit. Partial tiers must not
+// silently abandon deferred admission (including the no-window experiment).
+inline const char* dfly_deferred_path_error(bool requested,bool complete,bool no_window,bool window_available) {
+    if(!requested || complete)return nullptr;
+    if(no_window)return "deferred DFly expert promotion cannot run on a partial tier with STRATA_HY4_FLASH_DFLY_NO_WINDOW=1";
+    if(!window_available)return "deferred DFly expert promotion requires the offload verification window on a partial tier";
+    return nullptr;
+}
+
 /// How `DflyWindowCosts` prices a width.
 struct DflyCostConfig {
     /// Cost of a round verifying kv drafts relative to kv = 0, used until kv has been measured: the H20 W1..W4

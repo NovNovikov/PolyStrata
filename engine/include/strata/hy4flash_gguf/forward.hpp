@@ -102,6 +102,7 @@ struct ForwardOptions {
     std::size_t expert_vram_bytes = 0;
     /// Keep each trunk expert in a permanent GPU slot or the complementary RAM pool.
     bool resident_experts = false;
+    bool resident_experts_full_ram = false; ///< opt-in immutable backing for every trunk expert; GPU is only a cache
 
     /// Every token of the sequence so far, by absolute position. The Engram hash reads TWO PREDECESSORS, and
     /// during decode they are behind the one token being passed in - without this a decode step would hash as
@@ -120,6 +121,8 @@ struct ForwardOptions {
     float* hidden_out = nullptr;
     bool hidden_all_rows = false;
     bool speculative = false;
+    /// DFly-only A/B: defer permanent expert ownership changes until verify commits.
+    bool dfly_defer_expert_promotion = false;
     bool decode_equivalent = false; // preserve single-column projection arithmetic in verify windows
     // Opt-in sampler adapter: return synchronized device logits instead of D2H.
     // Borrowed until the next forward; callers must finish sampling first.
@@ -223,7 +226,18 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
 struct OffloadCounters {
     uint64_t expert_bytes=0,transfers=0,hits=0,misses=0;
     uint64_t window_layers=0,window_entries=0,window_unique=0;
+    uint64_t resident_miss_h2d=0,resident_eviction_d2h=0; ///< completed expert supply DMA only, no activations/metadata
 };
+inline OffloadCounters offload_since(const OffloadCounters& a,const OffloadCounters& b) {
+    return {b.expert_bytes-a.expert_bytes,b.transfers-a.transfers,b.hits-a.hits,b.misses-a.misses,
+            b.window_layers-a.window_layers,b.window_entries-a.window_entries,b.window_unique-a.window_unique,
+            b.resident_miss_h2d-a.resident_miss_h2d,b.resident_eviction_d2h-a.resident_eviction_d2h};
+}
+inline void accumulate_offload(OffloadCounters& a,const OffloadCounters& b) {
+    a.expert_bytes+=b.expert_bytes;a.transfers+=b.transfers;a.hits+=b.hits;a.misses+=b.misses;
+    a.window_layers+=b.window_layers;a.window_entries+=b.window_entries;a.window_unique+=b.window_unique;
+    a.resident_miss_h2d+=b.resident_miss_h2d;a.resident_eviction_d2h+=b.resident_eviction_d2h;
+}
 struct DenseResidency {
     struct Slot;
     /// Keep the model metadata and its backing mapping alive with the residency.
@@ -250,6 +264,7 @@ struct DenseResidency {
     // Published after a completed forward; includes prefill-ring weight DMA.
     // Metadata, Engram, dense weights and MTP residency are excluded.
     OffloadCounters offload;
+    double deferred_expert_promotion_ms=0; ///< cumulative post-verify replay time
     DenseResidency() = default;
     ~DenseResidency();
     DenseResidency(const DenseResidency&) = delete;

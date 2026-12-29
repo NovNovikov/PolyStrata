@@ -82,6 +82,40 @@ With a 16 GiB VRAM budget and a 33,024-token context limit, the Q8_0 DFly drafte
 
 Passing `--dfly-model` selects DFly. The default is three draft tokens per verification window. Add `--draft-tokens 4` to try four or `--plan` to preview the settings.
 
+**Experimental, opt-in DFly accepted-prefix expert admission (CUDA):**
+add `--dfly-defer-expert-promotion` to the native engine's run-config
+`user_args` alongside the existing DFly flags. It is **off by default**.
+The option requires a single GPU and the window supply route for partially
+resident experts. Full GPU residency has nothing to promote. Unsupported
+partial/peer paths fail explicitly rather than silently using the old policy.
+No additional VRAM staging allocation is made. The partial-tier experiment
+`STRATA_HY4_FLASH_DFLY_NO_WINDOW=1` is incompatible and is refused before
+the first output (for a resident tier, before loading its RAM complement).
+
+During a verify pass, misses use the existing rotating 32-expert overflow
+slots (deduplicated per layer), and speculative-only hits do not change heat
+or CLOCK bits. After rewind commits the anchor and accepted prefix, only
+eligible GPU misses of those rows can enter the permanent tier. Already
+resident accepted hits and new admissions are protected for the replay.
+If the exact overflow copy is still present it can move device-to-device;
+otherwise it is fetched again from host backing. This can add H2D traffic
+for accepted experts, while preventing rejected guesses from evicting hot
+experts or causing complement D2H exchanges. Speedup is therefore workload
+dependent and not claimed without an A/B measurement.
+
+Set `STRATA_HY4_FLASH_DFLY_EXPERT_LOG=1` for one
+`HY4_DFLY_EXPERT_ROUND` line per committed/rolled-back verification window;
+`HY4_DFLY_EXPERT_TOTAL` reports cumulative totals at expert-worker shutdown.
+Counters distinguish accepted/speculative routing entries (hits/misses),
+deduplicated accepted/rejected staged expert bytes, extra promotion H2D/D2D,
+complement evictions D2H, and admitted/evicted/denied experts. DFly's usual statistics keep target
+forward time (`verify_ms`) separate from `rewind_ms` and the subset spent
+on expert promotion (`promotion_ms`); the request's offload counters include
+the final committed replay. CPU activation
+traffic is not included in these **expert-weight byte** counters. Run the
+same model, context, prompt, seed and draft width with the flag removed and
+present; compare output tokens, DFly acceptance and timings.
+
 **Windows CUDA, partial expert residency:** DFly continues to verify multiple tokens together with CPU/GPU expert offload, but the whole-window CUDA graph is off by default. Some Windows drivers invalidated capture after the initial eager passes. In an existing launcher/config, only previously generated automatic graph settings are migrated; explicit overrides are retained. The other graph modes (full-resident verification and ordinary decode) are unchanged. To explicitly experiment with whole-window recording, use `STRATA_HY4_FLASH_WINDOW_GRAPH=1`; `=0` is the narrow workaround for an older engine. If a capture fails before launch and the stream, device and expert mailboxes can be proven unchanged, the new engine discards it and retries the same exact window eagerly. It never retries an attempted graph launch or a failed GPU execution. An unrecoverable device or expert-service error requires restarting the worker.
 
 Use the engine's default CPU expert worker count or `--pool-workers N` appropriate to the CPU. Setting more workers than the process's available threads can heavily slow expert verification; the startup warning gives the recommended count.
@@ -162,3 +196,40 @@ whether both allocations were admitted. `HY4_PREFILL_ROUTE` reports the
 reserved-device, dynamic-device or host path with live free memory and
 required bytes. This is a conservative budget, not a guarantee of inference
 speed or a promise that an unrelated application cannot consume free VRAM.
+
+### Opt-in: full owning RAM backing for resident experts
+
+On a single discrete NVIDIA CUDA GPU, add the following flags to the existing
+native launch (including Windows GGUF shards):
+
+```text
+--resident-experts --resident-experts-full-ram
+```
+
+The default `--resident-experts` split is unchanged. With the new flag, every
+**trunk** expert has one immutable owning host copy, including those cached in
+VRAM. Expert misses upload from that copy; eviction no longer copies the victim
+weights GPU→RAM. The expert VRAM budget and admission/routing policy are the
+same. Engram remains mmap-backed. DFly/CPU experts and the ordinary prefill
+paths still work; the flag does not change the draft model's own allocation.
+
+This needs roughly the entire padded expert weight size in RAM, not just the
+RAM complement. For example, a 95.3 GiB split host pool plus 3.15 GiB cached
+expert payloads is roughly 98.4 GiB host backing with the new option, plus
+bounded staging/model runtime overhead. The engine checks actual available
+physical RAM, commit and process limits. If insufficient, it refuses startup
+rather than silently returning to split residency. If pinning is unavailable,
+the log explicitly reports complete pageable/registered host backing with
+bounded pinned staging; the backing is still complete and immutable. No second
+whole host copy is created. Multi-GPU/UMA and older/unavailable implementations
+are rejected; the launch flag requires a rebuilt supported CUDA engine.
+
+Compare the same model, prompt, expert VRAM, context and DFly settings with and
+without the new flag after restarting the worker. Startup logs
+`HY4_FLASH_RESIDENT storage=full-ram` report host/GPU bytes and transport.
+`HY4_FLASH_RESIDENT_DMA request mode=... miss_h2d_bytes=... eviction_d2h_bytes=...`
+reports completed resident expert-miss uploads and eviction-weight downloads
+for each request (not logits, activations, Engram, or metadata). In full-RAM
+mode eviction D2H must be zero; the layer-major prefill H2D/D2D counters are
+logged separately as before. Measure actual tokens/s on your GPU; eliminating
+eviction D2H does not guarantee a particular speedup.

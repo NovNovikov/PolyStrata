@@ -590,6 +590,11 @@ def apply_choices(cfg: dict, s: S.LaunchSettings) -> dict:
     elif "--kv" in args or s.kv:
         put("--kv", kv)
     if cfg.get("arch") == "hy4-flash":
+        if s.resident_experts_full_ram is not None:
+            args = [a for a in args if a != "--resident-experts-full-ram"]
+            if s.resident_experts_full_ram:
+                if "--resident-experts" not in args: args.append("--resident-experts")
+                args.append("--resident-experts-full-ram")
         if s.vision == "off" and "--vision-shard" in args:
             i = args.index("--vision-shard")
             del args[i:i + 2]

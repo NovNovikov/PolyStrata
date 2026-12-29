@@ -381,6 +381,8 @@ def experts_loading_words(args: list, size: str) -> str:
             n = "a RAM budget"
         return (f"loading the most-used experts into RAM ({n}; the rest are read from the model files as needed) "
                 "and locking part of them for the GPU.")
+    if "--resident-experts-full-ram" in args:
+        return f"loading every expert into owning RAM ({size}) and using VRAM as a read-only cache."
     if "--resident-experts" in args:
         return (f"loading the experts the GPU does not hold into RAM (of {size}) and locking part of them for the "
                 "GPU.")

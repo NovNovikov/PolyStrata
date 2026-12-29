@@ -31,6 +31,9 @@ struct DflyStats {
     std::vector<long> reach, hit;              ///< per draft position: compared, matched
     std::map<std::pair<int, int>, long> kr;    ///< (kv, r) of each counted round
     double prefill_ms = 0, decode_ms = 0, propose_ms = 0, verify_ms = 0;
+    double rewind_ms = 0, promotion_ms = 0;  ///< commit cost, separately from target-forward timing
+    OffloadCounters prompt_offload, verify_offload;
+    uint64_t prompt_rows=0,prompt_passes=0,verify_rows=0,verify_passes=0;
 };
 
 enum class DflyFinish { stop, length, nonfinite, cancel, error, restart_worker };

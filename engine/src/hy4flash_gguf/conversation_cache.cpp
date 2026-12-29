@@ -608,7 +608,7 @@ std::string checkpoint_identity(int argc, char** argv, const ServeState& s, cons
                s.cache->format, s.cache->kv_lora, s.cache->n_rot, s.cache->max_tokens, s.cache->swa_window,
                s.g->idx_key_dim, s.g->idx_kpool, s.fo->dense_q8, s.fo->expert_vram_bytes, prefill_chunk_max(),
                prop.totalGlobalMem, s.fo->dense->tier_slots, s.fo->dense->tier_bytes,
-               s.fo->resident_experts, std::thread::hardware_concurrency());
+               s.fo->resident_experts, s.fo->resident_experts_full_ram, std::thread::hardware_concurrency());
     for (int b=0;b<s.cache->n_blocks;++b) id.numbers(s.cache->capacity_of(b), s.cache->block_is_ring(b));
     return id.bytes.size() <= cp::kMaxIdentity ? id.bytes : std::string{};
 }

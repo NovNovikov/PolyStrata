@@ -165,6 +165,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // ---- the prompt, chunked EXACTLY as the caller's plain path does, so the cache and the first row are the
     // same: whole chunks while more than a chunk is left, then the rest with logits and the tail capture.
     const auto t_pf = std::chrono::steady_clock::now();
+    const auto before_prompt=dense.offload;
     const int chunk = prefill_chunk_max();
     int done = reuse;
     while (done < N) {
@@ -188,6 +189,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             return fail("dfly: prompt chunk at " + std::to_string(done) + ": " + err);
         }
         done = end;
+        ++st.prompt_passes;
+        st.prompt_rows=uint64_t(done-reuse);
         if (req.on_prompt_chunk) req.on_prompt_chunk(done, N);
     }
     if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // before any output, as the plain loops
@@ -214,6 +217,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             return fail("dfly: the prompt's last chunk: " + err);
         if (req.on_prompt_tail) req.on_prompt_tail(N);
     }
+    ++st.prompt_passes;
+    st.prompt_rows=uint64_t(N-reuse);
+    st.prompt_offload=offload_since(before_prompt,dense.offload);
     if (req.should_stop && req.should_stop()) return DflyFinish::cancel;
     st.prefill_ms = ms_since(t_pf);
     const float* first_row = row_of(tail_one_row ? 0 : rest.size() - 1);
@@ -224,7 +230,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const char* v = std::getenv("STRATA_HY4_FLASH_DFLY_NO_WINDOW");
         return v && std::atoi(v) != 0;
     }();
-    const bool offload_verify = !no_window && !dense_experts_complete(dense);
+    const bool complete_tier=dense_experts_complete(dense);
+    const char* ae=std::getenv("STRATA_HY4_FLASH_ASYNC_MOE");
+    const char* pe=std::getenv("STRATA_DF_PDL");
+    const bool available=expert_window_enabled() && !(ae && !std::atoi(ae)) &&
+        !(pe && std::atoi(pe)) && g.top_k==16 && g.idx_kpool==4;
+    if(const char* why=dfly_deferred_path_error(fo.dfly_defer_expert_promotion,complete_tier,no_window,available))
+        return fail(std::string("dfly: ")+why); // before any draw or emitted token
+    const bool offload_verify = !no_window && !complete_tier;
     if (offload_verify && !expert_window_enabled()) {
         err = "dfly: a partial expert tier requires the offload verification window "
               "(STRATA_HY4_FLASH_WINDOW=1, STRATA_HY4_FLASH_ASYNC_MOE=1, STRATA_DF_PDL=0)";
@@ -318,17 +331,36 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.exact_columns = true;
         rt.win.mode = DflyCapture::Mode::verify_window;
         dlg = nullptr;
-        // Snapshot SWA ring slots before speculative verify writes [a, a+w) so draft rejection
-        // restores exact ring bytes across 511/512/513 wrap boundaries.
-        if (w > 1 && cache.has_rings() && !kv_cache_swa_snapshot(cache, a, w, nullptr))
+        // Even a one-row (anchor-only) verify can commit zero rows after a
+        // nonfinite pick, or cancellation with deferred expert promotion.
+        // Journal every width before [a,a+w) overwrites physical SWA slots.
+        if (cache.has_rings() && !kv_cache_swa_snapshot(cache, a, w, nullptr))
             return fail("dfly: SWA ring snapshot failed at " + std::to_string(a));
         const auto tv = std::chrono::steady_clock::now();
+        const auto before_verify=dense.offload;
+        const double before_promotion=dense.deferred_expert_promotion_ms;
         const bool ok = forward_prefill(gguf, g, pack, inputs, lg, err, co);
         const double verify_ms = ms_since(tv);
         st.verify_ms += verify_ms;
         const bool rows = req.device_logits ? dlg != nullptr : lg.size() >= (std::size_t) w * (std::size_t) vocab;
         if (!ok || !rt.win.valid || !rows)
             return fail("dfly: verify at " + std::to_string(a) + " (w " + std::to_string(w) + "): " + err);
+
+        const auto rewind=[&](int keep) {
+            const auto t=std::chrono::steady_clock::now();
+            if(!dfly_rewind(dense,cache,rt.win,keep,err))return false;
+            st.rewind_ms+=ms_since(t);
+            st.promotion_ms+=dense.deferred_expert_promotion_ms-before_promotion;
+            accumulate_offload(st.verify_offload,offload_since(before_verify,dense.offload));
+            ++st.verify_passes;st.verify_rows+=uint64_t(w);
+            return true;
+        };
+        if (fo.dfly_defer_expert_promotion && req.should_stop && req.should_stop()) {
+            if (!rewind(a)) return fail("dfly: cancelled verify rollback: " + err);
+            rt.drafter.drop_pending();
+            st.decode_ms = ms_since(t_dec);
+            return DflyFinish::cancel;
+        }
 
         // ---- row by row: sample-and-match. Each pick sees the picks before it in `history`, as the plain path's
         // would; a row past a pick that differs from its draft is never read.
@@ -348,8 +380,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; break; }
             if (!match) break;   // the correction, or the bonus when j == kv
         }
+        if (fo.dfly_defer_expert_promotion && req.should_stop && req.should_stop()) {
+            if (!rewind(a)) return fail("dfly: cancelled verify rollback: " + err);
+            rt.drafter.drop_pending();
+            st.decode_ms = ms_since(t_dec);
+            return DflyFinish::cancel;
+        }
         const int new_len = a + m;
-        if (!dfly_rewind(dense, cache, rt.win, new_len, err))
+        if (!rewind(new_len))
             return fail("dfly: rewind from " + std::to_string(a + w) + " to " + std::to_string(new_len) + ": " + err);
         const double round_ms = ms_since(t_round);
         // Only a round that ran what the window chose teaches it; a fallback paid for a proposal it did not use,
