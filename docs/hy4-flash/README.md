@@ -1,6 +1,6 @@
 # Run Hy4.1-Flash GGUF across CUDA, HIP, Metal, and SYCL
 
-[Optional control vectors (CUDA)](CONTROL_VECTORS.md)
+[Optional control vectors (CUDA)](CONTROL_VECTORS.md) · [All optional performance A/B switches](PERF_EXPERIMENTS.md)
 
 [简体中文](README.zh-CN.md) · [Apple Silicon (Metal)](README_MAC-Metal.md)
 

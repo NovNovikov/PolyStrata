@@ -157,8 +157,17 @@ void window_experts(const float* input,float* parts,const LatentMoeWeights& w,
     const auto xb=own::act_size(dim,1),hb=own::act_size(ff,1);
     void* xq=take(n*xb);void* hq=take(n*hb);
     if(d.cpu_input)window_cpu_input_k<<<1,256,0,s>>>(d.mailbox,input,d.cpu_input,nt*dim);
-    window_repeat_k<<<grid_for((long long)n*dim),kBlock,0,s>>>(input,x,dim,n);
-    own::quantize_act(x,xq,dim,n,stream);
+    // W1's original repeat copied the same FP32 row to all top-k entries.
+    // Quantization is row-local. A zero input stride broadcasts its single
+    // quantized image to the existing masked expert kernels, with identical
+    // rank layout, arithmetic, mailbox phases, and rollback/capture semantics.
+    const bool w1=nt==1 && w.window_w1_fast;
+    const auto input_stride=w1?0:xb;
+    if(w1)own::quantize_act(input,xq,dim,1,stream);
+    else {
+        window_repeat_k<<<grid_for((long long)n*dim),kBlock,0,s>>>(input,x,dim,n);
+        own::quantize_act(x,xq,dim,n,stream);
+    }
     window_plan_k<<<1,128,0,s>>>(d.mailbox,d.index,(batches+1)*kWindowEntries);
     static const bool pair=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_PAIR");return !e||std::atoi(e)!=0;}();
     static const bool grouped=[] {const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_GROUPED");return e&&std::atoi(e)!=0;}();
@@ -171,18 +180,18 @@ void window_experts(const float* input,float* parts,const LatentMoeWeights& w,
         WindowConditional conditional;
         const auto main=s;
         if(ph && !skip_idle_miss)window_wait_k<<<1,32,0,s>>>(d.mailbox,ph-1);
-        if(ph){s=conditional.begin(s,index,n);stream=s;}
+        if(ph && !ScopedSafeWindowGraph::active()){s=conditional.begin(s,index,n);stream=s;}
         if(ph && skip_idle_miss)window_wait_k<<<1,32,0,s>>>(d.mailbox,ph-1);
         if(compact_rows && ph) {
             for(int t=0;t<nt;++t) {
-                const int off=t*kWindowTopK;const auto* qi=(char*)xq+off*xb;
+                const int off=t*kWindowTopK;const auto* qi=(char*)xq+off*input_stride;
                 auto* gh=gate+off*ff;auto* uh=up+off*ff;void* h=(char*)hq+off*hb;
                 const bool fused=pair && w.gate_exps_type==w.up_exps_type &&
                     own::mmvq_grouped_compact_pair(w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
-                        qi,xb,gh,uh,dim,ff,kWindowTopK,stream,index+off,1);
+                        qi,input_stride,gh,uh,dim,ff,kWindowTopK,stream,index+off,1);
                 if(!fused) {
-                    own::mmvq_grouped_compact_miss(w.gate_exps_type,d.gate,d.gate_stride,qi,xb,gh,dim,ff,kWindowTopK,stream,index+off,1);
-                    own::mmvq_grouped_compact_miss(w.up_exps_type,d.up,d.up_stride,qi,xb,uh,dim,ff,kWindowTopK,stream,index+off,1);
+                    own::mmvq_grouped_compact_miss(w.gate_exps_type,d.gate,d.gate_stride,qi,input_stride,gh,dim,ff,kWindowTopK,stream,index+off,1);
+                    own::mmvq_grouped_compact_miss(w.up_exps_type,d.up,d.up_stride,qi,input_stride,uh,dim,ff,kWindowTopK,stream,index+off,1);
                 }
                 own::swiglu_clamp_quantize_act_masked(gh,uh,h,ff,kWindowTopK,clamp,index+off,stream);
                 own::mmvq_grouped_compact_miss(w.down_exps_type,d.down,d.down_stride,h,hb,parts+off*dim,ff,dim,kWindowTopK,stream,index+off,1);
@@ -195,24 +204,24 @@ void window_experts(const float* input,float* parts,const LatentMoeWeights& w,
         if(w.gate_exps_type==w.up_exps_type && !(stripes && !ph)) {
             swiglu_done=(grouped && window_t4_call::try_window_pair_swiglu_quant(
                              w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
-                             xq,xb,hq,dim,ff,n,clamp,index,nt,stream)) ||
+                             xq,input_stride,hq,dim,ff,n,clamp,index,nt,stream)) ||
                         (pair && window_t4_call::try_grouped_pair_swiglu_quant(
                              w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
-                             xq,xb,hq,dim,ff,n,clamp,index,stream));
+                             xq,input_stride,hq,dim,ff,n,clamp,index,stream));
         }
         if(!swiglu_done) {
             const bool striped=stripes && !ph && w.gate_exps_type==w.up_exps_type &&
                 own::mmvq_window_striped_pair(w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
-                    xq,xb,gate,up,dim,ff,n,stream,index,stripes);
+                    xq,input_stride,gate,up,dim,ff,n,stream,index,stripes);
             const bool fused=striped || (grouped && w.gate_exps_type==w.up_exps_type &&
                 own::mmvq_window_pair(w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
-                    xq,xb,gate,up,dim,ff,n,index,nt,stream));
+                    xq,input_stride,gate,up,dim,ff,n,index,nt,stream));
             const bool paired=fused || (pair && w.gate_exps_type==w.up_exps_type &&
                 own::mmvq_grouped_pair(w.gate_exps_type,d.gate,d.gate_stride,d.up,d.up_stride,
-                    xq,xb,gate,up,dim,ff,n,stream,index,1));
+                    xq,input_stride,gate,up,dim,ff,n,stream,index,1));
             if(!paired) {
-                own::mmvq_grouped_context(w.gate_exps_type,d.gate,d.gate_stride,xq,xb,gate,dim,ff,n,stream,index,1);
-                own::mmvq_grouped_context(w.up_exps_type,d.up,d.up_stride,xq,xb,up,dim,ff,n,stream,index,1);
+                own::mmvq_grouped_context(w.gate_exps_type,d.gate,d.gate_stride,xq,input_stride,gate,dim,ff,n,stream,index,1);
+                own::mmvq_grouped_context(w.up_exps_type,d.up,d.up_stride,xq,input_stride,up,dim,ff,n,stream,index,1);
             }
             own::swiglu_clamp_quantize_act_masked(gate,up,hq,ff,n,clamp,index,stream);
         }

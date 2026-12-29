@@ -1,0 +1,21 @@
+# Hy4.1 prefill A/B switches
+
+Build once. Set **only one** of these environment variables to `1` for each run; reload the native worker when changing it. The comparison build uses the same commit with all three unset or `0`. Preserve the model/quant, prompt files, expert VRAM setting, KV size, DFly setting, startup flags and sampler seed used in the control. Use distinct checkpoint/session directories for cold runs (and the same warmup schedule); verify the actual checkpoint depth in the logs before comparing.
+
+| Switch | What changes | Verify in the engine log |
+| --- | --- | --- |
+| `STRATA_HY4_FLASH_PREFILL_BULK_DMA` | Layer-major prefill submits pitched RAM→GPU copies for contiguous pinned full-RAM expert rows, including the ping-pong helper if already enabled. Each expert plane keeps its exact unpadded payload. No new giant buffer, no increase in payload bytes, and unsupported/discontiguous spans continue using ordinary per-expert copies. Requires `--resident-experts --resident-experts-full-ram` and `transport=pinned`; no change for registered/pageable backing, mmap-backed experts or a compact route. | `HY4_FLASH_LAYER_MAJOR`: `pinned_fullram_submits` (number of host copy submissions), `bulk_fullram_rows` (role rows included, not number of experts), `expert_h2d`, `total_ms`. `bulk_fullram_rows=0` means this run did not exercise the optimization. |
+| `STRATA_HY4_FLASH_PREFILL_ROUTE_HEAT` | On the final multi-row prefill call of a single-GPU text request with the hot cache enabled, samples only executed rows within the last 128 prompt positions. Router IDs from the existing forward go into a bounded buffer; a successful pass adds the exact per-layer histogram to the existing aged admission scores. No expert weight sweep, logits request or admission replacement of a live reader. Does not sample decode, speculative/verify rows, image requests, or the tiny (≤8 rows) CUDA-graph-capable path. A final warm-hit tail of at most 8 rows does not train this metric. | `HY4_FLASH_PREFILL_ROUTE_HEAT`: `layers`, `layer_rows`, and `picks` show actual samples. Compare post-prefill GPU hits/misses, H2D and decode rate as well as added prefill overhead. |
+| `STRATA_HY4_FLASH_PREFILL_SPARSE` | Single-device text serving with partial resident expert caching and a **whole prompt up to 4352 tokens** (including 4091/4109-token cases) uses the existing compact batched-MMQ staging ring instead of the layer-major full-layer bank. Each token-major compute pass is capped at 512 rows (or a smaller configured width above 8), shares the caller's checkpoint capture, and preserves final logits/draft-tail and cancel/rewind interfaces. Long prompts, images, full GPU residency and speculative/verification calls stay on the original path. This tests the tradeoff of fewer distinct experts per bank vs. repeated visits to each layer. It can be **slower**, especially for high route diversity across chunks. If the compact path is unavailable, the active experiment reports an error instead of silently running per-token fetch. | `HY4_FLASH_PREFILL_SPARSE`: `tokens`, `prompt`, `chunk`, and `passes`; matching `HY4_FLASH_PREFILL_BATCH engaged`, expert bytes and prefill wall/rate. |
+
+In PowerShell, for example:
+
+```powershell
+Remove-Item Env:STRATA_HY4_FLASH_PREFILL_BULK_DMA,Env:STRATA_HY4_FLASH_PREFILL_ROUTE_HEAT,Env:STRATA_HY4_FLASH_PREFILL_SPARSE -ErrorAction SilentlyContinue
+$env:STRATA_HY4_FLASH_PREFILL_BULK_DMA = '1'
+# Start the same server as the control from this shell.
+```
+
+This revision also unconditionally corrects the source of VRAM admission copies: a whole-layer bank uses physical expert-ID order even when admission priority is sorted by heat; compact banks use their staged slot map. An admission ownership entry becomes visible only after all three role copies complete. This fix is part of the flags-off control, not a fourth performance variant.
+
+Check cold 4K prefill elapsed time/rate and byte totals, a full decode on the same request, warm checkpoints/restart, edits crossing an SWA boundary and cancel/retry. Do not mix the bulk and sparse settings for isolated A/B: they intentionally select different prefill routes. The per-flag names are also embedded in the Hy4 checkpoint environment identity.

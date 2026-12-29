@@ -16,6 +16,30 @@ constexpr bool window_graph_requested(bool windows, bool dfly_window, int overri
            decode_graphs && !(windows && dfly_window);
 }
 
+// The safe experiment supersedes the legacy window flag on exactly the
+// affected Windows route. A declined safe case is eager, not legacy capture.
+constexpr bool safe_window_graph_selected(bool windows, bool partial_dfly, bool requested) noexcept {
+    return windows && partial_dfly && requested;
+}
+constexpr bool safe_window_graph_admitted(bool selected, bool graphs_enabled, bool stable_buffers,
+                                          bool stable_geometry, bool host_observers) noexcept {
+    return selected && graphs_enabled && stable_buffers && stable_geometry && !host_observers;
+}
+
+// Host-side, local to the model's recording thread. The offload worker
+// keeps its own copy stream; none of its CUDA calls become capture nodes.
+class ScopedSafeWindowGraph {
+public:
+    explicit ScopedSafeWindowGraph(bool on) : previous_(active_) { active_ = on; }
+    ~ScopedSafeWindowGraph() { active_ = previous_; }
+    ScopedSafeWindowGraph(const ScopedSafeWindowGraph&) = delete;
+    ScopedSafeWindowGraph& operator=(const ScopedSafeWindowGraph&) = delete;
+    static bool active() { return active_; }
+private:
+    inline static thread_local bool active_ = false;
+    bool previous_;
+};
+
 // Keep failed handles owned, never pretend a rejected destruction succeeded.
 template <class Handle, class Destroy>
 bool retire_capture_handle(Handle& handle, Destroy destroy) {

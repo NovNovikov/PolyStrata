@@ -27,6 +27,73 @@ bool log_on() {
     return on;
 }
 
+bool perf_on() {
+    static const bool on=[] {
+        const char* e=std::getenv("STRATA_HY4_FLASH_PERF_STATS");
+        return e && std::atoi(e)!=0;
+    }();
+    return on;
+}
+
+struct DflyPerfScope {
+    struct Width {
+        uint64_t attempts=0,verifies=0,rewinds=0,committed=0,outputs=0,accepted=0,probes=0;
+        DflyRoundAccounting accounting{};
+        double propose_ms=0,verify_ms=0,rewind_ms=0,promotion_ms=0;
+        OffloadCounters verify{},rewind{};
+        WindowPerfCounters supply{};
+    };
+    bool enabled=perf_on();
+    // Index zero is a round aborted before a verification width was selected.
+    std::array<Width,DflyDrafter::kMaxK+2> widths{};
+    struct Round {
+        DflyPerfScope& perf;
+        std::chrono::steady_clock::time_point start;
+        int actual_width=0;
+        double elapsed=-1;
+        DflyRoundOutcome outcome=DflyRoundOutcome::incomplete;
+        Width& width() {return perf.widths[(std::size_t)actual_width];}
+        void stop_clock() {if(perf.enabled && elapsed<0)elapsed=ms_since(start);}
+        ~Round() {
+            if(perf.enabled) {
+                stop_clock();
+                width().accounting.finish(outcome,elapsed);
+            }
+        }
+    };
+    ~DflyPerfScope() {
+        if(!enabled)return;
+        for(std::size_t i=0;i<widths.size();++i) {
+            const auto& w=widths[i]; if(!w.accounting.rounds)continue;
+            const auto& a=w.accounting;
+            const auto u=[](uint64_t x){return static_cast<unsigned long long>(x);};
+            std::fprintf(stderr,
+                "HY4_PERF_DFLY_WIDTH width=%zu rounds=%llu completed=%llu incomplete=%llu cancelled=%llu "
+                "verify_attempts=%llu verifies=%llu rows=%llu attempted_rows=%llu rewinds=%llu "
+                "total_round_ms=%.3f emit_calls=%llu emit_continue=%llu "
+                "committed_rows=%llu output_tokens=%llu accepted=%llu gate_probes=%llu "
+                "propose_ms=%.3f verify_ms=%.3f rewind_ms=%.3f promotion_ms=%.3f "
+                "verify_expert_h2d=%llu verify_resident_h2d=%llu verify_resident_d2h=%llu "
+                "rewind_expert_h2d=%llu rewind_resident_h2d=%llu rewind_resident_d2h=%llu "
+                "window_layers=%llu window_entries=%llu window_unique=%llu dma_jobs=%llu "
+                "hits=%llu misses=%llu cpu_unique=%llu cpu_rows=%llu cpu_wall_ms=%.3f "
+                "copy_wall_ms=%.3f cpu_wait_ms_est=%.3f pcie_wait_ms_est=%.3f "
+                "width_split_probes=%llu w1_broadcast_layers=%llu\n",
+                i,u(a.rounds),u(a.completed),u(a.incomplete),u(a.cancelled),
+                u(w.attempts),u(w.verifies),u(w.verifies*i),u(w.attempts*i),u(w.rewinds),
+                a.total_round_ms,u(a.emitted_calls),u(a.emit_continue),
+                u(w.committed),u(w.outputs),u(w.accepted),u(w.probes),
+                w.propose_ms,w.verify_ms,w.rewind_ms,w.promotion_ms,
+                u(w.verify.expert_bytes),u(w.verify.resident_miss_h2d),u(w.verify.resident_eviction_d2h),
+                u(w.rewind.expert_bytes),u(w.rewind.resident_miss_h2d),u(w.rewind.resident_eviction_d2h),
+                u(w.verify.window_layers),u(w.verify.window_entries),u(w.verify.window_unique),u(w.verify.transfers),
+                u(w.verify.hits),u(w.verify.misses),u(w.supply.cpu_unique),u(w.supply.cpu_rows),w.supply.cpu_wall_ms,
+                w.supply.copy_wall_ms,w.supply.cpu_wait_ms_est,w.supply.pcie_wait_ms_est,
+                u(w.supply.width_probes),u(w.supply.w1_broadcast_layers));
+        }
+    }
+};
+
 // Override width-policy inputs only when running the diagnostic round sequence.
 struct KSeq {
     std::vector<int> ks;
@@ -125,7 +192,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             return DflyFinish::error;
         }
     }
-    DflyConfidenceGate gate(gcfg, &rt.verify_costs);
+    static const bool explore_option=[] {
+        const char* e=std::getenv("STRATA_HY4_FLASH_DFLY_EXPLORE");
+        return e && std::atoi(e)!=0;
+    }();
+    const bool explore=explore_option && req.window==DflyWindow::confidence &&
+                       kseq.ks.empty() && kvseq.ks.empty();
+    DflyConfidenceGate gate(gcfg, &rt.verify_costs, explore);
+    DflyPerfScope perf;
     if (!rt.trusted && cache.len != 0) {
         err = "dfly: the cache is not trusted after an earlier failure; start from position 0";
         return DflyFinish::error;
@@ -273,6 +347,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // Adaptive backoff on tight/offload GPUs: default K=3 (4-row pass) when experts live in RAM
     // vs full K=k_max (5..7) when experts fit in VRAM, and throttle down if acceptance drops.
     double ema_accept = 1.0;
+    DflyExploreCap explore_cap(req.k_max);
     int backoff_cap = offload_verify ? std::min(req.k_max, 3) : req.k_max;
     for (;;) {
         if (req.should_stop && req.should_stop()) { st.decode_ms = ms_since(t_dec); return DflyFinish::cancel; }
@@ -280,7 +355,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             return fail("dfly: internal state out of step at " + std::to_string(a));
         const auto t_round = std::chrono::steady_clock::now();
         const int remaining = req.max_new - (int) produced.size();
-        const int eff_max = offload_verify ? std::min(req.k_max, backoff_cap) : req.k_max;
+        DflyPerfScope::Round perf_round{perf,t_round};
+        const int eff_max = offload_verify ? (explore ? explore_cap.cap() : std::min(req.k_max,backoff_cap)) : req.k_max;
         int cap = std::min(eff_max, remaining - 1);
         // One indexer plan for the whole window; otherwise shorten it (a = 2047 drafts nothing).
         while (cap > 0 && indexer_plan(g.idx_top_k, g.idx_kpool, g.idx_select_tail, a, 1).engaged !=
@@ -302,15 +378,24 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                 k = 0;
                 fell_back = true;
             } else if (r != DflyResult::ok) {
+                if(perf.enabled)perf_round.width().propose_ms+=propose_ms;
                 return fail("dfly: propose at " + std::to_string(a) + " (" + dfly_result_name(r) + "): " + err);
             }
         }
         // How many of the k drafts the verify takes: all of them, or the confidence gate's (or the hook's) prefix.
         int kv = k;
+        const bool comparable=k==eff_max;
         if (k > 0 && !kvseq.ks.empty()) kv = std::min(k, kvseq.at(round_index));
-        else if (k > 0 && req.window == DflyWindow::confidence) kv = gate.choose(conf, k);
+        else if (k > 0 && req.window == DflyWindow::confidence) kv = gate.choose(conf, k, comparable);
+        const bool probed=explore && k>0 && gate.probed();
         ++round_index;
         const int w = kv + 1;
+        perf_round.actual_width=w;
+        auto& width=perf_round.width();
+        if(perf.enabled) {
+            width.propose_ms+=propose_ms;
+            width.probes+=probed?1u:0u;
+        }
         std::vector<int32_t> inputs{xa};
         for (int j = 0; j < kv; ++j) inputs.push_back(draft[j]);
         // The verify consumes the proposal: the same anchor and context, a prefix of the rows it wrote.
@@ -338,19 +423,63 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             return fail("dfly: SWA ring snapshot failed at " + std::to_string(a));
         const auto tv = std::chrono::steady_clock::now();
         const auto before_verify=dense.offload;
+        // The preceding prompt/verify+rewind finished successfully and the
+        // supply worker drained. Never read its ordinary counters if poisoned.
+        const bool before_supply_valid=perf.enabled && !forward_requires_restart(dense);
+        const auto before_supply=before_supply_valid?forward_window_perf(dense):WindowPerfCounters{};
         const double before_promotion=dense.deferred_expert_promotion_ms;
-        const bool ok = forward_prefill(gguf, g, pack, inputs, lg, err, co);
+        if(perf.enabled)++width.attempts;
+        const bool ok = [&] {
+            try {return forward_prefill(gguf,g,pack,inputs,lg,err,co);}
+            catch(...) {
+                // A failed/throwing forward need not have drained the worker.
+                // Keep attempted timing only; the round destructor records the
+                // incomplete outcome without touching target/supply state.
+                if(perf.enabled)width.verify_ms+=ms_since(tv);
+                throw;
+            }
+        }();
         const double verify_ms = ms_since(tv);
         st.verify_ms += verify_ms;
         const bool rows = req.device_logits ? dlg != nullptr : lg.size() >= (std::size_t) w * (std::size_t) vocab;
-        if (!ok || !rt.win.valid || !rows)
-            return fail("dfly: verify at " + std::to_string(a) + " (w " + std::to_string(w) + "): " + err);
+        const bool verified=ok && rt.win.valid && rows;
+        if(perf.enabled)width.verify_ms+=verify_ms;
+        // A false/throwing pass may return while the supply worker still owns
+        // its counters; fail/reset itself is not a successful drain either.
+        if(!verified)return fail("dfly: verify at "+std::to_string(a)+" (w "+std::to_string(w)+"): "+err);
+
+        const auto after_verify=dense.offload;
+        if(perf.enabled) {
+            ++width.verifies;
+            accumulate_offload(width.verify,offload_since(before_verify,after_verify));
+        }
+        if(before_supply_valid) {
+            const auto after_supply=forward_window_perf(dense);
+            auto& d=width.supply;
+            d.cpu_unique+=after_supply.cpu_unique-before_supply.cpu_unique;
+            d.cpu_rows+=after_supply.cpu_rows-before_supply.cpu_rows;
+            d.width_probes+=after_supply.width_probes-before_supply.width_probes;
+            d.w1_broadcast_layers+=after_supply.w1_broadcast_layers-before_supply.w1_broadcast_layers;
+            d.cpu_wall_ms+=after_supply.cpu_wall_ms-before_supply.cpu_wall_ms;
+            d.copy_wall_ms+=after_supply.copy_wall_ms-before_supply.copy_wall_ms;
+            d.cpu_wait_ms_est+=after_supply.cpu_wait_ms_est-before_supply.cpu_wait_ms_est;
+            d.pcie_wait_ms_est+=after_supply.pcie_wait_ms_est-before_supply.pcie_wait_ms_est;
+        }
 
         const auto rewind=[&](int keep) {
             const auto t=std::chrono::steady_clock::now();
             if(!dfly_rewind(dense,cache,rt.win,keep,err))return false;
-            st.rewind_ms+=ms_since(t);
-            st.promotion_ms+=dense.deferred_expert_promotion_ms-before_promotion;
+            const double rewind_ms=ms_since(t);
+            const double promotion_ms=dense.deferred_expert_promotion_ms-before_promotion;
+            st.rewind_ms+=rewind_ms;
+            st.promotion_ms+=promotion_ms;
+            if(perf.enabled) {
+                ++width.rewinds;
+                width.committed+=uint64_t(keep-a);
+                width.rewind_ms+=rewind_ms;
+                width.promotion_ms+=promotion_ms;
+                accumulate_offload(width.rewind,offload_since(after_verify,dense.offload));
+            }
             accumulate_offload(st.verify_offload,offload_since(before_verify,dense.offload));
             ++st.verify_passes;st.verify_rows+=uint64_t(w);
             return true;
@@ -358,6 +487,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if (fo.dfly_defer_expert_promotion && req.should_stop && req.should_stop()) {
             if (!rewind(a)) return fail("dfly: cancelled verify rollback: " + err);
             rt.drafter.drop_pending();
+            perf_round.outcome=DflyRoundOutcome::cancelled;
             st.decode_ms = ms_since(t_dec);
             return DflyFinish::cancel;
         }
@@ -383,6 +513,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if (fo.dfly_defer_expert_promotion && req.should_stop && req.should_stop()) {
             if (!rewind(a)) return fail("dfly: cancelled verify rollback: " + err);
             rt.drafter.drop_pending();
+            perf_round.outcome=DflyRoundOutcome::cancelled;
             st.decode_ms = ms_since(t_dec);
             return DflyFinish::cancel;
         }
@@ -392,8 +523,11 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const double round_ms = ms_since(t_round);
         // Only a round that ran what the window chose teaches it; a fallback paid for a proposal it did not use,
         // and a forced (test hook) round was not the window's choice.
-        if (req.window == DflyWindow::confidence && k > 0 && !fell_back && kseq.ks.empty() && kvseq.ks.empty())
-            gate.observe(conf, kv, m, r, round_ms - propose_ms, round_ms);
+        const bool train_gate=req.window==DflyWindow::confidence && k>0 && !fell_back &&
+                              kseq.ks.empty() && kvseq.ks.empty();
+        if(train_gate && !explore)
+            gate.observe(conf,kv,m,r,round_ms-propose_ms,round_ms,comparable && !finished);
+        if(perf.enabled)width.accepted+=uint64_t(r);
 
         // ---- committed: only now statistics and output (`history` took each pick as it was made)
         st.drafted += k;
@@ -425,9 +559,11 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             int o = 0;
             for (int j = 0; j < k && o < (int) sizeof cs - 8; ++j)
                 o += std::snprintf(cs + o, sizeof cs - (std::size_t) o, j ? ",%.4f" : "%.4f", (double) conf[j]);
-            const char* lim = cap == req.k_max ? "max" : (remaining - 1 <= cap ? "budget" : "boundary");
+            const char* lim = cap == req.k_max ? "max" : (remaining - 1 <= cap ? "budget" :
+                               (cap==eff_max?"ceiling":"boundary"));
             const char* why = fell_back                                ? "fallback"
                               : !kseq.ks.empty() || !kvseq.ks.empty()  ? "seq"
+                              : probed                                 ? "probe"
                               : kv < k                                 ? "gate"
                               : req.window != DflyWindow::fixed        ? "policy"
                                                                        : "fixed";
@@ -440,13 +576,28 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             xa = out.back();
             if (!finished && !dfly_context_from_capture(rt.win, m - 1, layers, ctx, err)) return fail("dfly: " + err);
         }
+        // Whole engine round, including SWA journal, sampler, rewind and
+        // new capture context; output sinks may block independently.
+        const double engine_round_ms=explore?ms_since(t_round):round_ms;
+        if(train_gate && explore)
+            gate.observe(conf,kv,m,r,engine_round_ms-propose_ms,engine_round_ms,comparable && !finished);
+        if(explore && offload_verify && !fell_back)
+            explore_cap.observe(kv,m,r,engine_round_ms,comparable && !finished);
+        perf_round.stop_clock();
         for (int j = 0; j < m; ++j) {
             produced.push_back(out[(std::size_t) j]);
-            if (req.emit && !req.emit(out[(std::size_t) j], row_of((std::size_t) j))) {
-                st.decode_ms = ms_since(t_dec);
-                return DflyFinish::cancel;
+            if(perf.enabled)++width.outputs;
+            if(req.emit) {
+                const bool continued=req.emit(out[(std::size_t) j],row_of((std::size_t) j));
+                if(perf.enabled)width.accounting.emit(continued);
+                if(!continued) {
+                    perf_round.outcome=DflyRoundOutcome::cancelled;
+                    st.decode_ms=ms_since(t_dec);
+                    return DflyFinish::cancel;
+                }
             }
         }
+        if(!finished || fin!=DflyFinish::nonfinite)perf_round.outcome=DflyRoundOutcome::complete;
         if (finished) {
             st.decode_ms = ms_since(t_dec);
             if (fin == DflyFinish::nonfinite) err = "dfly: the logits are not all finite at position " + std::to_string(a + 1);

@@ -24,9 +24,9 @@ public:
         if (age) { e.count = age >= 16 ? 0 : uint16_t(e.count >> age); e.epoch = epoch; }
         return e.count;
     }
-    void observe(std::size_t key) {
-        (void) score(key);
-        if (entries_[key].count != std::numeric_limits<uint16_t>::max()) ++entries_[key].count;
+    void observe(std::size_t key, uint16_t weight = 1) {
+        const unsigned sum = unsigned(score(key)) + weight;
+        entries_[key].count = (uint16_t)std::min<unsigned>(sum, std::numeric_limits<uint16_t>::max());
     }
     // Return a pool-local victim only if admission beats its frequency. Never
     // touch ownership, CLOCK bits, or the current group's protected readers.

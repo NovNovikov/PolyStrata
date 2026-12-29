@@ -193,6 +193,8 @@ bool dfly_indexer_snapshot(const DenseResidency& res, std::vector<unsigned char>
 enum class DflyResetResult { clean, restart_worker };
 /// Fatal prefill loan drain failure cannot be reset within a worker.
 bool forward_requires_restart(const DenseResidency& res);
+struct DecodeExtraCacheStats;
+bool forward_decode_extra_cache_snapshot(DenseResidency& res,DecodeExtraCacheStats& out);
 /// After ANY failure that may have left the device ahead of the host: wait for all device work, write the
 /// indexer's device pair to zero unconditionally (the ordinary rewind returns early when host == target),
 /// zero the host mirror and `cache.len`. `restart_worker` when the CUDA context cannot be trusted.
@@ -238,6 +240,16 @@ inline void accumulate_offload(OffloadCounters& a,const OffloadCounters& b) {
     a.window_layers+=b.window_layers;a.window_entries+=b.window_entries;a.window_unique+=b.window_unique;
     a.resident_miss_h2d+=b.resident_miss_h2d;a.resident_eviction_d2h+=b.resident_eviction_d2h;
 }
+/// Cumulative, opt-in window worker measurements. Wait durations are
+/// estimates from device cycles and can overlap; copy_wall_ms includes copy
+/// submission and drainage, not a pure PCIe-engine utilisation measure.
+struct WindowPerfCounters {
+    uint64_t cpu_unique=0,cpu_rows=0,width_probes=0,w1_broadcast_layers=0;
+    double cpu_wall_ms=0,copy_wall_ms=0,cpu_wait_ms_est=0,pcie_wait_ms_est=0;
+};
+/// Snapshot only after the forward's window worker has drained.
+WindowPerfCounters forward_window_perf(const DenseResidency& dense) noexcept;
+
 struct DenseResidency {
     struct Slot;
     /// Keep the model metadata and its backing mapping alive with the residency.

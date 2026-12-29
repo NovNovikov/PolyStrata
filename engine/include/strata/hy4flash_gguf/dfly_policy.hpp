@@ -1,6 +1,7 @@
 #pragma once
 // Choose how many proposed DFly tokens the target verifies in the current round.
 #include <array>
+#include <cstdint>
 #include <string>
 
 namespace strata::hy4_flash {
@@ -62,17 +63,59 @@ struct DflyGateConfig {
 /// says why) on an unknown key or a value out of range; `c` is then unchanged.
 bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::string& err);
 
+/// Conservative request-local widening for *offloaded*, opt-in confidence mode.
+/// Start at legacy K<=3; a higher ceiling is a trial until there are sustained,
+/// fully comparable acceptance and throughput measurements at the ceiling.
+class DflyExploreCap {
+public:
+    explicit DflyExploreCap(int maximum);
+    int cap() const noexcept { return cap_; }
+    unsigned increases() const noexcept { return increases_; }
+    unsigned retreats() const noexcept { return retreats_; }
+    void observe(int kv, int m, int r, double round_ms, bool comparable);
+private:
+    int maximum_=0, cap_=0;
+    unsigned good_=0, bad_=0, age_=0, cooldown_=0, increases_=0, retreats_=0;
+    std::array<double,kDflyPolicySlots+1> rate_{};
+    std::array<unsigned,kDflyPolicySlots+1> n_{};
+};
+
+enum class DflyRoundOutcome { incomplete, complete, cancelled };
+/// Counts every round, including failures before verify has a width. An emitted
+/// callback's return is a continuation decision, not a transport-delivery ACK.
+struct DflyRoundAccounting {
+    std::uint64_t rounds=0, completed=0, incomplete=0, cancelled=0;
+    std::uint64_t emitted_calls=0, emit_continue=0;
+    double total_round_ms=0;
+    void finish(DflyRoundOutcome outcome, double elapsed_ms) noexcept {
+        ++rounds;
+        if(outcome==DflyRoundOutcome::complete)++completed;
+        else if(outcome==DflyRoundOutcome::cancelled)++cancelled;
+        else ++incomplete;
+        total_round_ms+=elapsed_ms;
+    }
+    void emit(bool continued) noexcept {
+        ++emitted_calls;
+        if(continued)++emit_continue;
+    }
+};
+
 class DflyConfidenceGate {
 public:
     /// `verify_costs` outlives the gate and is shared by the process's requests.
-    DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs);
+    DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs, bool explore=false);
 
     /// How many of the k drafts to verify, 0..k, from their confidences. The request's first round verifies
     /// all k: it sets lambda.
-    int choose(const float* conf, int k);
+    int choose(const float* conf, int k, bool comparable=true);
     /// After the rewind: kv drafts verified, m outputs, r matched; `rest_ms` the round minus the proposal,
     /// `round_ms` the whole round. `conf` the same values `choose` saw.
-    void observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms);
+    void observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms, bool comparable=true);
+    bool probed() const noexcept { return probed_; }
+    unsigned probes() const noexcept { return probes_; }
+    unsigned samples(int width) const noexcept {
+        return width >= 0 && width <= kDflyPolicySlots ? samples_[(std::size_t)width] : 0;
+    }
 
     double p(int slot, float conf) const;   ///< calibrated, with this request's bias
     double rate() const;                    ///< lambda in tokens per ms; 0 before the first round
@@ -81,6 +124,12 @@ public:
 private:
     DflyGateConfig c_;
     DflyWindowCosts* costs_;
+    // Independent request-local total-round estimates and measured sample ages.
+    // The disabled path still uses the original process-wide verify-only fit.
+    DflyWindowCosts total_{};
+    bool explore_=false,probed_=false;
+    unsigned comparable_steps_=0,probes_=0;
+    std::array<unsigned,kDflyPolicySlots+1> samples_{},last_sample_{};
     double bias_ = 0.0, tok_ = 0.0, ms_ = 0.0;
 };
 

@@ -109,8 +109,40 @@ bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::str
     return true;
 }
 
-DflyConfidenceGate::DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs)
-    : c_(c), costs_(verify_costs) {}
+DflyExploreCap::DflyExploreCap(int maximum)
+    : maximum_(std::clamp(maximum,0,kDflyPolicySlots)), cap_(std::min(maximum_,3)) {}
+
+void DflyExploreCap::observe(int kv, int m, int r, double round_ms, bool comparable) {
+    if(!comparable || maximum_<=3 || kv<0 || kv>cap_ || m<1 || r<0 || r>kv ||
+       !(round_ms>0.0) || !std::isfinite(round_ms))return;
+    if(cooldown_)--cooldown_;
+    const double observed=m/round_ms;
+    auto& count=n_[(std::size_t)kv];
+    auto& rate=rate_[(std::size_t)kv];
+    rate=count++?0.875*rate+0.125*observed:observed;
+    double lower=0;
+    for(int j=0;j<cap_;++j)
+        if(n_[(std::size_t)j]>=4)lower=std::max(lower,rate_[(std::size_t)j]);
+    ++age_;
+    bool strong=false;
+    if(kv==cap_) {
+        // Compare measured useful outputs per total time, not the H20 prior.
+        // At K=3 allow 2/3 hits; wider tiers require at least 75% acceptance.
+        strong=4*r>=(cap_==3?8:3*cap_) && lower>0.0 && observed>=0.95*lower;
+        const bool poor=2*r<cap_ || (lower>0.0 && observed<0.80*lower);
+        if(strong){++good_;bad_=0;age_=0;}
+        else {good_=0;if(poor)++bad_;else bad_=0;}
+    }
+    if(cap_==3 && age_>=64)good_=bad_=age_=0;
+    if(cap_>3 && (bad_>=2 || age_>=64)) {
+        --cap_;++retreats_;good_=bad_=age_=0;cooldown_=64;
+    } else if(strong && !cooldown_ && cap_<maximum_ && good_>=8) {
+        ++cap_;++increases_;good_=bad_=age_=0;
+    }
+}
+
+DflyConfidenceGate::DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs, bool explore)
+    : c_(c), costs_(verify_costs), explore_(explore) {}
 
 double DflyConfidenceGate::p(int slot, float conf) const {
     const double x = std::clamp((double) conf, 1e-6, 1.0 - 1e-6);
@@ -120,26 +152,51 @@ double DflyConfidenceGate::p(int slot, float conf) const {
 
 double DflyConfidenceGate::rate() const { return ms_ > 0.0 ? tok_ / ms_ : 0.0; }
 
-int DflyConfidenceGate::choose(const float* conf, int k) {
+int DflyConfidenceGate::choose(const float* conf, int k, bool comparable) {
+    probed_=false;
     k = std::clamp(k, 0, kDflyPolicySlots);
     const double lambda = rate();
+    if (explore_ && comparable && k>0) ++comparable_steps_;
     if (k == 0 || !(lambda > 0.0)) return k;   // the request's first round verifies everything: it sets lambda
+    if (explore_ && total_.n_scale == 0) return k; // no comparable measured time yet
     const auto cost = [&](int kv) {
+        if (explore_) return total_.estimate(c_.costs,kv);
         return costs_ != nullptr ? costs_->estimate(c_.costs, kv) : c_.costs.cost_ratio[(std::size_t) kv];
     };
     int best = 0;
     double tau = 1.0, s = 1.0;
-    double best_value = tau - lambda * cost(0);
+    double best_value = explore_ ? tau / cost(0) : tau - lambda * cost(0);
     for (int j = 1; j <= k; ++j) {
         s *= p(j - 1, conf[j - 1]);
         tau += s;
-        const double v = tau - lambda * cost(j);
+        const double v = explore_ ? tau / cost(j) : tau - lambda * cost(j);
         if (v > best_value) { best = j; best_value = v; }
+    }
+    // A mostly unused width must eventually be measured, even when the initial
+    // prior never selects it. At most one experiment per 16 comparable rounds
+    // during calibration; once all widths have two observations, retry a stale
+    // alternative at most once per 64 rounds. Do not spend the final short
+    // window or an indexer transition on a sample of a different regime.
+    constexpr unsigned warm_interval=16, refresh_interval=64;
+    if (explore_ && comparable && comparable_steps_ % warm_interval == 0) {
+        int probe=-1;
+        for(int j=0;j<=k;++j) {
+            if(j==best)continue;
+            const auto idx=(std::size_t)j;
+            const bool under=samples_[idx]<2;
+            if(!under && (comparable_steps_%refresh_interval!=0 ||
+                         comparable_steps_-last_sample_[idx]<refresh_interval)) continue;
+            if(probe<0 || samples_[idx]<samples_[(std::size_t)probe] ||
+               (samples_[idx]==samples_[(std::size_t)probe] && last_sample_[idx]<last_sample_[(std::size_t)probe]))
+                probe=j;
+        }
+        if(probe>=0) {probed_=true;++probes_;return probe;}
     }
     return best;
 }
 
-void DflyConfidenceGate::observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms) {
+void DflyConfidenceGate::observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms,
+                                 bool comparable) {
     const int compared = std::min(kv, m);   // slot i was compared iff row i was picked
     for (int i = 0; i < compared; ++i) {
         const double y = i < r ? 1.0 : 0.0;
@@ -147,7 +204,19 @@ void DflyConfidenceGate::observe(const float* conf, int kv, int m, int r, double
     }
     tok_ = c_.rate_decay * tok_ + (double) m;
     ms_ = c_.rate_decay * ms_ + round_ms;
-    if (costs_ != nullptr) costs_->observe(c_.costs, kv, rest_ms);
+    if (explore_) {
+        if (comparable && kv>=0 && kv<=kDflyPolicySlots && round_ms>0.0 && std::isfinite(round_ms)) {
+            const auto idx=(std::size_t)kv;
+            // Directly seed a freshly measured width rather than inheriting the
+            // H20 prior after the first real measurement. Further measurements
+            // still use the same outlier-resistant asymmetric EMA.
+            total_.observe(c_.costs,kv,round_ms);
+            if (samples_[idx]++ == 0)total_.ema[idx]=round_ms;
+            last_sample_[idx]=comparable_steps_;
+        }
+    } else if (costs_ != nullptr) {
+        costs_->observe(c_.costs, kv, rest_ms);
+    }
 }
 
 }  // namespace strata::hy4_flash

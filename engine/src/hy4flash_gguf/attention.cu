@@ -1,5 +1,6 @@
 // Gated MLA for hy4-flash.
 #include "strata/hy4flash_gguf/attention.hpp"
+#include "strata/hy4flash_gguf/window_capture_retry.hpp"
 #include "strata/hy4flash_gguf/peer_tier.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/window.hpp"
@@ -3179,6 +3180,15 @@ std::size_t latent_moe_scratch_bytes(int n_embd, int expert_dim, int expert_ff, 
     return b + 1024;
 }
 
+static void collect_prefill_heat(const LatentMoeWeights& w, const int32_t* ids, int k, int rows, void* stream) {
+    if (!w.prefill_heat_dst) return;
+    if (w.prefill_heat_first_row < 0 || w.prefill_heat_first_row >= rows ||
+        cudaMemcpyAsync(w.prefill_heat_dst, ids + std::size_t(w.prefill_heat_first_row) * k,
+                        std::size_t(rows - w.prefill_heat_first_row) * k * sizeof(int32_t),
+                        cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)) != cudaSuccess)
+        throw std::runtime_error("latent_moe: prompt route heat copy failed");
+}
+
 void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int expert_dim, int expert_ff,
                 int n_expert, int k, int n_tok, float routed_scale, float swiglu_clamp, float rms_eps,
                 float* out, void* scratch, void* stream, LatentMoeTrace* trace, const MatIn& cur_in) {
@@ -3355,7 +3365,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
 
     // Keep GEMM on its bound stream when processing prompt chunks.
     ShexpStream* fork = nullptr;
-    if (!use_peer_shexp && !asynchronous && w.peer_gpu == nullptr && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
+    if (!(windowed && ScopedSafeWindowGraph::active()) && !use_peer_shexp && !asynchronous &&
+        w.peer_gpu == nullptr && shexp_stream_on() && cur_in.q8 != nullptr && !mat_gemm_path(cur_in.mc, n_tok))
         fork = shexp_stream();
     if (fork != nullptr) {
         if (cudaEventRecord(fork->fork, static_cast<cudaStream_t>(stream)) != cudaSuccess ||
@@ -3372,6 +3383,7 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if(device_epoch && (!w.async_group->device_slot_of || n_tok!=1 || !own::router_sigmoid_supported(n_expert,k)))
         throw std::runtime_error("latent_moe: invalid device-epoch descriptor");
     own::router_sigmoid(logits, w.exp_probs_b, ids, rw, n_expert, k, n_tok, routed_scale, stream);
+    collect_prefill_heat(w, ids, k, n_tok, stream);
     // Async uses only preallocated resources, with a later fork after the routing doorbell.
     // It must not execute the product's lazy TLS shared branch as well.
     if(windowed)window_publish_k<<<1,128,0,static_cast<cudaStream_t>(stream)>>>(w.window->mailbox,ids,n_tok*k);
@@ -3711,6 +3723,8 @@ void latent_moe(const float* cur, const LatentMoeWeights& w, int n_embd, int exp
     if (window_striped)
         own::moe_combine_multi(parts, rw, nullptr, latent, expert_dim, k, n_tok, stream);
     capture_probe(stream, "the stripes decision / combine");
+    if (w.require_staged_prefill && !staged_batched)
+        throw std::runtime_error("Hy4 sparse prefill: compact batched-MMQ unavailable for this expert geometry or memory budget");
     if (!staged_batched && !window_striped) {
     const std::size_t q8_col = own::act_size(expert_ff, 1);
     if (window) {
@@ -4031,6 +4045,7 @@ void latent_moe_prepare(const float* cur, const LatentMoeWeights& w, int n_embd,
     if (!mat_router_f32(cur_im.mc, w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream))
         mat_f32(w.gate_inp, cur, logits, n_embd, n_expert, n_tok, stream);
     own::router_sigmoid(logits, w.exp_probs_b, ids_out, rw_out, n_expert, k, n_tok, routed_scale, stream);
+    collect_prefill_heat(w, ids_out, k, n_tok, stream);
     mat_apply(cur_im, w.routed_down_type, w.routed_down, routed_in_out, n_embd, expert_dim, n_tok, stream,
               kSiteRoutedDn);
     if (cur_in.q8 == nullptr)

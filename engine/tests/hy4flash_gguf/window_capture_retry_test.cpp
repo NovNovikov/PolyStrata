@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <vector>
 #include <stdexcept>
+#include <thread>
 
 using strata::hy4_flash::WindowCaptureRecovery;
 
@@ -60,6 +61,32 @@ int main() {
                 check(window_graph_requested(windows,dfly,1,decode), "explicit enable");
                 check(!window_graph_requested(windows,dfly,0,decode), "explicit disable");
             }
+    using strata::hy4_flash::safe_window_graph_selected;
+    using strata::hy4_flash::safe_window_graph_admitted;
+    using strata::hy4_flash::ScopedSafeWindowGraph;
+    for (bool windows : {false,true})
+        for (bool dfly : {false,true})
+            for (bool experiment : {false,true}) {
+                const bool selected = safe_window_graph_selected(windows,dfly,experiment);
+                check(selected == (windows && dfly && experiment), "separate safe option/platform gate");
+                for (bool allowed : {false,true})
+                    for (bool stable_buffers : {false,true})
+                        for (bool stable_geometry : {false,true})
+                            for (bool host_observers : {false,true})
+                                check(safe_window_graph_admitted(selected,allowed,stable_buffers,stable_geometry,
+                                        host_observers) ==
+                                      (selected && allowed && stable_buffers && stable_geometry && !host_observers),
+                                      "unsafe geometry, memory, or host callback never captures");
+            }
+    check(!ScopedSafeWindowGraph::active(), "default compute-stream scope unchanged");
+    try {
+        const ScopedSafeWindowGraph scope(true);
+        check(ScopedSafeWindowGraph::active(), "recording thread single-compute-stream policy");
+        std::thread supplier([] { check(!ScopedSafeWindowGraph::active(), "supplier has separate CUDA stream scope"); });
+        supplier.join();
+        throw std::runtime_error("injected capture failure");
+    } catch (const std::exception&) {}
+    check(!ScopedSafeWindowGraph::active(), "fallback never inherits recording-only policy");
     using strata::hy4_flash::WindowCaptureRetry;
     using strata::hy4_flash::run_window_capture_retry;
     // The exact production one-retry wrapper, using an injected record failure
@@ -114,5 +141,5 @@ int main() {
         return false;
     }, []{check(false,"unexpected replay after failed stream destroy");}) && failed_stream_calls==1,
     "late destruction failure blocks replay");
-    std::puts("PASS capture recovery, graph destruction, stream destruction, 24 graph policy cases, repeated/changing window lifecycle");
+    std::puts("PASS capture recovery, graph destruction, stream destruction, 24 legacy + 136 safe selection/admission cases, repeated/changing window lifecycle");
 }

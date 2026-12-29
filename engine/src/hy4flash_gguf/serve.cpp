@@ -1,5 +1,6 @@
 // src/hy4flash_gguf/serve.cpp - see include/strata/hy4flash_gguf/serve.hpp.
 #include "strata/hy4flash_gguf/serve.hpp"
+#include "strata/hy4flash_gguf/decode_extra_cache.hpp"
 #include "strata/hy4flash_gguf/serve_protocol.hpp"
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/prefill_checkpoint.hpp"
@@ -379,6 +380,8 @@ int serve_loop(const ServeState& s) {
         const float* device_logits=nullptr;
         const auto t_prompt = std::chrono::steady_clock::now();
         const auto resident_dma_before=s.fo->dense->offload;
+        DecodeExtraCacheStats extra_before;
+        const bool extra_enabled=forward_decode_extra_cache_snapshot(*s.fo->dense,extra_before);
         double prompt_ms = 0.0;
         const char* finish = "length";
         int produced = 0;
@@ -386,6 +389,10 @@ int serve_loop(const ServeState& s) {
         long drafts_offered = 0, drafts_accepted = 0, windows = 0;
         double draft_ms = 0, verify_ms = 0, catchup_ms = 0, device_loop_ms=0;
         static const bool offload_stats=[] {const char* e=std::getenv("STRATA_HY4_FLASH_OFFLOAD_STATS");return e&&std::atoi(e)!=0;}();
+        static const bool perf_stats=[] {const char* e=std::getenv("STRATA_HY4_FLASH_PERF_STATS");return e&&std::atoi(e)!=0;}();
+        const bool collect_cost=offload_stats||perf_stats;
+        const auto cpu_jobs_before=s.fo->dense->cpu_experts;
+        const auto cpu_result_before=s.fo->dense->cpu_result_bytes;
         struct Cost {OffloadCounters c;uint64_t rows=0,passes=0;double wall_ms=0;};
         Cost prompt_cost,decode_cost;
         PrefillCheckpointCapture capture;
@@ -436,15 +443,10 @@ int serve_loop(const ServeState& s) {
                 throw std::runtime_error(err);
             }
             if(produced==0)diag.computed=std::clamp(s.cache->len-int(reuse),0,int(ids.size())-int(reuse));
-            if(offload_stats){
+            if(collect_cost){
                 auto& cost=produced?decode_cost:prompt_cost;const auto& after=s.fo->dense->offload;
                 cost.rows+=input.size();++cost.passes;cost.wall_ms+=ms_since(cost_start);
-                cost.c.expert_bytes+=after.expert_bytes-before.expert_bytes;
-                cost.c.transfers+=after.transfers-before.transfers;
-                cost.c.hits+=after.hits-before.hits;cost.c.misses+=after.misses-before.misses;
-                cost.c.window_layers+=after.window_layers-before.window_layers;
-                cost.c.window_entries+=after.window_entries-before.window_entries;
-                cost.c.window_unique+=after.window_unique-before.window_unique;
+                accumulate_offload(cost.c,offload_since(before,after));
             }
             return true;
         };
@@ -524,7 +526,7 @@ int serve_loop(const ServeState& s) {
             dfly_propose_ms = st.propose_ms;
             dfly_verify_ms = st.verify_ms;
             dfly_rewind_ms=st.rewind_ms;dfly_promotion_ms=st.promotion_ms;
-            if(offload_stats) {
+            if(collect_cost) {
                 prompt_cost={st.prompt_offload,st.prompt_rows,st.prompt_passes,st.prefill_ms};
                 decode_cost={st.verify_offload,st.verify_rows,st.verify_passes,st.verify_ms+st.rewind_ms};
             }
@@ -738,12 +740,49 @@ int serve_loop(const ServeState& s) {
                 (unsigned long long)c.c.window_layers,(unsigned long long)c.c.window_entries,
                 (unsigned long long)c.c.window_unique,c.wall_ms,produced,device_loop?1:0);
         }
+        // The performance experiment reports completed supply counters by
+        // phase; the whole-layer bank has its own HY4_FLASH_LAYER_MAJOR line.
+        // Never present a bytes / wall-time ratio as physical link utilization.
+        if(perf_stats) {
+            const char* mode=(s.dfly!=nullptr&&!picture)?"dfly":request_mtp?"mtp":"ordinary";
+            for(auto item:{std::pair<const char*,Cost*>{"prefill",&prompt_cost},{"decode",&decode_cost}}) {
+                const auto& c=*item.second;
+                std::fprintf(stderr,"HY4_PERF_PHASE mode=%s phase=%s rows=%llu passes=%llu resident_h2d=%llu resident_d2h=%llu expert_bytes=%llu transfers=%llu hits=%llu misses=%llu window_entries=%llu window_unique=%llu target_ms=%.3f device_loop_excluded=%d\n",
+                    mode,item.first,(unsigned long long)c.rows,(unsigned long long)c.passes,
+                    (unsigned long long)c.c.resident_miss_h2d,(unsigned long long)c.c.resident_eviction_d2h,
+                    (unsigned long long)c.c.expert_bytes,(unsigned long long)c.c.transfers,
+                    (unsigned long long)c.c.hits,(unsigned long long)c.c.misses,
+                    (unsigned long long)c.c.window_entries,(unsigned long long)c.c.window_unique,
+                    c.wall_ms,device_loop?1:0);
+            }
+            // Device-loop routes may bypass run_target; retain that explicit
+            // marker and whole request result so omitted work is not mistaken
+            // for a zero-cost pass. The raw prompt and tokens are never logged.
+            const auto& d=*s.fo->dense;
+            const bool cpu_reset=d.cpu_experts<cpu_jobs_before||d.cpu_result_bytes<cpu_result_before;
+            std::fprintf(stderr,"HY4_PERF_REQUEST mode=%s finish=%s input=%zu reused=%zu output=%d prompt_ms=%.3f decode_ms=%.3f device_loop_ms=%.3f tier_slots=%d tier_filled=%d tier_bytes=%zu async_cpu_experts=%llu async_cpu_result_bytes=%llu async_cpu_counter_reset=%d\n",
+                mode,finish,ids.size(),reuse,produced,prompt_ms,total_ms-prompt_ms,device_loop_ms,
+                d.tier_slots,d.tier_filled,d.tier_bytes,
+                cpu_reset?0ull:d.cpu_experts-cpu_jobs_before,
+                cpu_reset?0ull:d.cpu_result_bytes-cpu_result_before,cpu_reset?1:0);
+        }
         if(s.fo->resident_experts) {
             const auto& now=s.fo->dense->offload;
             std::fprintf(stderr,"HY4_FLASH_RESIDENT_DMA request mode=%s miss_h2d_bytes=%llu eviction_d2h_bytes=%llu\n",
                 s.fo->resident_experts_full_ram?"full-ram":"split",
                 (unsigned long long)(now.resident_miss_h2d-resident_dma_before.resident_miss_h2d),
                 (unsigned long long)(now.resident_eviction_d2h-resident_dma_before.resident_eviction_d2h));
+        }
+        DecodeExtraCacheStats extra_after;
+        if(extra_enabled && forward_decode_extra_cache_snapshot(*s.fo->dense,extra_after)) {
+            std::fprintf(stderr,"HY4_DECODE_EXTRA_CACHE request hits=%llu misses=%llu read_d2d_bytes=%llu fills=%llu write_d2d_bytes=%llu evicted=%llu reclaimed=%llu\n",
+                (unsigned long long)(extra_after.hits-extra_before.hits),
+                (unsigned long long)(extra_after.misses-extra_before.misses),
+                (unsigned long long)(extra_after.read_d2d-extra_before.read_d2d),
+                (unsigned long long)(extra_after.fills-extra_before.fills),
+                (unsigned long long)(extra_after.write_d2d-extra_before.write_d2d),
+                (unsigned long long)(extra_after.evicted-extra_before.evicted),
+                (unsigned long long)(extra_after.reclaimed-extra_before.reclaimed));
         }
         std::fflush(stdout);
         if(quit)return 0;

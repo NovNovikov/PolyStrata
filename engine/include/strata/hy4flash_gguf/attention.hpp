@@ -230,6 +230,14 @@ struct LatentMoeWeights {
     const int32_t* resident_slot_of = nullptr;   ///< device, `n_expert` entries, expert -> slot
     /// For full residency, block_base locates the layer's first pool-local slot.
     int resident_base = -1;
+    /// Exact W1 DFly window: gate/up share the same quantized activation.
+    bool window_w1_fast = false;
+
+    // Optional prompt-only route heat. Same-stream copy of real router output;
+    // does not activate the diagnostic trace or alter compute dispatch.
+    int32_t* prefill_heat_dst = nullptr;
+    int prefill_heat_first_row = 0;
+    bool require_staged_prefill = false;
 };
 
 /// Optional scratch views for comparing intermediate expert results.
