@@ -7,6 +7,7 @@ arguments plus the few it owns, and every step that would rewrite them is skippe
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -214,6 +215,11 @@ def semantic_args(cfg, args):
 
 def semantic_capable(engine):
     return not getattr(engine,"batch",0) and str((getattr(engine,"info",None) or {}).get("hy4_checkpoints")) == "1"
+
+def semantic_vision_capable(engine):
+    info = getattr(engine, "info", None) or {}
+    return native(engine) and semantic_capable(engine) and str(info.get("hy4_vision_checkpoints")) == "1"
+
 
 
 
@@ -428,3 +434,116 @@ def model_path(cfg: dict) -> Path | None:
         if key in args and args.index(key) + 1 < len(args):
             return Path(args[args.index(key) + 1])
     return None
+
+
+# Only this fixed numerical/enum schema may cross the diagnostic log boundary.
+# A malformed/older/unrelated worker cannot inject arbitrary request text or a
+# pathname through an otherwise unrecognised key, mark, or status.
+_CACHE_DIAG_INTS = frozenset("""
+request prompt group reused recalc_planned live_tokens live_available live_lcp
+live_aligned live_swa_first live_swa_last live_swa_intervals live_best ram_files ram_lcp ram_best
+ram_donor_lcp ram_swa_first ram_swa_last ram_swa_intervals ram_park_depth ram_bytes ram_evictions
+ram_evicted_now disk_files disk_eligible disk_key_matches disk_deepest
+disk_key_depth disk_exact_depth disk_requested_depth disk_restored
+disk_attempted disk_rejected disk_last_failed_depth disk_bytes disk_quota_bytes
+disk_quota_files disk_evictions disk_evicted_now requested_marks keep_turn
+image_common recalc_done prefill_complete live_image_limit ram_image_common ram_donor_image_common
+image_count image_rows projection_encoded projection_ram_hits projection_disk_hits projection_retained_spill
+projection_duplicates projection_files projection_planned_depth projection_persisted_depth projection_approved_marks vision_capture_bytes_peak
+projection_bytes projection_evictions projection_evicted_now disk_identity_unavailable
+""".split())
+_CACHE_DIAG_TIMES = {"restore_ms", "prefill_ms", "first_output_ms", "vision_prepare_ms", "vision_plan_ms", "vision_commit_ms"}
+_CACHE_DIAG_ENUM_KEYS = frozenset("""
+policy source live ram ram_park disk disk_plan disk_store disk_failure image restore_error ram_image projection vision_commit
+""".split())
+_CACHE_DIAG_VALUES = frozenset("""
+not_attempted not_measured none live ram disk enabled global_off image_disabled
+cache_prompt_off reuse_disabled not_applicable no_live unavailable prefix_mismatch
+alignment_or_last_token swa_gap swa_limited usable disabled no_parked not_needed
+duplicate quota host_memory allocation parked unconfigured directory_io locked
+lock_io scan_io quota_or_io ready unsupported_profile init_failed model_identity_changed
+no_files no_shorter_mark identity_or_prefix_mismatch live_or_ram_wins searching
+indexer_unavailable invalid_depth cancelled restored rejected not_requested
+store_unavailable restore_only invalid_mark transfer_failure live_ram_transfer_failure disk_transfer_failure invalid_geometry_or_store
+quota_item_too_large existing temp_open_io download_failed write_io quota_or_trim_io
+rename_io saved file_size_mismatch open_io header_io header_mismatch identity_io
+identity_mismatch prefix_io payload_io upload_failed checksum_io checksum_mismatch
+trailing_bytes not_reached incomplete_swa invalid_or_unreached_depth
+matched diverged partial missing image_boundary image_divergence identity_unavailable
+projection_prepared projection_isolated projection_unavailable projector_changed projection_cancelled
+projection_failed projection_not_prepared vision_plan_failure vision_mark_unavailable
+host_capture_unavailable capture_incomplete_or_cancelled captured_pending cancelled_before_commit
+primary_mark_unavailable commit_skipped_primary_unavailable commit_finished vision_sidecar_unavailable
+""".split())
+
+_CACHE_DIAG_MARK_VALUES = frozenset("""
+not_reached saved existing store_unavailable invalid_or_unreached_depth
+indexer_unavailable incomplete_swa swa_gap cancelled model_identity_changed
+invalid_geometry_or_store quota_item_too_large temp_open_io download_failed
+write_io quota_or_trim_io rename_io vision_mark_unavailable host_capture_unavailable
+capture_incomplete_or_cancelled captured_pending cancelled_before_commit commit_skipped_primary_unavailable
+vision_sidecar_unavailable
+""".split())
+
+
+def cache_diagnostic(line: str):
+    """Return sanitized metadata-only fields, or None for malformed framing."""
+    if len(line) > 8192:
+        return None
+    kind, _, payload = line.partition(" ")
+    if kind not in ("CKDIAG", "CKSAVE"):
+        return None
+    fields = {}
+    known = _CACHE_DIAG_INTS | _CACHE_DIAG_TIMES | _CACHE_DIAG_ENUM_KEYS | {"marks"}
+    for pair in payload.split():
+        name, sep, value = pair.partition("=")
+        if name not in known:
+            continue
+        if not sep or name in fields:
+            return None
+        if name in _CACHE_DIAG_INTS and re.fullmatch(r"-?\d{1,20}", value, re.ASCII):
+            fields[name] = value
+        elif name in _CACHE_DIAG_TIMES and re.fullmatch(r"-?\d{1,15}(?:\.\d{1,3})?", value, re.ASCII):
+            if float(value) < -1:
+                return None
+            fields[name] = value
+        elif name in _CACHE_DIAG_ENUM_KEYS and value in _CACHE_DIAG_VALUES:
+            fields[name] = value
+        elif name == "marks":
+            if value != "none":
+                marks = value.split(",")
+                depths = set()
+                if not 1 <= len(marks) <= 5:
+                    return None
+                for mark in marks:
+                    depth, colon, status = mark.partition(":")
+                    if not re.fullmatch(r"\d{1,10}", depth, re.ASCII) or int(depth) <= 0 or int(depth) in depths:
+                        return None
+                    if kind == "CKSAVE":
+                        if not colon or status not in _CACHE_DIAG_MARK_VALUES:
+                            return None
+                    elif colon:
+                        return None
+                    depths.add(int(depth))
+            fields[name] = value
+        else:
+            return None
+    if "request" not in fields or int(fields["request"]) <= 0:
+        return None
+    for key in _CACHE_DIAG_INTS & fields.keys():
+        if int(fields[key]) < -1:
+            return None
+    for key in ("keep_turn", "prefill_complete"):
+        if key in fields and fields[key] not in ("0", "1"):
+            return None
+    if kind == "CKDIAG":
+        if not {"prompt", "reused", "source", "recalc_planned"} <= fields.keys():
+            return None
+        prompt, reused, remaining = (int(fields[k]) for k in ("prompt", "reused", "recalc_planned"))
+        if not (prompt > 0 and 0 <= reused < prompt and remaining == prompt - reused):
+            return None
+        if fields["source"] not in (("live", "ram", "disk") if reused else ("none",)):
+            return None
+    elif not {"recalc_done", "marks"} <= fields.keys() or int(fields["recalc_done"]) < 0:
+        return None
+    return kind, fields

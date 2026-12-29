@@ -198,7 +198,7 @@ class Hy4Serve(unittest.TestCase):
         self.assertIn("reasoning_effort:no_think", prompt)
 
     def start_native(self, *, exe="strata", disk=False, vision=False, native="1", lock_busy=False,
-                     launch_greedy=False, sampling=None, reasoning_effort=None, defer_promotion=False):
+                     launch_greedy=False, sampling=None, reasoning_effort=None, defer_promotion=False, diagnostics=False, vision_checkpoint=False):
         cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         cfg["arch"] = "hy4flash" if exe == "strata-hy4" else "hy4-flash"
         launcher = Path(cfg["exe"])
@@ -229,8 +229,30 @@ class Hy4Serve(unittest.TestCase):
             cfg["args"] += ["--vision-shard", str(self.dir / "vision.gguf")]
         path = self.dir / "test-hy4-native.json"
         path.write_text(json.dumps(cfg), encoding="utf-8")
-        self.start([self.ids_of("Hi." + END)], f"native={native} vision={int(vision)} checkpoint={int(disk and not lock_busy)} defer_promotion={int(defer_promotion)}", path)
+        self.start([self.ids_of("Hi." + END)], f"native={native} vision={int(vision)} checkpoint={int(disk and not lock_busy)} defer_promotion={int(defer_promotion)} diagnostics={int(diagnostics)} vision_checkpoint={int(vision_checkpoint)}", path)
         return log_dir
+
+    def test_native_checkpoint_diagnostics_are_request_local_and_sanitized(self):
+        for disk, lock, expected in ((False, False, "unconfigured"), (True, False, "ready"), (True, True, "locked")):
+            with self.subTest(disk=disk, lock=lock):
+                self.start_native(disk=disk, lock_busy=lock, diagnostics=True)
+                for cache in (True, False):
+                    code, doc = self.call("/v1/chat/completions", {"messages": [{"role": "user", "content": "SENSITIVE_TEST_TEXT"}], "max_tokens": 25, "cache_prompt": cache})
+                    self.assertEqual(code, 200, doc)
+                self.stop()
+                self.assertEqual(self.out.count("[strata] checkpoint reuse:"), 2, self.out)
+                self.assertEqual(self.out.count("[strata] checkpoint save:"), 2, self.out)
+                self.assertIn(f"disk_store={expected}", self.out)
+                self.assertIn("policy=cache_prompt_off", self.out)
+                self.assertNotIn("MOCK_SECRET", self.out)
+                self.assertNotIn("source=locked", self.out)
+                self.assertNotIn("SENSITIVE_TEST_TEXT", self.out)
+        self.start_native(native="old")
+        code, doc = self.call("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 25})
+        self.assertEqual(code, 200, doc)
+        self.stop()
+        self.assertIn("checkpoint diagnostics unavailable", self.out)
+        self.assertNotIn("[strata] checkpoint reuse:", self.out)
 
     def test_native_sampling_and_cache_flags_on_both_launchers(self):
         for exe, disk, native in (("strata", False, "1"), ("strata-hy4", False, "1"),
@@ -417,6 +439,51 @@ class Hy4Serve(unittest.TestCase):
                 self.assertEqual(Path(bytes.fromhex(fields[-2].removeprefix("image_bundle_hex=")).decode()).parent,
                                  directory / "hy4-flash-pictures")
                 self.assertEqual(list((directory / "hy4-flash-pictures").glob("*.dsi")), [])
+
+    def test_native_vision_checkpoint_marks_after_expansion(self):
+        from PIL import Image
+        encoded=io.BytesIO()
+        Image.new("RGB",(96,64),"white").save(encoded,"PNG")
+        image={"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(encoded.getvalue()).decode()}}
+        msgs=[{"role":"system","content":"Stable instructions"},
+              {"role":"user","content":[{"type":"text","text":"Describe this"},image]},
+              {"role":"assistant","content":"A white image."},
+              {"role":"user","content":"Continue"}]
+        for exe in ("strata","strata-hy4"):
+            with self.subTest(exe=exe):
+                directory=self.start_native(exe=exe,disk=True,vision=True,vision_checkpoint=True,diagnostics=True)
+                def call(messages,**options):
+                    status,data=self.call("/v1/chat/completions",{"messages":messages,"max_tokens":20,**options})
+                    self.assertEqual(status,200,data)
+                    fields=self.gens()[-1].split()
+                    self.assertEqual(fields[0],"GENI")
+                    self.assertTrue(fields[-2].startswith("image_bundle_hex="))
+                    ids=list(map(int,fields[-1].split(",")))
+                    hck=next((x[4:] for x in fields[2:-2] if x.startswith("hck=")),None)
+                    self.assertEqual(list((directory/"hy4-flash-pictures").glob("*.dsi")),[])
+                    return hck,ids
+                mk,ids=call(msgs);ds=list(map(int,mk.split(",")))
+                self.assertEqual(ds[0],len(ids)-1)
+                self.assertGreaterEqual(len(ds),3)
+                # L is after the first actual expanded image and assistant.
+                last_image=max(i for i,t in enumerate(ids) if t==self.pad_id)
+                self.assertGreater(ds[1],last_image)
+                edited=[*msgs[:-1],{"role":"user","content":"Replace latest user message"}]
+                mk2,ids2=call(edited);ds2=list(map(int,mk2.split(",")))
+                self.assertEqual(ds[1:],ds2[1:])
+                self.assertEqual(ids[:ds[1]],ids2[:ds[1]])
+                self.assertEqual(call(msgs,strata_checkpoint=False)[0],"read")
+                self.assertIsNone(call(msgs,cache_prompt=False)[0])
+                self.stop()
+                self.assertEqual(self.out.count("[strata] checkpoint reuse:"),4,self.out)
+                self.assertEqual(self.out.count("[strata] checkpoint save:"),4,self.out)
+                self.assertIn(f"prompt={len(ids)} ",self.out)
+                self.assertIn(f"recalc_planned={len(ids)} ",self.out)
+                self.assertIn(f"image_rows={ids.count(self.pad_id)} ",self.out)
+                self.assertIn("image_count=1 ",self.out)
+                self.assertIn("projection=projection_prepared",self.out)
+                self.assertNotIn("image_bundle_hex=",self.out)
+                self.assertNotIn("MOCK_SECRET",self.out)
 
     def test_a_tool_call_in_hy4s_spelling(self):
         call = ("<tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource>"

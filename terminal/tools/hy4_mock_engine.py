@@ -92,6 +92,10 @@ def main(argv=None) -> int:
             f"hy4_control_vector_layers={opts.get('--cvec-layers', '1:41')} hy4_control_vector_scale={scale}")
     if "--hy4-checkpoint-dir" in opts and caps.get("checkpoint") == "1":
         say("INFO hy4_checkpoints=1")
+        if native and caps.get("vision") == "1" and caps.get("vision_checkpoint") == "1":
+            say("INFO hy4_vision_checkpoints=1")
+    if native and caps.get("diagnostics") == "1":
+        say("INFO hy4_checkpoint_diagnostics=1")
     say(f"READY {ctx} stop")
     stop = threading.Event()
     lines: list[str] = []
@@ -136,17 +140,20 @@ def main(argv=None) -> int:
             keys = dict(pairs)
             if native and len(keys) != len(pairs):
                 raise ValueError("duplicate key")
+            picture_count=0;picture_rows=0
             if geni:
                 path = (bytes.fromhex(parts[-2].removeprefix("image_bundle_hex=")).decode("utf-8")
                         if caps.get("native") == "1" else parts[-2])
                 image = Path(path).read_bytes()
-                if image[:4] != b"DSI1" or "hck" in keys:
+                if image[:4] != b"DSI1" or ("hck" in keys and caps.get("vision_checkpoint") != "1"):
                     raise ValueError("invalid native image frame")
                 count = struct.unpack_from("<i", image, 4)[0]
+                picture_count=count
                 offset = 8
                 for _ in range(count):
                     start, w, h = struct.unpack_from("<qii", image, offset)
                     span = (h // 32) * (w // 32 + 1)
+                    picture_rows+=span
                     if ids[start:start + span] != [IMAGE_PAD_ID] * span:
                         raise ValueError("missing image placeholder span")
                     offset += 16 + 3 * w * h
@@ -185,6 +192,13 @@ def main(argv=None) -> int:
         script = scripts[min(n_req, len(scripts) - 1)] if scripts else [ord("o"), ord("k"), END_IDS[0]]
         n_req += 1
         t0 = time.monotonic()
+        if native and caps.get("diagnostics") == "1":
+            policy = "cache_prompt_off" if keys.get("cache_prompt") == "0" else "enabled"
+            store = "ready" if caps.get("checkpoint") == "1" else "locked" if "--hy4-checkpoint-dir" in opts else "unconfigured"
+            say(f"CKDIAG request={n_req} prompt={ptok} group=4 source=locked reused={ptok+1} recalc_planned=-1 MALFORMED")
+            projection = (f" image=not_reached image_common=0 image_count={picture_count} image_rows={picture_rows} projection=projection_prepared projection_encoded={picture_count} vision_prepare_ms=0.200" if geni else "")
+            say(f"CKDIAG request={n_req} prompt={ptok} group=4 policy={policy} source=none reused=0 recalc_planned={ptok} restore_ms=0.100 disk_store={store}{projection} hidden=MOCK_SECRET")
+            say(f"CKDIAG request={n_req} prompt={ptok} source=none reused=0 recalc_planned={ptok}")
         say(f"PP {ptok} {ptok} {(time.monotonic() - t0) * 1000:.0f} 1000.0")
         prompt_ms = (time.monotonic() - t0) * 1000
         t1 = time.monotonic()
@@ -206,6 +220,9 @@ def main(argv=None) -> int:
             finish = "stop" if made < max_new else "length"
         if stop.is_set() and finish != "stop":
             finish = "cancel"
+        if native and caps.get("diagnostics") == "1":
+            say(f"CKSAVE request={n_req} recalc_done={ptok+1} prefill_ms=0.100 marks=none disk_store={store}")
+            say(f"CKSAVE request={n_req} recalc_done={ptok} prefill_ms=0.100 prefill_complete=1 marks=none disk_store={store}")
         say(f"DONE {made} {ptok} {prompt_ms:.1f} {(time.monotonic() - t1) * 1000:.1f} {finish}")
 
 

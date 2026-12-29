@@ -133,6 +133,13 @@ __global__ void add_newlines(const float* cells, const float* newline, float* ro
         rows[row * output + j] = src[j];
 }
 
+__global__ void embed_image_rows(float* state,const float* rows) {
+    const int token=blockIdx.x;
+    for(int j=threadIdx.x;j<output;j+=blockDim.x) {
+        const float v=rows[size_t(token)*output+j];
+        for(int hc=0;hc<4;++hc) state[(size_t(token)*4+hc)*output+j]=v;
+    }
+}
 __global__ void embed_rows(float* state, const float* rows, const int* indices) {
     int token = blockIdx.x, row = indices[token];
     if (row < 0)

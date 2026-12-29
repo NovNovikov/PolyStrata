@@ -355,5 +355,19 @@ class Kind(unittest.TestCase):
             Path(req_b[0]).unlink(missing_ok=True)
 
 
+class CacheDiagnosticProtocol(unittest.TestCase):
+    def test_strict_metadata_and_conservation(self):
+        d = "CKDIAG request=1 prompt=42 reused=4 recalc_planned=38 source=ram"
+        self.assertIsNotNone(hy4_kind.cache_diagnostic(d + " hidden=PRIVATE"))
+        for bad in (d + " request=2", d.replace("source=ram", "source=locked"),
+                    d.replace("reused=4", "reused=90"), d.replace("recalc_planned=38", "recalc_planned=-9"),
+                    d.replace("source=ram", "source=none"), d + " marks=8:ready",
+                    "CKDIAG request=1 prompt=42 reused=0 recalc_planned=42 source=live"):
+            self.assertIsNone(hy4_kind.cache_diagnostic(bad), bad)
+        for marks in ("8", "8:locked", "8:saved,8:existing", "0:saved", "8:path/key"):
+            self.assertIsNone(hy4_kind.cache_diagnostic("CKSAVE request=1 recalc_done=38 marks="+marks))
+        self.assertIsNotNone(hy4_kind.cache_diagnostic("CKSAVE request=1 recalc_done=38 marks=8:saved,16:swa_gap"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -65,6 +65,7 @@ def _read_capabilities(exe: str) -> set[str]:
                 ("window_borrow", b"prefill borrow: verify window drain failed"),
                 ("device_residual", b"STRATA_HY4_FLASH_PREFILL_LM_R"),
                 ("resident_full_ram", b"HY4_FLASH_RESIDENT storage=full-ram"),
+                ("vision_live_auto", b"HY4_FLASH_VISION pictures="),
                 ("draft", b"HY4_FLASH_MTP_GRAPH captured"),
                 ("conditional", b"window conditional body capture failed"),
                 ("vision", b"hy4-flash requires a hy_v4_flash mmproj GGUF"),
@@ -441,7 +442,7 @@ def resolve_vision_mode(s, card: dict | None) -> str:
     with explicit `--vision-mode cpu|gpu` (or `--vision cpu|gpu`) override."""
     from strata_control import hy4_gguf
     explicit = s.extra.get("--vision-mode")
-    if isinstance(explicit, str) and explicit.lower() in ("cpu", "gpu"):
+    if isinstance(explicit, str) and explicit.lower() in ("cpu", "gpu", "auto"):
         return explicit.lower()
     if s.vision in ("cpu", "gpu"):
         return s.vision
@@ -565,6 +566,9 @@ def defaults(s, computer, src: Path | None = None):
         _metal_defaults(s, src)
         return
     vmode = resolve_vision_mode(s, card)
+    if pictures and card.get("vendor") == "nvidia" and s.vision == "on" and "--vision-mode" not in s.extra:
+        if exe and "vision_live_auto" in runtime_capabilities(str(exe)):
+            vmode = "auto"
     if pictures and "--vision-mode" not in s.extra:
         s.extra["--vision-mode"] = vmode
     vis_vram = 2.0 if (pictures and vmode == "gpu") else 0.0
@@ -1239,7 +1243,7 @@ def speed_health(cfg: dict, telemetry: dict | None = None, *,
     # 5. Vision placement
     if "--vision-shard" in args or "--vision" in args:
         vmode = str(tel.get("vision_mode") or _flag_value(args, "--vision-mode") or cfg.get("vision_mode") or "cpu").lower()
-        parts.append("Vision: CPU (0 VRAM)" if vmode == "cpu" else "Vision: GPU")
+        parts.append("Vision: CPU (0 VRAM)" if vmode == "cpu" else "Vision: auto (live VRAM)" if vmode=="auto" else "Vision: GPU")
 
     # 6. Other-app VRAM pressure warning
     other_gib = tel.get("other_apps_vram_gib")
@@ -1297,7 +1301,7 @@ def config(s, src: Path) -> dict:
     pictures_on = s.vision in ("on", "gpu", "cpu")
     vision_args = ["--vision-shard", str(vision_shard(s))] if pictures_on else []
     vmode = s.extra.get("--vision-mode") or (s.vision if s.vision in ("cpu", "gpu") else None)
-    if pictures_on and vmode in ("cpu", "gpu"):
+    if pictures_on and vmode in ("cpu", "gpu", "auto"):
         vision_args += ["--vision-mode", vmode]
     draft_kind = "dfly2.1" if s.drafting == "dfly2.1" else "dfly"
     backend = "cuda"
@@ -1340,6 +1344,6 @@ def config(s, src: Path) -> dict:
             "env": {**env, "HY4_FLASH_DIRECT_CONTEXT": str(s.context or DEFAULT_CONTEXT),
                     "STRATA_HY4_FLASH_KV": KV_FORMATS[s.kv or "fp16"]},
             "kv": s.kv or "fp16",
-            **({"vision_mode": vmode} if pictures_on and vmode in ("cpu", "gpu") else {}),
+            **({"vision_mode": vmode} if pictures_on and vmode in ("cpu", "gpu", "auto") else {}),
             "gpu": s.gpus or [0], "parallel": parallel, "mtp": mtp, "mtp_resident_bytes": draft_bytes,
             "drafting": draft_kind if s.dfly_model else "mtp" if mtp else "off", "split_engine": "off"}

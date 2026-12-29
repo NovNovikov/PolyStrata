@@ -3549,6 +3549,32 @@ class StrataEngine:
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         native_hy4 = hy4_kind.native(self)
+        diagnostic_capable = native_hy4 and self.info.get("hy4_checkpoint_diagnostics") == 1
+        seen_cache_diag = set()
+        diagnostic_request = None
+        diagnostic_remaining = None
+        def log_cache_diag(line):
+            nonlocal diagnostic_request, diagnostic_remaining
+            if not diagnostic_capable:
+                return
+            parsed = hy4_kind.cache_diagnostic(line)
+            if parsed is None:
+                return
+            kind, fields = parsed
+            if kind in seen_cache_diag or (kind == "CKSAVE" and diagnostic_request != fields["request"]):
+                return
+            if kind == "CKDIAG":
+                diagnostic_request = fields["request"]
+                diagnostic_remaining = int(fields["recalc_planned"])
+            elif (int(fields["recalc_done"]) > diagnostic_remaining
+                    or (fields.get("prefill_complete") == "1" and int(fields["recalc_done"]) != diagnostic_remaining)):
+                return
+            seen_cache_diag.add(kind)
+            phase = "reuse" if kind == "CKDIAG" else "save"
+            print(f"[strata] checkpoint {phase}: " + " ".join(f"{k}={v}" for k, v in fields.items()), flush=True)
+        if native_hy4 and not diagnostic_capable and getattr(self, "_old_cache_diag_proc", None) is not proc0:
+            self._old_cache_diag_proc = proc0
+            print("[strata] checkpoint diagnostics unavailable in this Hy4 worker (update the engine)", flush=True)
         if native_hy4:
             keys = hy4_kind.native_keys(self, sampling or {})
             head = (f"GENI {int(max_new)}{keys} {hy4_kind.native_vision_arg(self, embeddings)}" if embeddings
@@ -3573,9 +3599,18 @@ class StrataEngine:
         if (not native_hy4 and hy4_kind.semantic_capable(self) and (sampling or {}).get("cache_prompt") is False
                 and (sampling or {}).get("_hy4_flash_raw") is None):
             head+=" cache_prompt=0"
-        if (hy4_plan is not None and hy4_plan[0] is ids and not prefill_only and not embeddings
-                and not pictures and hy4_kind.semantic_capable(self) and (sampling or {}).get("cache_prompt") is not False):
-            head+=" hck="+(",".join(map(str,hy4_plan[1])) if hy4_plan[1] else "read")
+        hy4_picture_plan = bool(embeddings and hy4_plan is not None and len(hy4_plan) == 3
+                                and hy4_plan[2] == embeddings and hy4_kind.semantic_vision_capable(self))
+        if (hy4_plan is not None and hy4_plan[0] is ids and not prefill_only
+                and ((not embeddings and not pictures and len(hy4_plan) == 2) or hy4_picture_plan)
+                and hy4_kind.semantic_capable(self) and (sampling or {}).get("cache_prompt") is not False):
+            option=" hck="+(",".join(map(str,hy4_plan[1])) if hy4_plan[1] else "read")
+            if hy4_picture_plan:
+                # The native GENI bundle argument must stay immediately before IDs.
+                prefix,bundle=head.rsplit(" ",1)
+                head=prefix+option+" "+bundle
+            else:
+                head+=option
             cancel._hy4_checkpoint_plan=None
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
@@ -3670,6 +3705,8 @@ class StrataEngine:
                     if cancel.is_set():
                         return
                     yield None                            # disk transfer is alive; no fake tokens or progress
+                elif line.startswith(("CKDIAG ", "CKSAVE ")):
+                    log_cache_diag(line)
                 elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
                     try:
                         read_to = self.reused = int(line.split()[1])
@@ -3721,6 +3758,8 @@ class StrataEngine:
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
                         break
+                    if line.startswith(("CKDIAG ", "CKSAVE ")):
+                        log_cache_diag(line)
                     if line.startswith("STAT "):
                         self.stat = (nemochonk_kind if getattr(self, "nemochonk_engine", False) else ling32_kind).parse_stat(line)
                     if line.startswith("DONE"):
@@ -7391,6 +7430,7 @@ class Service:
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
+        hy4_vision_marks = None
         extra_img_tokens = 0
         if images and ((self.hy4 and getattr(self.engine, "hy4_engine", False)
                         and not isinstance(self.vision, Hy4FlashPictures) and not hy4_kind.native(self.engine)) or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or (getattr(self, "muse", False) and not isinstance(self.vision, MuseVision))):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / Muse Glimmer: in-process engine reads pictures directly (INFO images=1)
@@ -7461,6 +7501,14 @@ class Service:
             if isinstance(self.vision, (Hy4FlashPictures, ds_pictures.DsPictures)):
                 options = ({"image_token": (getattr(self.engine, "info", None) or {}).get("hy4_image_token")}
                            if isinstance(self.vision, Hy4FlashPictures) else {})
+                if (isinstance(self.vision, Hy4FlashPictures) and cancel is not None
+                        and hy4_kind.semantic_vision_capable(self.engine)
+                        and (req or {}).get("cache_prompt") is not False):
+                    # Derive L/S/F from the unexpanded template sequence, then
+                    # map them through the exact normalized image spans.
+                    hy4_vision_marks = list(() if (req or {}).get("strata_checkpoint") is False else
+                                            muse_kind.semantic_marks(self,messages,tools,kwargs,ids))
+                    options["semantic_depths"] = hy4_vision_marks
                 ids, self.embeddings.path = self.vision.build(
                     ids, [Vision.load(src) if isinstance(src, str) else src for src in images], **options)
                 if isinstance(self.vision, Hy4FlashPictures):
@@ -7598,7 +7646,11 @@ class Service:
                 req["strata_prefix"] = {"tokens": n} if n > 0 else {}
         if cancel is not None and (hy4_kind.native(self.engine) or getattr(self, "hy4", False) or self.model_arch=="hy4-flash"):
             cancel._hy4_checkpoint_plan = None
-            if (not gguf_images and not had_images and not getattr(self.embeddings,"hy4",None)
+            if hy4_vision_marks is not None:
+                # Exact request-local tuple: only this prepared ID object and
+                # its actual normalized GENI bundle may carry the marks.
+                cancel._hy4_checkpoint_plan=(ids,tuple(hy4_vision_marks),self.embeddings.path)
+            elif (not gguf_images and not had_images and not getattr(self.embeddings,"hy4",None)
                     and len(ids)>1 and hy4_kind.semantic_capable(self.engine)
                     and (req or {}).get("cache_prompt") is not False):
                 marks=(() if (req or {}).get("strata_checkpoint") is False else

@@ -56,7 +56,7 @@ class Hy4FlashPictures:
             data = Vision.load(source)
         self.prepare(data)
 
-    def build(self, ids: list[int], pictures: list[bytes], *, image_token=None) -> tuple[list[int], str]:
+    def build(self, ids: list[int], pictures: list[bytes], *, image_token=None, semantic_depths=None) -> tuple[list[int], str]:
         """The prompt ids with each placeholder expanded to its picture's span, and the path of the DSI1 file for the GENI line.
         `pictures`: the bytes of every image of the request, in prompt order."""
         image_token = self.image_token if image_token is None else int(image_token)
@@ -73,6 +73,14 @@ class Hy4FlashPictures:
             out += [image_token] * self.span(w, h)
             last = pos + 1
         out += ids[last:]
+        if semantic_depths is not None:
+            # The template emits one image marker; each semantic depth is
+            # translated after all normalized image geometries are known.
+            # A depth immediately before a marker does not consume any rows.
+            semantic_depths[:] = [
+                d + sum(self.span(w, h) - 1 for pos, (_, w, h, _) in zip(marks, entries) if pos < d)
+                for d in semantic_depths
+            ]
         self.dir.mkdir(parents=True, exist_ok=True)
         fd, path = tempfile.mkstemp(prefix="strata-hy4-pics-", suffix=".dsi", dir=str(self.dir))
         try:

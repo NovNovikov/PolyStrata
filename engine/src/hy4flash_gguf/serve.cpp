@@ -3,6 +3,8 @@
 #include "strata/hy4flash_gguf/serve_protocol.hpp"
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/prefill_checkpoint.hpp"
+#include "strata/hy4flash_gguf/own.hpp"
+#include "own/device.hpp"
 #if defined(STRATA_HY4_FLASH_GPU_SAMPLER)
 #include "strata/hy4flash_gguf/gpu_sampler.hpp"
 #endif
@@ -140,7 +142,15 @@ int serve_loop(const ServeState& s) {
     }
     ConversationCache conversations(s.conversation_cache_mib, s.conversation_cache_slots);
     DiskCheckpoints disk(s);
-    if (disk.enabled()) std::printf("INFO hy4_checkpoints=1\n");
+#ifdef STRATA_HY4_FLASH_VISION
+    VisionCache vision_cache;
+#endif
+    if (disk.enabled()) {
+        std::printf("INFO hy4_checkpoints=1\n");
+        if(!s.vision_shard.empty()&&!s.vision_identity.empty()&&!s.mtp)
+            std::printf("INFO hy4_vision_checkpoints=1\n");
+    }
+    std::printf("INFO hy4_checkpoint_diagnostics=1\n");
     if (s.conversation_cache_mib > 0 && s.conversation_cache_slots > 0)
         std::printf("INFO conversation_cache_mib=%d conversation_cache_slots=%d\n",
                     s.conversation_cache_mib, s.conversation_cache_slots);
@@ -161,11 +171,13 @@ int serve_loop(const ServeState& s) {
     std::string line;
     // Reuse only the cache prefix that matches the next request.
     std::vector<std::int32_t> cached;
+    ImageSpans cached_images;
     // Disable prefix reuse when measuring full prefill.
     const bool no_reuse = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_NO_REUSE");
         return v != nullptr && *v == '1';
     }();
+    uint64_t cache_request=0;
     while (in->next(line)) {
         if (line.empty()) continue;
         if (line == "QUIT") return 0;
@@ -203,66 +215,154 @@ int serve_loop(const ServeState& s) {
             continue;
         }
 
-        std::unique_ptr<VisionPrompt> picture;
-        if (picture_request) {
-            if (s.vision_shard.empty()) {
-                std::printf("ERR hy4-flash vision is disabled\n");
-                std::fflush(stdout);
-                continue;
-            }
-#ifdef STRATA_HY4_FLASH_VISION
-            picture = encode_pictures(s.vision_shard, picture_path, ids, err, s.vision_mode);
-            if (!picture) {
-                std::printf("ERR image: %s\n", err.c_str());
-                std::fflush(stdout);
-                continue;
-            }
-#endif
-            // Token IDs alone cannot distinguish two pictures of the same size.
-            reuse_prompt = false;
-            keep_turn = false;
-        }
-        // The drafter only has sequential text positions. Use target-only decode for
-        // pictures, including subsequent generated tokens with the image position offset.
-        Mtp* const request_mtp = picture ? nullptr : s.mtp;
-
-        use_disk=use_disk && disk.enabled() && reuse_prompt && !picture_request && !no_reuse;
-        if (picture_request && disk.enabled())
-            std::fprintf(stderr,"HY4_CHECKPOINT image request: disk disabled (no canonical Hy4 image rows)\n");
-        const int group=std::max(1,s.g->idx_kpool);
-        std::vector<int> priority;
-        if (use_disk && keep_turn) for (int n : marks) {
-            if (n >= int(ids.size())) { priority.clear(); use_disk=false; break; }
-            n -= n % group;
-            if (n>0 && std::find(priority.begin(),priority.end(),n)==priority.end()) priority.push_back(n);
-        }
-        bool quit = false;
-        bool stop_requested = false;
-        auto control = [&] {
+        bool quit=false,stop_requested=false;
+        auto control=[&] {
             std::string ctl;
-            while (in->poll_control(ctl)) {
-                stop_requested = true;
-                if (ctl == "QUIT") quit = true;
-            }
+            while(in->poll_control(ctl)){stop_requested=true;if(ctl=="QUIT")quit=true;}
             return stop_requested;
         };
-        auto poll=[&]{ return !control(); };
+        auto poll=[&]{return !control();};
+        CacheDiagnostics diag;
+        diag.request=++cache_request;diag.prompt=int(ids.size());diag.requested_marks=marks.size();
+        diag.keep_turn=keep_turn;diag.group=std::max(1,s.g->idx_key_dim>0?s.g->idx_kpool:1);
+        const bool requested_reuse=reuse_prompt;
+        diag.reuse_policy=no_reuse?"global_off":!reuse_prompt?"cache_prompt_off":"enabled";
+        diag.image_status=picture_request?"not_measured":"not_applicable";
+        diag.projection_status=picture_request?"not_attempted":"not_applicable";
+        diag.ram_files=int(conversations.parked_count());diag.ram_bytes=conversations.used_bytes();
+        diag.ram_evictions=conversations.evictions();
+        disk.describe(diag);
+        auto log_reuse=[&](size_t depth,double elapsed) {
+            diag.reused=int(depth);diag.restore_ms=elapsed;
+            const auto msg=diag.restore_line();
+            std::fprintf(stderr,"HY4_CACHE_REUSE %s\n",msg.c_str());
+            std::printf("CKDIAG %s\n",msg.c_str());std::fflush(stdout);
+        };
+        auto log_save=[&] {
+            disk.describe(diag);
+            const auto msg=diag.save_line();
+            std::fprintf(stderr,"HY4_CACHE_SAVE %s\n",msg.c_str());
+            std::printf("CKSAVE %s\n",msg.c_str());std::fflush(stdout);
+        };
+        disk.set_picture(nullptr);
+        std::unique_ptr<VisionPrompt> picture;
+        const auto vision_start=std::chrono::steady_clock::now();
+        auto projection_error=[&](const char* reason) {
+            diag.projection_status=reason;diag.vision_prepare_ms=ms_since(vision_start);
+            diag.disk_plan="projection_not_prepared";diag.disk_status="disabled";
+            log_reuse(0,0);
+        };
+        struct PictureScope {DiskCheckpoints& disk;~PictureScope(){disk.set_picture(nullptr);}} picture_scope{disk};
+        if(picture_request) {
+            if(s.vision_shard.empty()) {
+                projection_error("projection_unavailable");
+                std::printf("ERR hy4-flash vision is disabled\n");std::fflush(stdout);continue;
+            }
+#ifdef STRATA_HY4_FLASH_VISION
+            // MTP's hidden/draft rows have never been defined for vision.
+            // Keep its target-only requests isolated from paired text RAM.
+            if(s.mtp){reuse_prompt=false;keep_turn=false;use_disk=false;diag.reuse_policy=no_reuse?"global_off":!requested_reuse?"cache_prompt_off":"image_disabled";diag.keep_turn=false;}
+            const auto projector_unchanged=[&] {
+                try{return checkpoint_models_fingerprint("","",s.vision_shard)==s.vision_identity;}
+                catch(...){return false;}
+            };
+            if(!projector_unchanged()) {
+                projection_error("projector_changed");
+                std::printf("ERR vision projector changed; restart the worker\n");std::fflush(stdout);return 3;
+            }
+            const bool projection_reuse=reuse_prompt&&!no_reuse;
+            auto* store=(projection_reuse&&use_disk)?disk.projection_store():nullptr;
+            std::unique_ptr<VisionCache> isolated;
+            if(!projection_reuse)isolated=std::make_unique<VisionCache>();
+            auto& cache=isolated?*isolated:vision_cache;
+            picture=cache.prepare(s.vision_shard,picture_path,ids,
+                std::to_string(s.checkpoint_identity.size())+":"+s.checkpoint_identity+s.vision_identity,err,s.vision_mode,s.fo->vram_headroom_bytes,
+                store?disk.projection_directory():std::string{},store?uint64_t(s.checkpoint_mib)<<20:0,
+                store?size_t(s.checkpoint_count):0,store,poll,projection_reuse);
+            if(!projector_unchanged()) {
+                projection_error("projector_changed");
+                std::printf("ERR vision projector changed during projection; restart the worker\n");std::fflush(stdout);return 3;
+            }
+            if(!picture) {
+                if(stop_requested||err=="cancelled") {
+                    projection_error("projection_cancelled");diag.computed=0;log_save();
+                    std::printf("DONE 0 %d 0.0 0.0 cancel 0 0 0\n",int(ids.size()));
+                    std::fflush(stdout);if(quit)return 0;continue;
+                }
+                projection_error("projection_failed");
+                std::printf("ERR image: %s\n",err.c_str());std::fflush(stdout);
+                if(own::device_sync()!=cudaSuccess)return 3;
+                continue;
+            }
+            diag.vision_prepare_ms=ms_since(vision_start);
+            diag.projection_status=projection_reuse?"projection_prepared":"projection_isolated";
+            diag.image_count=int(picture->spans.size());diag.image_rows=0;
+            for(const auto& span:picture->spans)diag.image_rows+=span.end-span.begin;
+            diag.projection_encoded=picture->prepared_encoded;diag.projection_ram_hits=picture->prepared_ram_hits;
+            diag.projection_disk_hits=picture->prepared_disk_hits;diag.projection_retained_spill=picture->prepared_retained_spill;
+            diag.projection_duplicates=picture->prepared_duplicates;
+#else
+            projection_error("projection_unavailable");
+            std::printf("ERR hy4-flash vision unavailable in this build\n");std::fflush(stdout);continue;
+#endif
+        }
+        // The drafter only has sequential text positions. Use target-only decode
+        // for pictures, including generated tokens with the image position offset.
+        Mtp* const request_mtp=picture?nullptr:s.mtp;
+        const ImageSpans no_images;
+        const auto& prompt_images=picture?picture->spans:no_images;
+        disk.set_picture(picture.get());
+        diag.prompt=int(ids.size());diag.keep_turn=keep_turn;
+        diag.disk_plan=no_reuse?"global_off":!reuse_prompt?(s.mtp&&picture&&requested_reuse?"image_disabled":"cache_prompt_off"):
+            !disk.enabled()?"store_unavailable":!use_disk?"not_requested":(!keep_turn||marks.empty())?"restore_only":"enabled";
+        use_disk=use_disk&&disk.enabled()&&reuse_prompt&&!no_reuse;
+        const int group=std::max(1,s.g->idx_kpool);
+        std::vector<int> priority;
+        if(use_disk&&keep_turn)for(int n:marks) {
+            if(n>=int(ids.size())){priority.clear();use_disk=false;diag.disk_plan="invalid_mark";break;}
+            for(;;) {
+                n-=n%group;
+                const int safe=image_boundary(n,prompt_images);
+                if(safe==n)break;
+                n=safe;
+            }
+            if(n>0&&std::find(priority.begin(),priority.end(),n)==priority.end())priority.push_back(n);
+        }
+        diag.set_marks(priority);diag.disk_status=use_disk?"not_attempted":"disabled";
         // ---- CONTINUE FROM THE LONGEST SHARED PREFIX.
         const auto restore_start=std::chrono::steady_clock::now();
         std::size_t reuse = 0;
         const std::vector<std::int32_t> no_stops;
         const auto& stop_tokens = ignore_eos ? no_stops : s.stop_tokens;
         if (!no_reuse && reuse_prompt) {
+            bool disk_entered=false;
             try {
-                reuse = conversations.resume(s, hidden.p, cached, ids, keep_turn);
-                if (use_disk) reuse=disk.restore(s,ids,int(reuse),poll);
+                reuse=conversations.resume(s,hidden.p,cached,ids,keep_turn,cached_images,prompt_images,&diag);
+                if (use_disk) {
+                    disk_entered=true;
+                    reuse=disk.restore(s,ids,int(reuse),poll,&diag);
+                }
             } catch (const std::exception& e) {
+                diag.restore_error=disk_entered?"disk_transfer_failure":"live_ram_transfer_failure";
+                diag.source="none";log_reuse(0,ms_since(restore_start));
                 // A CUDA copy may have replaced part of the active image.
                 std::fprintf(stderr, "hy4-flash conversation transfer failed: %s\n", e.what());
                 return 2;
             }
         }
-        if(use_disk) std::fprintf(stderr,"HY4_CHECKPOINT restore_ms=%.3f reused=%zu\n",ms_since(restore_start),reuse);
+        const double restore_ms=ms_since(restore_start);
+        if(use_disk && !stop_requested && picture) {
+            const auto plan_start=std::chrono::steady_clock::now();
+            try {disk.prepare_vision(s,ids,priority,poll,&diag);}
+            catch(const std::exception& e) {
+                diag.restore_error="vision_plan_failure";log_reuse(reuse,restore_ms);
+                std::fprintf(stderr,"hy4-flash conversation transfer failed: %s\n",e.what());return 2;
+            }
+            diag.vision_plan_ms=ms_since(plan_start);
+        }
+        if(use_disk) std::fprintf(stderr,"HY4_CHECKPOINT restore_ms=%.3f reused=%zu\n",restore_ms,reuse);
+        log_reuse(reuse,restore_ms);
+        diag.computed=0;
         s.cache->len = (int) reuse;
         if (s.cache->elastic) kv_cache_shrink(*s.cache, (int) std::max<std::size_t>(256, reuse));
         if (reuse > 0) {
@@ -290,10 +390,10 @@ int serve_loop(const ServeState& s) {
         Cost prompt_cost,decode_cost;
         PrefillCheckpointCapture capture;
         auto boundary = [&](int done,int end) {
-            return use_disk ? disk.plan_prefill(s,ids,done,end,priority,capture) : end;
+            return use_disk ? disk.plan_prefill(s,ids,done,end,priority,capture,&diag) : end;
         };
         auto save_mark = [&](int n) {
-            if (use_disk) disk.save_prefill(s,ids,n,priority,capture,poll);
+            if (use_disk) disk.save_prefill(s,ids,n,priority,capture,poll,&diag);
             capture.clear();
         };
         auto catchup = [&](const std::vector<int32_t>& input, int base) {
@@ -335,6 +435,7 @@ int serve_loop(const ServeState& s) {
                 }
                 throw std::runtime_error(err);
             }
+            if(produced==0)diag.computed=std::clamp(s.cache->len-int(reuse),0,int(ids.size())-int(reuse));
             if(offload_stats){
                 auto& cost=produced?decode_cost:prompt_cost;const auto& after=s.fo->dense->offload;
                 cost.rows+=input.size();++cost.passes;cost.wall_ms+=ms_since(cost_start);
@@ -348,7 +449,7 @@ int serve_loop(const ServeState& s) {
             return true;
         };
         if (use_disk && reuse>0 && !stop_requested) {
-            try { disk.save_available(s,ids,int(reuse),priority,poll); } catch (const std::exception& e) {
+            try { disk.save_available(s,ids,int(reuse),priority,poll,&diag); } catch (const std::exception& e) {
                 std::fprintf(stderr,"HY4_CHECKPOINT save failed: %s\n",e.what()); return 2;
             }
         }
@@ -378,7 +479,7 @@ int serve_loop(const ServeState& s) {
                 return sampler.pick(row, s.vocab, h);
             };
             req.emit = [&](std::int32_t id, const float*) {
-                if (produced == 0) prompt_ms = ms_since(t_prompt);
+                if (produced == 0) {prompt_ms = ms_since(t_prompt);diag.first_output_ms=prompt_ms;}
                 std::printf("T %d\n", (int) id);
                 std::fflush(stdout);
                 ++produced;
@@ -388,7 +489,10 @@ int serve_loop(const ServeState& s) {
             req.should_stop = control;
             req.prompt_chunk_end=boundary;
             req.prompt_capture=use_disk ? &capture : nullptr;
-            req.on_prompt_tail=save_mark;
+            req.on_prompt_tail=[&](int n) {
+                save_mark(n);
+                diag.finish_prefill(ms_since(t_prompt),n==int(ids.size()));
+            };
             req.on_prompt_chunk = [&](int done, int total) {
                 save_mark(done);
                 const double elapsed_ms = ms_since(t_prompt);
@@ -411,6 +515,7 @@ int serve_loop(const ServeState& s) {
                 derr = std::string("dfly: ") + e.what() + (clean ? " (the target was reset)" : "; the reset failed too (" + e2 + ")");
                 fin = clean ? DflyFinish::error : DflyFinish::restart_worker;
             }
+            diag.computed=int(st.prompt_rows);
             drafts_offered = st.offered;
             drafts_accepted = st.accepted;
             dfly_rounds = st.rounds;
@@ -437,7 +542,7 @@ int serve_loop(const ServeState& s) {
             case DflyFinish::restart_worker:
                 std::printf("ERR %s\n", derr.c_str());
                 std::fflush(stdout);
-                cached.clear();
+                cached.clear();cached_images.clear();
                 if (fin == DflyFinish::restart_worker) return 3;   // the CUDA context cannot be trusted
                 failed = true;
                 break;
@@ -530,6 +635,7 @@ int serve_loop(const ServeState& s) {
                 catchup(step,base);
                 if(produced==0) {
                     save_mark(s.cache->len);
+                    diag.finish_prefill(ms_since(t_prompt),s.cache->len==int(ids.size()));
                     if (control()) { finish="cancel"; break; }
                     prompt_ms=ms_since(t_prompt);
                     static const bool loan_metrics=[] {const char* e=std::getenv("STRATA_HY4_FLASH_PREFILL_BORROW");return e&&std::atoi(e)!=0;}();
@@ -569,6 +675,7 @@ int serve_loop(const ServeState& s) {
                 finish = "nonfinite";   // #879's reason: a window's logits held a NaN or an infinity
                 break;
             }
+            if(produced==0)diag.first_output_ms=ms_since(t_prompt);
             std::printf("T %d\n", (int) id);
             std::fflush(stdout);
             ++produced;
@@ -595,7 +702,7 @@ int serve_loop(const ServeState& s) {
         }
         } catch(const std::exception& e) {
             std::printf("ERR %s\n",e.what());std::fflush(stdout);
-            cached.clear();failed=true;
+            cached.clear();cached_images.clear();failed=true;
             if(forward_requires_restart(*s.fo->dense))return 3;
         }
         if(forward_requires_restart(*s.fo->dense)){
@@ -604,6 +711,11 @@ int serve_loop(const ServeState& s) {
         if (failed) { if(quit)return 0; continue; }
 
         const double total_ms = ms_since(t_prompt);
+        if(!diag.prefill_complete)diag.finish_prefill(total_ms,false);
+        if(picture&&use_disk&&diag.projection_approved_marks>0&&std::strcmp(finish,"cancel")==0&&std::string_view(diag.vision_commit_status)=="not_attempted") {
+            diag.vision_commit_status="cancelled_before_commit";diag.close_pending("cancelled_before_commit");
+        }
+        log_save();
         // The common server reads accepted/offered/reused from the same DONE
         // fields for every model. Speculative tokens are emitted only after verification.
         std::printf("DONE %d %d %.1f %.1f %s %ld %ld %zu\n", produced, (int) ids.size(), prompt_ms,
@@ -638,12 +750,15 @@ int serve_loop(const ServeState& s) {
         // What the cache holds now: this prompt and everything generated from it, at their positions.
         if (std::strcmp(finish, "nonfinite") == 0) {
             conversations.clear();
-            cached.clear();
+            cached.clear();cached_images.clear();
         } else if (keep_turn) {
             history.resize(std::min(history.size(), size_t(s.cache->len)));
-            cached = std::move(history);
+            cached=std::move(history);
+            // A cancellation may have stopped inside an image. Keep the
+            // original span as an identity bound; resume will cap before it.
+            cached_images=prompt_images;
         } else {
-            cached.clear();
+            cached.clear();cached_images.clear();
         }
     }
     return 0;

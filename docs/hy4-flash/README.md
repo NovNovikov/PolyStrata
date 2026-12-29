@@ -161,7 +161,7 @@ For supported single-GPU configurations with a full host copy, the launcher cons
 
 Append `--plan --output json` to your launch command and inspect `plan.hy4_flash_prefill.borrow` and `chunk`. Add `--set STRATA_HY4_FLASH_PREFILL_BORROW=0` to compare the budget with borrowing disabled. In the engine log, `HY4_FLASH_PREFILL_LOAN phase=prefill` and `phase=decode` record the actual loan and return. The `scratch` field is in bytes.
 
-- [Semantic disk checkpoints](SEMANTIC_CHECKPOINTS.md) for text and DFly.
+- [Semantic disk checkpoints](SEMANTIC_CHECKPOINTS.md) for text, native vision and DFly.
 
 ### Resident prefill VRAM admission
 
@@ -233,3 +233,55 @@ for each request (not logits, activations, Engram, or metadata). In full-RAM
 mode eviction D2H must be zero; the layer-major prefill H2D/D2D counters are
 logged separately as before. Measure actual tokens/s on your GPU; eliminating
 eviction D2H does not guarantee a particular speedup.
+
+
+### Native Hy4 image checkpoints
+
+The CUDA native Hy4 engine now reuses exact vision projections and target KV
+for GENI requests. Keep using `--vision-shard mmproj.gguf` and the existing
+`--hy4-checkpoint-dir`, `--hy4-checkpoint-mib`, `--hy4-checkpoint-count` options.
+No extra vision cache flag is needed. The live/parked comparison includes
+ordered fully-consumed image spans, not just the repeated image placeholder ID.
+A changed image, geometry, order, or truncated image can only resume before
+its first incompatible row. The same text-only pre-image prefix remains
+eligible. MTP image requests still bypass paired text KV caching; DFly image
+requests remain target-only. Text-only DFly and MTP are unchanged.
+
+The native DSI1 bundle contains resized RGB pixels and exact geometry. The
+worker binds SHA-256 of those normalized pixels, projector/runtime identity,
+and canonical F32 projection bytes. Unchanged images reuse the exact same
+rows in a bounded 512 MiB active RAM set plus delete-on-close scratch; disk
+LRU and normal appends cannot evict this active set. Duplicate images share
+projection rows. Old reused images do not upload projection rows or read
+spill files during subsequent prefill. Only the image rows in the actually
+recalculated chunk enter VRAM. A changed projector requires worker restart.
+
+The same locked checkpoint directory holds exact image sidecars and P/L/S/F1/F2
+KV marks. Sidecars use at most one quarter of the disk budget; together the
+chosen marks and required projections fit the configured total. A projection
+scan is read-only on disk; sidecar publication belongs to the jointly
+admitted KV plan, not to an arbitrary or cancelled encode. For vision, the
+plan is read-only until the full prompt succeeds. Up to 96 MiB of exact SWA
+mark captures are kept across chunks; completed global KV/indexer rows
+remain append-only. Cancelling before the full-prompt commit preserves the
+previous P and its sidecars even with one snapshot slot. Once that bounded
+disk commit starts, it completes before STOP is reported or an answer token
+is emitted, so cancellation cannot strand an evicted old P with no new P.
+A tight quota
+may retain P/L and drop S/F, rather than claim a hit on different image rows.
+Private active spill is separate, bounded to 1–8 GiB with disk checkpoints
+(or 8 GiB maximum when disk checkpoints are off); it never survives
+the process. Genuine read/geometry/capacity errors produce a clear failure
+or exact cold fallback, never a placeholder-only match.
+
+`--vision-mode auto` selects from actual live free device memory, reserved
+headroom and the image geometry, after the model/drafter are loaded.
+Explicit `cpu` and `gpu` remain supported. CPU and GPU validate the same
+GGUF tensor formats (including Q8_0 matrices and FP16/BF16 vectors); CPU
+reads Q8_0 directly without dequantizing the entire projector to a second
+RAM copy. Non-finite newly encoded or loaded projection rows are rejected.
+The projector is held only
+while missing images are encoded and destroyed before target prefill;
+Auto can switch to CPU on a recoverable CUDA allocation failure. The
+`HY4_FLASH_VISION` log records new encodes, RAM/disk/spill hits, duplicate
+count, actual encoding backend (or `cache`), and live memory estimates.

@@ -37,6 +37,36 @@ int shared_prefix(const std::vector<int32_t>& ids, const std::vector<int32_t>& p
     return int(std::mismatch(ids.begin(), ids.begin() + end, prompt.begin()).first - ids.begin());
 }
 
+// Describe why the raw text/placeholder LCP was clipped without exposing
+// an image's content identity or rereading its payload.
+const char* image_prefix_reason(int common,const ImageSpans& a,const ImageSpans& b) {
+    if(a.empty()&&b.empty())return "not_applicable";
+    bool matched=false;
+    size_t i=0;
+    for(;i<a.size()&&i<b.size();++i) {
+        const int boundary=std::min(a[i].begin,b[i].begin);
+        if(common<=boundary)return matched?"matched":"not_reached";
+        if(a[i]!=b[i])return "diverged";
+        if(common<a[i].end)return "partial";
+        matched=true;
+    }
+    if(i<a.size()&&common>a[i].begin)return "missing";
+    if(i<b.size()&&common>b[i].begin)return "missing";
+    return matched?"matched":"not_reached";
+}
+int image_safe_depth(const SwaCoverage& coverage,int limit,int group,const ImageSpans& images) {
+    for(;;) {
+        const int depth=swa_best_depth(coverage,limit,group);
+        const int safe=image_boundary(depth,images);
+        if(safe==depth)return depth;
+        limit=safe;
+    }
+}
+ImageSpans completed_images(const ImageSpans& images,int depth) {
+    ImageSpans out;
+    for(const auto& image:images){if(image.end>depth)break;out.push_back(image);}
+    return out;
+}
 struct Region {
     void* device;
     size_t bytes_per_group;
@@ -103,13 +133,15 @@ void ConversationCache::clear() {
 }
 
 int ConversationCache::resume(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
-                              const std::vector<int32_t>& prompt, bool keep_turn) {
+                              const std::vector<int32_t>& prompt, bool keep_turn,
+                              const ImageSpans& live_images,const ImageSpans& prompt_images,CacheDiagnostics* d) {
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     IndexerCache* target_idx = (s.fo && s.fo->dense) ? forward_indexer(*s.fo->dense) : nullptr;
     int available = std::min(int(live.size()), s.cache->len);
     if(target_idx)available=std::min(available,target_idx->valid_pos);
     if(s.mtp)available=std::min(available,s.mtp->position());
-    const int common = shared_prefix(live, prompt, available);
+    const int token_common=shared_prefix(live,prompt,int(live.size()));
+    const int common=matching_image_prefix(std::min(token_common,available),live_images,prompt_images);
     const int last = int(prompt.size()) - 1; // replay last prompt token for logits
     const bool has_rings = s.cache->has_rings();
     const bool draft_rings = s.mtp && s.mtp->kv_cache().has_rings();
@@ -120,8 +152,34 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         if(!swa_read_coverage(s.mtp->kv_cache(),available,draft_coverage))throw std::runtime_error("SWA draft tag read failed");
         live_coverage=swa_intersect(live_coverage,draft_coverage);
     }
-    int best=swa_best_depth(live_coverage,std::min(common,last),group);
+    int best=image_safe_depth(live_coverage,std::min(common,last),group,prompt_images);
 
+    const size_t evicted_before=evictions_;
+    if(d) {
+        d->group=group;d->live_tokens=int(live.size());d->live_available=available;d->live_lcp=token_common;
+        d->image_common=matching_image_prefix(token_common,live_images,prompt_images);
+        d->image_status=image_prefix_reason(token_common,live_images,prompt_images);
+        d->live_image_limit=common;
+        const int raw_aligned=std::max(0,std::min(common,last))/group*group;
+        d->live_aligned=image_safe_depth({{1,std::max(0,std::min(common,last))}},std::min(common,last),group,prompt_images);
+        d->live_swa_first=live_coverage.empty()?0:live_coverage.front().first;
+        d->live_swa_last=live_coverage.empty()?0:live_coverage.back().second;
+        d->live_swa_intervals=int(live_coverage.size());
+        d->live_best=best;
+        d->live_status=best>0?(best<d->live_aligned?"swa_limited":"usable"):
+            live.empty()?"no_live":available<=0?"unavailable":token_common<=0?"prefix_mismatch":
+            common<=0?"image_divergence":d->live_aligned==0?(raw_aligned>0?"image_boundary":"alignment_or_last_token"):"swa_gap";
+        d->ram_files=int(entries_.size());d->ram_lcp=0;d->ram_image_common=0;d->ram_best=0;
+        d->park_status="not_needed";
+    }
+    const auto finish=[&](int depth) {
+        if(d){
+            d->ram_bytes=used_;d->ram_evictions=evictions_;d->ram_evicted_now=evictions_-evicted_before;
+            d->reused=depth;
+            if(depth<=0)d->source="none";
+        }
+        return depth;
+    };
     auto finalize_live_rings = [&] {
         const auto truncate=[&](KvCache& kv) {
             if(!kv.has_rings())return;
@@ -136,34 +194,57 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     };
 
     if (!slots_ || !budget_) {
+        if(d){d->ram_status="disabled";d->ram_lcp=d->ram_best=d->ram_image_common=-1;d->park_status="disabled";d->source=best>0?"live":"none";}
         finalize_live_rings();
-        return best;
+        return finish(best);
     }
 
     auto donor = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-        const int n = swa_best_depth(it->coverage, shared_prefix(it->ids, prompt, last),group);
+        const int lcp=shared_prefix(it->ids,prompt,int(it->ids.size()));
+        const int image_common=matching_image_prefix(lcp,it->images,prompt_images);
+        const int limit=matching_image_prefix(std::min(lcp,last),it->images,prompt_images);
+        const int n=image_safe_depth(it->coverage,limit,group,prompt_images);
+        if(d) {
+            d->ram_lcp=std::max(d->ram_lcp,lcp);
+            d->ram_image_common=std::max(d->ram_image_common,image_common);
+            if(n>d->ram_best || d->ram_donor_lcp<0) {
+                d->ram_best=n;d->ram_donor_lcp=lcp;d->ram_donor_image_common=image_common;
+                d->ram_image_status=image_prefix_reason(lcp,it->images,prompt_images);
+                d->ram_swa_first=it->coverage.empty()?0:it->coverage.front().first;
+                d->ram_swa_last=it->coverage.empty()?0:it->coverage.back().second;
+                d->ram_swa_intervals=int(it->coverage.size());
+            }
+        }
         if (n > best) {
             best = n;
             donor = it;
         }
     }
-    int capture = swa_best_depth(live_coverage,available,group);
+    if(d) {
+        d->ram_status=entries_.empty()?"no_parked":d->ram_best>0?"usable":
+            d->ram_lcp==0?"prefix_mismatch":d->ram_image_common==0?"image_divergence":
+            std::min(d->ram_image_common,last)<group?"alignment_or_last_token":"swa_gap";
+        d->source=donor!=entries_.end()?"ram":best>0?"live":"none";
+    }
+    int capture=image_safe_depth(live_coverage,available,group,live_images);
     if (keep_turn && donor == entries_.end() && common >= capture) capture = 0;
     // Skip re-parking when an identical prefix image is already parked.
     if (capture > 0) {
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (int(it->ids.size()) == capture && it->coverage == swa_intersect(live_coverage,{{1,capture}}) &&
-                std::equal(it->ids.begin(), it->ids.end(), live.begin())) {
+                std::equal(it->ids.begin(), it->ids.end(), live.begin()) &&
+                it->images==completed_images(live_images,capture)) {
                 if (it != donor) entries_.splice(entries_.end(), entries_, it);
                 capture = 0;
+                if(d)d->park_status="duplicate";
                 break;
             }
         }
     }
     if (!capture && donor == entries_.end()) {
         finalize_live_rings();
-        return best;
+        return finish(best);
     }
 
     std::vector<Region> regions;
@@ -179,7 +260,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     size_t ring_bytes = 0;
     for (const auto& ring : ring_regions) ring_bytes += ring.bytes;
     const size_t groups = capture / group;
-    const size_t need = groups * group_bytes + ring_bytes + size_t(capture) * sizeof(int32_t);
+    const auto captured_images=completed_images(live_images,capture);
+    const size_t need = groups * group_bytes + ring_bytes + size_t(capture) * sizeof(int32_t)+captured_images.size()*sizeof(ImageSpan);
 
     // Copy-on-restore: keep the donor parked in entries_ (promoted to MRU) so a sub-agent or
     // title request sharing a prefix never evicts the main chat's parked image.
@@ -191,6 +273,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
         donor_slots = 1;
     }
     bool park = capture > 0 && donor_slots < slots_ && need <= budget_ - donor_bytes;
+    if(d && capture>0 && !park)d->park_status="quota";
     if (park || donor != entries_.end()) checked(strata::hy4_flash::own::device_sync());
     if (park) {
         while (!entries_.empty() && entries_.begin() != donor &&
@@ -199,8 +282,9 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             entries_.pop_front();
             ++evictions_;
         }
-        park = entries_.size() < slots_ && used_ + need <= budget_ &&
-               strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, 0);
+        const bool fits=entries_.size()<slots_ && used_+need<=budget_;
+        park=fits && strata::core::conversation_memory_admit(strata::core::available_host_bytes(),need,0);
+        if(d && !park)d->park_status=fits?"host_memory":"quota";
     }
     if (park) {
         try {
@@ -208,6 +292,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             image.bytes = need;
             image.coverage = swa_intersect(live_coverage,{{1,capture}});
             image.ids.assign(live.begin(), live.begin() + capture);
+            image.images=captured_images;
             if (groups * group_bytes > 0) {
                 image.rows.reset(new unsigned char[groups * group_bytes]);
                 auto* dst = image.rows.get();
@@ -234,7 +319,9 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             entries_.push_back(std::move(image));
             used_ += need;
             event("parked", capture);
+            if(d){d->park_status="parked";d->park_depth=capture;}
         } catch (const std::bad_alloc&) {
+            if(d)d->park_status="allocation";
             event("skipped", capture);
         }
     } else if (capture) {
@@ -274,7 +361,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     } else {
         finalize_live_rings();
     }
-    return best;
+    return finish(best);
 }
 namespace cp = strata::glimmer::checkpoint;
 namespace {
@@ -619,7 +706,26 @@ struct DiskCheckpoints::Impl {
         model_identity(s.checkpoint_model_identity) {}
     cp::Store store;
     std::string identity,model_identity;
+    const VisionPrompt* picture=nullptr;
+    std::vector<cp::ImageSpan> images;
+    std::vector<std::string> protected_rows;
+    std::vector<int> approved_marks;
+    int planned_depth=0,persisted_depth=0;
+    bool publishing=false;
+    std::vector<PrefillCheckpointCapture> pending;
+    size_t pending_bytes=0;
     bool valid=true;
+    std::string identity_at(const ServeState& s,int depth) const {
+        return cp::image_prefix_identity(identity,s.vision_identity,images,depth);
+    }
+    bool can_save(const ServeState& s,int depth) {
+        if(picture && !images.empty()) {
+            if(std::find(approved_marks.begin(),approved_marks.end(),depth)==approved_marks.end())return false;
+            const int limit=publishing?persisted_depth:planned_depth;
+            if(depth>images.front().begin && (depth>limit||!picture->compatible(store,depth)))return false;
+        }
+        return !identity_at(s,depth).empty();
+    }
     bool verify(const ServeState& s) {
         if (!valid) return false;
         try {
@@ -630,45 +736,149 @@ struct DiskCheckpoints::Impl {
     }
 };
 DiskCheckpoints::DiskCheckpoints(const ServeState& s) {
+    quota_bytes_=uint64_t(s.checkpoint_mib)<<20;quota_files_=s.checkpoint_count;
     if (s.checkpoint_dir.empty() || !s.checkpoint_mib || !s.checkpoint_count) return;
     if (const char* off=std::getenv("STRATA_HY4_FLASH_NO_REUSE"); off && *off=='1') {
-        std::fprintf(stderr,"HY4_CHECKPOINT disabled: STRATA_HY4_FLASH_NO_REUSE\n"); return;
+        status_="global_off";std::fprintf(stderr,"HY4_CHECKPOINT disabled: STRATA_HY4_FLASH_NO_REUSE\n"); return;
     }
     if (s.checkpoint_identity.empty() || s.checkpoint_model_identity.empty() || s.mtp || s.cache->elastic || s.fo->gpu_mode || own::peer_device()>=0 || !s.pack->empty()) {
+        status_="unsupported_profile";
         std::fprintf(stderr, "HY4_CHECKPOINT disabled: requires identifiable GGUF, single GPU, fixed KV reserve, no legacy pack or MTP\n");
         return;
     }
     try {
         auto impl=std::make_unique<Impl>(s);
+        status_=impl->store.status();
         if (!impl->store.ok()) {
-            std::fprintf(stderr,"HY4_CHECKPOINT disabled: cache directory unavailable or already owned\n");
+            std::fprintf(stderr,"HY4_CHECKPOINT disabled: cache directory unavailable or already owned (%s)\n",status_);
             return;
         }
         impl_=std::move(impl);
-    } catch (const std::exception& e) { std::fprintf(stderr,"HY4_CHECKPOINT disabled: %s\n",e.what()); }
+    } catch (const std::exception&) {status_="init_failed";std::fprintf(stderr,"HY4_CHECKPOINT disabled: store initialization failed\n");}
 }
 DiskCheckpoints::~DiskCheckpoints() = default;
 bool DiskCheckpoints::enabled() const { return impl_ && impl_->valid; }
+cp::Store* DiskCheckpoints::projection_store(){return enabled()?&impl_->store:nullptr;}
+std::string DiskCheckpoints::projection_directory() const {
+    // Caller uses only this already locked store; never creates a second
+    // Store with the same path.
+    if(!enabled())return {};
+    const auto path=impl_->store.directory().u8string();
+    return {path.begin(),path.end()};
+}
+void DiskCheckpoints::set_picture(const VisionPrompt* picture) {
+    if(!impl_)return;
+    impl_->picture=picture;impl_->images.clear();impl_->protected_rows.clear();
+    impl_->approved_marks.clear();impl_->planned_depth=impl_->persisted_depth=0;
+    impl_->publishing=false;impl_->pending.clear();impl_->pending_bytes=0;
+    if(picture)for(const auto& im:picture->spans)impl_->images.push_back({im.begin,im.end,im.digest});
+}
+void DiskCheckpoints::prepare_vision(const ServeState& s,const std::vector<int32_t>& ids,
+                                    const std::vector<int>& priority,const std::function<bool()>& poll,CacheDiagnostics* d) {
+    if(!enabled()||!impl_->picture||impl_->images.empty()||priority.empty()||!impl_->verify(s))return;
+    std::string err;
+    if(!forward_checkpoint_indexer(*s.fo->dense,*s.g,*s.cache,err)){if(d)for(int n:priority)d->mark(n,"indexer_unavailable");return;}
+    uint64_t image_reserved=0;
+    const auto mark_bytes=[&](int depth,const std::string& identity) {
+        return total(checkpoint_ranges(s,depth))+identity.size()+uint64_t(depth)*sizeof(int32_t)+5*sizeof(uint64_t);
+    };
+    // Read-only planning: no eviction or sidecar publication before the
+    // entire prompt has successfully completed.
+    for(int depth:priority) {
+        if(depth<=impl_->images.front().begin||depth>=int(ids.size())||
+           !impl_->picture->compatible(impl_->store,depth)||(poll&&!poll()))continue;
+        const auto identity=impl_->identity_at(s,depth);
+        if(identity.empty())continue;
+        uint64_t image_bytes=0;size_t keys=0;
+        if(impl_->picture->working_set(depth,image_bytes,keys)&&
+           impl_->store.projection_working_set_fits(keys,image_bytes,mark_bytes(depth,identity))) {
+            impl_->planned_depth=depth;image_reserved=image_bytes;break;
+        }
+    }
+    const uint64_t budget=uint64_t(s.checkpoint_mib)<<20;
+    uint64_t reserved=image_reserved;
+    std::vector<Region> rows;std::vector<RingRegion> rings;
+    append_regions(rows,rings,*s.cache,forward_indexer(*s.fo->dense),std::max(1,s.g->idx_kpool));
+    size_t ring_bytes=0,host_reserved=0;for(auto r:rings)ring_bytes+=r.bytes;
+    for(int depth:priority) {
+        if(depth<=0||depth>=int(ids.size())||depth%std::max(1,s.g->idx_kpool)||reserved>budget||
+           impl_->approved_marks.size()>=size_t(s.checkpoint_count)||(poll&&!poll()))continue;
+        if(depth>impl_->images.front().begin &&
+           (depth>impl_->planned_depth||!impl_->picture->compatible(impl_->store,depth)))continue;
+        const auto identity=impl_->identity_at(s,depth);
+        if(identity.empty())continue;
+        const auto bytes=mark_bytes(depth,identity);
+        if(bytes>budget-reserved)continue;
+        const bool present=impl_->store.has(cp::name_for(identity,ids.data(),depth));
+        if(!present && ring_bytes>PrefillCheckpointCapture::kMaxResidentBytes-host_reserved)continue;
+        if(!present)host_reserved+=ring_bytes;
+        reserved+=bytes;impl_->approved_marks.push_back(depth);
+    }
+    if(d){
+        d->projection_planned_depth=impl_->planned_depth;
+        d->projection_persisted_depth=impl_->persisted_depth;
+        d->projection_approved_marks=int(impl_->approved_marks.size());
+        for(int n:priority)if(std::find(impl_->approved_marks.begin(),impl_->approved_marks.end(),n)==impl_->approved_marks.end())
+            d->mark(n,"vision_mark_unavailable");
+    }
+}
+
+const char* DiskCheckpoints::status() const { return impl_&&!impl_->valid?"model_identity_changed":status_; }
+void DiskCheckpoints::describe(CacheDiagnostics& d) const {
+    d.disk_store=status();d.disk_quota_bytes=quota_bytes_;d.disk_quota_files=quota_files_;
+    if(impl_){
+        d.disk_files=int(impl_->store.checkpoint_count());d.disk_bytes=impl_->store.checkpoint_bytes();
+        d.projection_files=int(impl_->store.projection_count());d.projection_bytes=impl_->store.projection_bytes();
+        const auto proj_now=impl_->store.projection_quota_evictions();
+        if(!d.disk_snapshot_seen)d.projection_eviction_start=proj_now;
+        d.projection_evictions=proj_now;
+        d.projection_evicted_now=proj_now>=d.projection_eviction_start?proj_now-d.projection_eviction_start:0;
+        const auto now=impl_->store.quota_evictions();
+        if(!d.disk_snapshot_seen){d.disk_snapshot_seen=true;d.disk_eviction_start=now;}
+        d.disk_evicted_now=now>=d.disk_eviction_start?now-d.disk_eviction_start:0;
+        d.disk_evictions=now;
+    }
+}
 
 int DiskCheckpoints::restore(const ServeState& s, const std::vector<int32_t>& ids, int live,
-                             const std::function<bool()>& poll) {
-    if (!impl_ || !impl_->verify(s)) return live;
-    auto hits = impl_->store.candidates(impl_->identity, ids, 0);
+                             const std::function<bool()>& poll, CacheDiagnostics* d) {
+    if (!impl_ || !impl_->verify(s)) {
+        if(d){d->disk_store=status();d->disk_status="unavailable";}
+        return live;
+    }
+    cp::Store::CandidateSummary summary;
+    auto hits=impl_->store.candidates_by_prefix(ids,0,[&](int depth){return impl_->identity_at(s,depth);},d?&summary:nullptr);
+    if(d) {
+        d->disk_files=int(summary.files);d->disk_eligible=int(summary.eligible);d->disk_key_matches=int(summary.matched);
+        d->disk_identity_unavailable=int(summary.invalid_identity);
+        d->disk_deepest=summary.deepest;d->disk_key_depth=summary.deepest_match;d->disk_exact_depth=0;
+        d->disk_status=hits.empty()?(summary.files==0?"no_files":summary.eligible==0?"no_shorter_mark":summary.invalid_identity==summary.eligible?"identity_unavailable":"identity_or_prefix_mismatch"):
+            hits.front().depth<=live?"live_or_ram_wins":"searching";
+        if(!hits.empty() && hits.front().depth>live)d->disk_requested_depth=hits.front().depth;
+    }
     if (hits.empty() || hits.front().depth<=live) return live;
     std::string err;
     if (!forward_checkpoint_indexer(*s.fo->dense,*s.g,*s.cache,err)) {
+        if(d)d->disk_status="indexer_unavailable";
         std::fprintf(stderr,"HY4_CHECKPOINT indexer unavailable: %s\n",err.c_str()); return live;
     }
     auto* idx=forward_indexer(*s.fo->dense);
     checked(own::device_sync());
     const int group=std::max(1,s.g->idx_kpool);
     for (const auto& e : hits) {
-        if (e.depth <= live || e.depth % group || e.depth >= s.max_context || (poll && !poll())) continue;
+        if(e.depth<=live)continue;
+        if(e.depth%group || e.depth>=s.max_context){if(d)d->disk_status="invalid_depth";continue;}
+        if(poll && !poll()){if(d)d->disk_status="cancelled";continue;}
+        if(d)++d->disk_attempted;
         auto ranges=checkpoint_ranges(s,e.depth);
         bool uploaded=false;
-        bool ok=impl_->store.restore(e,impl_->identity,ids.data(),total(ranges),[&](uint64_t at,uint8_t* b,size_t n) {
+        cp::Store::IoReport report;
+        const auto identity=impl_->identity_at(s,e.depth);
+        bool ok=impl_->store.restore(e,identity,ids.data(),total(ranges),[&](uint64_t at,uint8_t* b,size_t n) {
             uploaded=true; return transfer(ranges,at,b,n,true);
-        },poll);
+        },poll,d?&report:nullptr);
+        if(d && report.metadata_exact)d->disk_exact_depth=std::max(d->disk_exact_depth,e.depth);
+        const char* rejection=report.status;
         if (ok && impl_->verify(s)) {
             // An earlier mark materialized from a later valid live ring may contain
             // dead slots beyond its depth. Invalidate those without moving allocations.
@@ -681,16 +891,21 @@ int DiskCheckpoints::restore(const ServeState& s, const std::vector<int32_t>& id
                 set_position(*s.cache,idx,e.depth);
                 impl_->store.touched(e);
                 std::fprintf(stderr,"HY4_CHECKPOINT restored %d tokens\n",e.depth);
+                if(d){d->disk_status="restored";d->disk_restored=e.depth;d->source="disk";}
                 return e.depth;
             }
+            rejection="swa_gap";
             std::fprintf(stderr,"HY4_CHECKPOINT rejected invalid SWA coverage at %d\n",e.depth);
-        }
+        } else if(ok) rejection="model_identity_changed";
+        if(d){++d->disk_rejected;d->disk_last_failed_depth=e.depth;d->disk_failure=rejection;d->disk_status="rejected";}
         if (uploaded) {
             if (dfly_abort_reset(*s.fo->dense,*s.cache,err)!=DflyResetResult::clean)
                 throw std::runtime_error("checkpoint transfer left invalid state: "+err);
             live=0;
+            if(d)d->source="none";
         }
-        if (!impl_->valid || (poll && !poll())) break;
+        if (!impl_->valid) {if(d){d->disk_store=status();d->disk_status="model_identity_changed";}break;}
+        if(poll && !poll()) {if(d)d->disk_status="cancelled";break;}
         // A corrupt header/payload must not forever suppress rewriting this mark.
         impl_->store.discard(e);
         std::fprintf(stderr,"HY4_CHECKPOINT rejected corrupt snapshot at %d\n",e.depth);
@@ -698,26 +913,70 @@ int DiskCheckpoints::restore(const ServeState& s, const std::vector<int32_t>& id
     return live;
 }
 void DiskCheckpoints::save_available(const ServeState& s,const std::vector<int32_t>& ids,int live,
-                                     const std::vector<int>& priority,const std::function<bool()>& poll) {
-    if (!impl_ || live<=0 || priority.empty() || !impl_->verify(s)) return;
+                                     const std::vector<int>& priority,const std::function<bool()>& poll, CacheDiagnostics* d) {
+    if (!impl_ || live<=0 || priority.empty() || !impl_->verify(s)) {
+        if(d && live>0 && !enabled())for(int n:priority)if(n<=live)d->mark(n,"store_unavailable");
+        return;
+    }
     auto* idx=forward_indexer(*s.fo->dense);
     if(idx && !indexer_cache_rewind(*idx,live))
         throw std::runtime_error("checkpoint indexer rewind to live aligned boundary failed");
+    if(impl_->picture&&!impl_->images.empty()) {
+        std::vector<int> marks;
+        for(int n:priority)if(n<=live&&impl_->can_save(s,n)) {
+            if(!impl_->store.has(cp::name_for(impl_->identity_at(s,n),ids.data(),n)))marks.push_back(n);
+            else if(d)d->mark(n,"existing");
+        }
+        if(marks.empty())return;
+        try {
+            PrefillCheckpointCapture pending;
+            if(!pending.prepare(*s.cache,marks,PrefillCheckpointCapture::kMaxResidentBytes-impl_->pending_bytes)){
+                if(d)for(int n:marks)d->mark(n,"host_capture_unavailable");
+                return;
+            }
+            checked(own::device_sync());
+            for(int b=0;b<s.cache->n_blocks;++b)if(s.cache->block_is_ring(b)) {
+                if(!pending.capture(*s.cache,b,0,live,false,[&]{return !poll||poll();},[&](void* dst,const void* src,size_t len) {
+                    checked(cudaMemcpy(dst,src,len,cudaMemcpyDeviceToHost));return !poll||poll();
+                })) {
+                    if(d)for(int n:marks)d->mark(n,"capture_incomplete_or_cancelled");
+                    return;
+                }
+            }
+            if(d)for(int n:marks)d->mark(n,pending.complete(n)?"captured_pending":"incomplete_swa");
+            const auto size=pending.bytes();impl_->pending.push_back(std::move(pending));impl_->pending_bytes+=size;
+            if(d)d->vision_capture_bytes_peak=std::max(d->vision_capture_bytes_peak,uint64_t(impl_->pending_bytes));
+        } catch(const std::bad_alloc&) {if(d)for(int n:marks)d->mark(n,"host_capture_unavailable");}
+        return;
+    }
     // Process higher priority first now that all these depths are already available.
-    for(int n : priority) if(n<=live && (!poll || poll()))
-        save(s,ids,n,priority,poll);
+    for(int n : priority) if(n<=live) {
+        if(!poll || poll())save(s,ids,n,priority,poll,d);
+        else if(d)d->mark(n,"cancelled");
+    }
 }
 
 int DiskCheckpoints::plan_prefill(const ServeState& s, const std::vector<int32_t>& ids, int begin, int end,
-                                  const std::vector<int>& priority, PrefillCheckpointCapture& capture) {
+                                  const std::vector<int>& priority, PrefillCheckpointCapture& capture, CacheDiagnostics* d) {
     capture.clear();
     if (!enabled() || priority.empty()) return end;
     std::vector<int> interior;
     for (int n : priority) {
-        if (begin < n && n < end && n < int(ids.size()) && n % std::max(1,s.g->idx_kpool) == 0 &&
-            !impl_->store.has(cp::name_for(impl_->identity, ids.data(), n))) interior.push_back(n);
+        if (begin < n && (n<end||(impl_->picture&&n==end)) && n < int(ids.size()) && n % std::max(1,s.g->idx_kpool) == 0) {
+            if(!impl_->can_save(s,n)) {if(d)d->mark(n,"vision_mark_unavailable");continue;}
+            if(!impl_->store.has(cp::name_for(impl_->identity_at(s,n),ids.data(),n)))interior.push_back(n);
+            else if(d)d->mark(n,"existing");
+        }
     }
     if (interior.empty()) return end;
+    if(impl_->picture&&!impl_->images.empty()) {
+        try {
+            if(capture.prepare(*s.cache,interior,PrefillCheckpointCapture::kMaxResidentBytes-impl_->pending_bytes)) {
+                capture.begin=begin;capture.end=end;
+            } else if(d)for(int n:interior)d->mark(n,"host_capture_unavailable");
+        } catch(const std::bad_alloc&){capture.clear();if(d)for(int n:interior)d->mark(n,"host_capture_unavailable");}
+        return end;
+    }
     const char* legacy = std::getenv("STRATA_HY4_FLASH_CHECKPOINT_SPLIT");
     const bool forced = legacy && std::atoi(legacy) != 0;
     try {
@@ -738,23 +997,108 @@ int DiskCheckpoints::plan_prefill(const ServeState& s, const std::vector<int32_t
 }
 
 void DiskCheckpoints::save_prefill(const ServeState& s, const std::vector<int32_t>& ids, int end,
-                                   const std::vector<int>& priority, const PrefillCheckpointCapture& capture,
-                                   const std::function<bool()>& poll) {
-    if (!enabled() || priority.empty() || s.cache->len != end) return;
+                                   const std::vector<int>& priority, PrefillCheckpointCapture& capture,
+                                   const std::function<bool()>& poll, CacheDiagnostics* d) {
+    if (!enabled() || priority.empty() || s.cache->len != end) {
+        if(d && !enabled())for(int n:priority)if(n==end || capture.contains(n))d->mark(n,"store_unavailable");
+        return;
+    }
     if (capture.active() && capture.end != end)
         throw std::logic_error("checkpoint capture does not match completed prefill");
+    if(impl_->picture&&!impl_->images.empty()) {
+        // Ring rows are the only overwritten region. Keep these bounded
+        // host captures across chunks; global KV and completed indexer rows
+        // are append-only until the full prompt is successfully consumed.
+        if(capture.active()) {
+            if(capture.bytes()<=PrefillCheckpointCapture::kMaxResidentBytes-impl_->pending_bytes) {
+                try {
+                    const auto size=capture.bytes();
+                    if(d)for(int n:priority)if(capture.contains(n))d->mark(n,capture.complete(n)?"captured_pending":"incomplete_swa");
+                    impl_->pending.push_back(std::move(capture));impl_->pending_bytes+=size;
+                    if(d)d->vision_capture_bytes_peak=std::max(d->vision_capture_bytes_peak,uint64_t(impl_->pending_bytes));
+                }
+                catch(const std::bad_alloc&){if(d)for(int n:priority)if(capture.contains(n))d->mark(n,"host_capture_unavailable");}
+            } else if(d)for(int n:priority)if(capture.contains(n))d->mark(n,"host_capture_unavailable");
+            capture.clear();
+        }
+        if(end!=int(ids.size()))return;
+        const bool cancelled=poll&&!poll();
+        if(cancelled||!impl_->verify(s)){
+            if(d){d->vision_commit_status=cancelled?"cancelled_before_commit":"store_unavailable";
+                  d->close_pending(d->vision_commit_status);}
+            impl_->pending.clear();impl_->pending_bytes=0;return;
+        }
+        const auto captured=[&](int n)->const PrefillCheckpointCapture* {
+            for(const auto& c:impl_->pending)if(c.complete(n))return &c;
+            return nullptr;
+        };
+        std::vector<int> complete;
+        std::vector<std::string> preferred;
+        for(int n:impl_->approved_marks) {
+            const auto identity=impl_->identity_at(s,n);
+            const auto name=cp::name_for(identity,ids.data(),n);
+            const bool exists=!identity.empty()&&impl_->store.has(name);
+            if(!identity.empty()&&(exists||captured(n))) {
+                complete.push_back(n);preferred.push_back(name);
+                if(d&&exists)d->mark(n,"existing");
+            }
+        }
+        // Once the successful prompt has crossed this commit point, finish
+        // the bounded disk publication rather than letting STOP strand an
+        // evicted old P with no replacement. STOP is observed after commit,
+        // before any answer token. Earlier cancellation never changes disk.
+        if(complete.empty()||complete.front()!=impl_->approved_marks.front()) {
+            if(d){d->vision_commit_status="primary_mark_unavailable";d->close_pending("commit_skipped_primary_unavailable");}
+            impl_->pending.clear();impl_->pending_bytes=0;return;
+        }
+        const auto started=std::chrono::steady_clock::now();
+        const auto commit_poll=[] {return true;};
+        impl_->publishing=true;
+        for(int n:complete) {
+            if(n<=impl_->images.front().begin||!impl_->picture->compatible(impl_->store,n))continue;
+            const auto identity=impl_->identity_at(s,n);
+            const auto bytes=total(checkpoint_ranges(s,n))+identity.size()+uint64_t(n)*sizeof(int32_t)+5*sizeof(uint64_t);
+            uint64_t image_bytes=0;
+            if(impl_->picture->persist(impl_->store,projection_directory(),n,bytes,
+               cp::name_for(identity,ids.data(),n),impl_->protected_rows,image_bytes,commit_poll,preferred)) {
+                impl_->persisted_depth=n;break;
+            }
+            if(d)d->mark(n,"vision_sidecar_unavailable");
+            std::fprintf(stderr,"HY4_CHECKPOINT image restart rows unavailable at %d: quota/I/O; keeping live exact rows\n",n);
+        }
+        for(int n:complete)if(auto* c=captured(n))save_image(s,ids,n,priority,commit_poll,c,d);
+        const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+        std::fprintf(stderr,"HY4_CHECKPOINT_PREFILL route=inline begin=0 end=%d ready=%zu marks=%zu host_bytes=%zu save_ms=%.3f\n",
+                     end,complete.size(),impl_->approved_marks.size(),impl_->pending_bytes,elapsed);
+        if(d){
+            d->projection_persisted_depth=impl_->persisted_depth;d->vision_commit_ms=elapsed;
+            d->vision_commit_status="commit_finished";
+            d->close_pending("vision_mark_unavailable");
+        }
+        impl_->pending.clear();impl_->pending_bytes=0;
+        return;
+    }
     const auto start = std::chrono::steady_clock::now();
     std::size_t ready = 0;
     for (int n : priority) {
-        if (poll && !poll()) break;
-        if (n == end) save(s, ids, n, priority, poll);
+        if (poll && !poll()) {
+            if(d)for(int remaining:priority)
+                if(remaining==end || capture.contains(remaining)) {
+                    // Preserve results of marks already saved/verified earlier in this pass.
+                    for(size_t i=0;i<d->mark_count;++i)if(d->marks[i].depth==remaining &&
+                        std::string_view(d->marks[i].status)=="not_reached")d->mark(remaining,"cancelled");
+                }
+            break;
+        }
+        if (n == end) save(s, ids, n, priority, poll,d);
         else if (capture.contains(n)) {
             if (capture.complete(n)) {
                 ++ready;
-                save_image(s, ids, n, priority, poll, &capture);
+                save_image(s, ids, n, priority, poll, &capture,d);
             } else {
                 // In particular, never persist a ring when an earlier key
                 // position had already been evicted by a previous truncation.
+                if(d)d->mark(n,"incomplete_swa");
                 std::fprintf(stderr, "HY4_CHECKPOINT skipped %d tokens (incomplete SWA image)\n", n);
             }
         }
@@ -767,22 +1111,26 @@ void DiskCheckpoints::save_prefill(const ServeState& s, const std::vector<int32_
 }
 
 void DiskCheckpoints::save(const ServeState& s, const std::vector<int32_t>& ids, int depth,
-                           const std::vector<int>& priority, const std::function<bool()>& poll) {
-    save_image(s, ids, depth, priority, poll, nullptr);
+                           const std::vector<int>& priority, const std::function<bool()>& poll, CacheDiagnostics* d) {
+    save_image(s, ids, depth, priority, poll, nullptr,d);
 }
 
 void DiskCheckpoints::save_image(const ServeState& s, const std::vector<int32_t>& ids, int depth,
                                  const std::vector<int>& priority, const std::function<bool()>& poll,
-                                 const PrefillCheckpointCapture* capture) {
-    if (!impl_ || !impl_->verify(s) || depth<=0 || depth>=int(ids.size()) || depth>s.cache->len ||
-        depth%std::max(1,s.g->idx_kpool)) return;
+                                 const PrefillCheckpointCapture* capture, CacheDiagnostics* d) {
+    if(!impl_ || !impl_->verify(s)){if(d)d->mark(depth,"store_unavailable");return;}
+    if(depth<=0 || depth>=int(ids.size()) || depth>s.cache->len || depth%std::max(1,s.g->idx_kpool)) {
+        if(d)d->mark(depth,"invalid_or_unreached_depth");return;
+    }
     auto* idx=forward_indexer(*s.fo->dense);
-    if (idx && (idx->valid_pos<depth || idx->n_pool<depth/idx->kpool)) return;
+    if (idx && (idx->valid_pos<depth || idx->n_pool<depth/idx->kpool)) {if(d)d->mark(depth,"indexer_unavailable");return;}
     if (s.g->idx_key_dim>0 && !idx && (!std::getenv("STRATA_HY4_FLASH_INDEXER") ||
-        std::atoi(std::getenv("STRATA_HY4_FLASH_INDEXER"))!=0)) return;
+        std::atoi(std::getenv("STRATA_HY4_FLASH_INDEXER"))!=0)) {if(d)d->mark(depth,"indexer_unavailable");return;}
     if (std::find(priority.begin(),priority.end(),depth)==priority.end()) return;
-    const auto name=cp::name_for(impl_->identity,ids.data(),depth);
-    if (impl_->store.has(name)) return;
+    if(!impl_->can_save(s,depth)){if(d)d->mark(depth,"vision_mark_unavailable");return;}
+    const auto identity=impl_->identity_at(s,depth);
+    const auto name=cp::name_for(identity,ids.data(),depth);
+    if (impl_->store.has(name)) {if(d)d->mark(depth,"existing");return;}
     checked(own::device_sync());
     // Validate *actual* ring tags, not an estimate from the host length: a prior
     // mark behind a truncated live donor may no longer have its predecessor rows.
@@ -792,7 +1140,7 @@ void DiskCheckpoints::save_image(const ServeState& s, const std::vector<int32_t>
         std::vector<int32_t> pos(static_cast<size_t>(cap));
         checked(cudaMemcpy(pos.data(),kv.ring_kv_pos[b],pos.size()*sizeof(int32_t),cudaMemcpyDeviceToHost));
         for(int p=std::max(0,depth-std::max(0,kv.swa_window-1));p<depth;++p)
-            if(pos[p%cap]!=p) return;
+            if(pos[p%cap]!=p) {if(d)d->mark(depth,"swa_gap");return;}
     }
     // Sparse MLA and completed indexer groups behind depth were never
     // overwritten. Use the saved host rings for an interior semantic mark,
@@ -800,17 +1148,22 @@ void DiskCheckpoints::save_image(const ServeState& s, const std::vector<int32_t>
     auto ranges=checkpoint_ranges(s,depth,capture);
     std::vector<std::string> protect;
     for (int n : priority) {
-        if (n==depth) break;
-        protect.push_back(cp::name_for(impl_->identity,ids.data(),n));
+        if(n==depth) {
+            if(!impl_->picture)break;
+            continue;
+        }
+        if(impl_->can_save(s,n))protect.push_back(cp::name_for(impl_->identity_at(s,n),ids.data(),n));
     }
-    bool ok=impl_->store.save(impl_->identity,ids.data(),depth,total(ranges),protect,
-        [&](uint64_t at,uint8_t* b,size_t n){return transfer(ranges,at,b,n,false);},poll);
+    cp::Store::IoReport report;
+    bool ok=impl_->store.save(identity,ids.data(),depth,total(ranges),protect,
+        [&](uint64_t at,uint8_t* b,size_t n){return transfer(ranges,at,b,n,false);},poll,impl_->protected_rows,d?&report:nullptr);
     if (ok && !impl_->verify(s)) {
         // Store ownership excludes other readers while the changed model is live.
-        for(const auto& e:impl_->store.candidates(impl_->identity,ids,0))
+        for(const auto& e:impl_->store.candidates_by_prefix(ids,0,[&](int n){return impl_->identity_at(s,n);}))
             if(e.depth==depth) {impl_->store.discard(e);break;}
-        ok=false;
+        ok=false;report.status="model_identity_changed";
     }
+    if(d)d->mark(depth,report.status);
     std::fprintf(stderr,"HY4_CHECKPOINT %s %d tokens\n",ok?"saved":"skipped",depth);
 }
 } // namespace strata::hy4_flash

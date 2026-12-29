@@ -2010,13 +2010,17 @@ int run_impl(int argc, char** argv) {
 #ifdef STRATA_HY4_FLASH_VISION
             ss.vision_shard = shard;
             ss.vision_mode = vision_mode;
+            const auto prior_vision=checkpoint_models_fingerprint("","",shard);
             if (!probe_vision(shard, err)) {
                 std::fprintf(stderr, "hy4-flash vision: %s\n", err.c_str());
                 return 2;
             }
-            const VisionMode resolved_vm = resolve_vision_mode(vision_mode);
-            std::printf("  vision         %s (mode=%s -> backend=%s)\n", shard,
-                        vision_mode_name(vision_mode), vision_mode_name(resolved_vm));
+            ss.vision_identity=checkpoint_models_fingerprint("","",shard);
+            if(prior_vision.empty()||prior_vision!=ss.vision_identity) {
+                std::fprintf(stderr,"hy4-flash vision projector identity changed or unavailable\n");return 2;
+            }
+            std::printf("  vision         %s (mode=%s; auto backend selected from live free VRAM per request)\n",
+                        shard,vision_mode_name(vision_mode));
 #else
             std::fprintf(stderr, "This build has no hy4-flash vision encoder\n");
             return 2;

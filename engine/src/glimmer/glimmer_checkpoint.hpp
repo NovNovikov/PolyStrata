@@ -3,6 +3,7 @@
 // transfers; the file store knows nothing about device pointers or prompts.
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include "glimmer_runtime_flags.hpp"
 #include "glimmer_image_identity.hpp"
 #include <cstdlib>
@@ -233,6 +234,7 @@ struct ImageProjection {
     std::vector<float> rows;
 
     uint64_t byte_size() const noexcept { return rows.size() * sizeof(float); }
+    bool finite() const noexcept { return std::all_of(rows.begin(),rows.end(),[](float v){return std::isfinite(v);}); }
     bool valid() const noexcept {
         return tokens > 0 && nx > 0 && ny > 0 && dim > 0 &&
             static_cast<uint64_t>(nx) * ny == static_cast<uint64_t>(tokens) &&
@@ -279,20 +281,31 @@ inline bool projection_digest(const ImageProjection& image, const std::vector<ui
 // dedicated directory. An OS lock is released on process exit even if killed.
 class Store {
 public:
+    struct IoReport {
+        const char* status = "not_attempted";
+        bool metadata_exact = false;
+    };
     Store(const fs::path& dir, uint64_t bytes, size_t count)
         : dir_(dir), max_bytes_(bytes), max_count_(count) {
-        if (dir_.empty() || !max_bytes_ || !max_count_) return;
+        if (dir_.empty() || !max_bytes_ || !max_count_) { status_="unconfigured"; return; }
         std::error_code ec;
         fs::create_directories(dir_, ec);
-        if (ec) return;
+        if (ec) { status_="directory_io"; return; }
         const auto lock = dir_ / ".muse-kv.lock";
 #ifdef _WIN32
         handle_ = CreateFileW(lock.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (handle_ == INVALID_HANDLE_VALUE) return;
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            const auto code=GetLastError();
+            status_=(code==ERROR_SHARING_VIOLATION || code==ERROR_LOCK_VIOLATION)?"locked":"lock_io";
+            return;
+        }
 #else
         fd_ = ::open(lock.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (fd_ < 0 || ::flock(fd_, LOCK_EX | LOCK_NB) != 0) return;
+        if (fd_ < 0) { status_="lock_io"; return; }
+        if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+            status_=(errno==EWOULDBLOCK || errno==EAGAIN)?"locked":"lock_io";return;
+        }
 #endif
         try {
             ok_ = true;
@@ -322,8 +335,11 @@ public:
                 entries_.push_back({it->path(), depth, n, fe ? fs::file_time_type{} : t});
                 total_ += n;
             }
-            if (ec) ok_ = false;
-            if (ok_) ok_ = trim_projections(projection_limit(), kMaxProjectionFiles) && trim(0, 0, {});
+            if (ec) {ok_ = false;status_="scan_io";}
+            if (ok_) {
+                ok_ = trim_projections(projection_limit(), kMaxProjectionFiles) && trim(0, 0, {});
+                status_=ok_?"ready":"quota_or_io";
+            }
         } catch (...) {
             close_lock();
             throw;
@@ -334,6 +350,14 @@ public:
     ~Store() { close_lock(); }
 
     bool ok() const noexcept { return ok_; }
+    const char* status() const noexcept { return status_; }
+    size_t checkpoint_count() const noexcept { return entries_.size(); }
+    uint64_t checkpoint_bytes() const noexcept { return total_; }
+    size_t quota_evictions() const noexcept { return quota_evictions_; }
+    uint64_t projection_bytes() const noexcept {return projection_bytes_;}
+    size_t projection_count() const noexcept {return projections_.size();}
+    size_t projection_quota_evictions() const noexcept {return projection_quota_evictions_;}
+    const fs::path& directory() const noexcept{return dir_;}
 
     std::vector<Entry> candidates(const std::string& identity, const std::vector<int32_t>& ids, int live) const {
         return candidates_by_prefix(ids, live, [&](int) -> const std::string& { return identity; });
@@ -389,13 +413,14 @@ public:
 
     bool save(const std::string& identity, const int32_t* ids, int depth, uint64_t payload,
               const std::vector<std::string>& protect, const Transfer& download, const Poll& poll,
-              const ProjectionProtection& image_protect = {}) {
-        if (!ok_ || !valid_geometry(identity, depth, payload)) return false;
+              const ProjectionProtection& image_protect = {}, IoReport* report = nullptr) {
+        const auto result=[&](bool ok,const char* why){if(report)report->status=why;return ok;};
+        if (!ok_ || !valid_geometry(identity, depth, payload)) return result(false,"invalid_geometry_or_store");
         const auto header = make_header(identity, depth, payload);
         const uint64_t bytes = file_bytes(header);
-        if (bytes > max_bytes_) return false;
+        if (bytes > max_bytes_) return result(false,"quota_item_too_large");
         const auto name = name_for(identity, ids, depth);
-        if (has(name)) return true;
+        if (has(name)) return result(true,"existing");
         const auto target = dir_ / name;
         const auto temp = dir_ / (name + ".partial");
         // Exclusively reserve the temporary filename, never follow a link.
@@ -403,11 +428,11 @@ public:
 #ifdef _WIN32
         const auto created = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                          FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (created == INVALID_HANDLE_VALUE) return false;
+        if (created == INVALID_HANDLE_VALUE) return result(false,"temp_open_io");
         CloseHandle(created);
 #else
         const int created = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (created < 0) return false;
+        if (created < 0) return result(false,"temp_open_io");
         ::close(created);
 #endif
         struct Remove {
@@ -415,7 +440,7 @@ public:
             ~Remove() { std::error_code ec; fs::remove(path, ec); }
         } cleanup{temp};
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
+        if (!out) return result(false,"temp_open_io");
         Hash hash;
         out.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
         out.write(identity.data(), static_cast<std::streamsize>(identity.size()));
@@ -423,7 +448,8 @@ public:
         std::vector<uint8_t> buffer(static_cast<size_t>(std::min<uint64_t>(kBlock, payload)));
         for (uint64_t at = 0; out && at < payload;) {
             const auto n = static_cast<size_t>(std::min<uint64_t>(buffer.size(), payload - at));
-            if ((poll && !poll()) || !download(at, buffer.data(), n)) return false;
+            if (poll && !poll()) return result(false,"cancelled");
+            if (!download(at, buffer.data(), n)) return result(false,"download_failed");
             hash.add(buffer.data(), n);
             out.write(reinterpret_cast<const char*>(buffer.data()), n);
             at += n;
@@ -431,40 +457,51 @@ public:
         out.write(reinterpret_cast<const char*>(&hash.h), sizeof(hash.h));
         out.flush();
         out.close();
-        if (!out || (poll && !poll()) || !trim(bytes, 1, protect, image_protect)) return false;
+        if (!out) return result(false,"write_io");
+        if (poll && !poll()) return result(false,"cancelled");
+        if (!trim(bytes, 1, protect, image_protect)) return result(false,"quota_or_trim_io");
         std::error_code ec;
         fs::rename(temp, target, ec);
-        if (ec) return false;
+        if (ec) return result(false,"rename_io");
         entries_.push_back({target, depth, bytes, fs::file_time_type::clock::now()});
         total_ += bytes;
-        return true;
+        return result(true,"saved");
     }
 
     bool restore(const Entry& e, const std::string& identity, const int32_t* ids, uint64_t payload,
-                 const Transfer& upload, const Poll& poll) const {
-        if (!ok_ || !valid_geometry(identity, e.depth, payload)) return false;
+                 const Transfer& upload, const Poll& poll, IoReport* report = nullptr) const {
+        if(report)*report={};
+        const auto result=[&](bool ok,const char* why){if(report)report->status=why;return ok;};
+        if (!ok_ || !valid_geometry(identity, e.depth, payload)) return result(false,"invalid_geometry_or_store");
         const auto expected = make_header(identity, e.depth, payload);
-        if (e.bytes != file_bytes(expected)) return false;
+        if (e.bytes != file_bytes(expected)) return result(false,"file_size_mismatch");
         std::ifstream in(e.path, std::ios::binary);
+        if(!in)return result(false,"open_io");
         Header header{};
-        if (!in.read(reinterpret_cast<char*>(header.data()), sizeof(header)) || header != expected) return false;
+        if (!in.read(reinterpret_cast<char*>(header.data()), sizeof(header)))return result(false,"header_io");
+        if(header!=expected)return result(false,"header_mismatch");
         std::string got_identity(identity.size(), '\0');
-        if (!in.read(got_identity.data(), got_identity.size()) || got_identity != identity) return false;
+        if (!in.read(got_identity.data(), got_identity.size()))return result(false,"identity_io");
+        if(got_identity!=identity)return result(false,"identity_mismatch");
         std::vector<int32_t> got(static_cast<size_t>(e.depth));
-        if (!in.read(reinterpret_cast<char*>(got.data()), got.size() * sizeof(int32_t)) ||
-            !std::equal(got.begin(), got.end(), ids)) return false;
+        if (!in.read(reinterpret_cast<char*>(got.data()), got.size() * sizeof(int32_t)))return result(false,"prefix_io");
+        if(!std::equal(got.begin(),got.end(),ids))return result(false,"prefix_mismatch");
+        if(report)report->metadata_exact=true;
         Hash hash;
         std::vector<uint8_t> buffer(static_cast<size_t>(std::min<uint64_t>(kBlock, payload)));
         for (uint64_t at = 0; at < payload;) {
             const auto n = static_cast<size_t>(std::min<uint64_t>(buffer.size(), payload - at));
-            if ((poll && !poll()) || !in.read(reinterpret_cast<char*>(buffer.data()), n)) return false;
+            if(poll && !poll())return result(false,"cancelled");
+            if(!in.read(reinterpret_cast<char*>(buffer.data()),n))return result(false,"payload_io");
             hash.add(buffer.data(), n);
-            if (!upload(at, buffer.data(), n)) return false; // caller invalidates live state on a partial upload
+            if (!upload(at, buffer.data(), n)) return result(false,"upload_failed"); // caller invalidates live state on a partial upload
             at += n;
         }
         uint64_t want = 0;
-        return bool(in.read(reinterpret_cast<char*>(&want), sizeof(want))) && hash.h == want &&
-            in.peek() == std::char_traits<char>::eof();
+        if(!in.read(reinterpret_cast<char*>(&want),sizeof(want)))return result(false,"checksum_io");
+        if(hash.h!=want)return result(false,"checksum_mismatch");
+        if(in.peek()!=std::char_traits<char>::eof())return result(false,"trailing_bytes");
+        return result(true,"restored");
     }
 
     static bool projection_matches(const fs::path& dir, const ProjectionKey& key,
@@ -507,13 +544,21 @@ public:
 
     bool reserve_projection_working_set(const ProjectionProtection& keys, uint64_t all_bytes,
                                         uint64_t missing_bytes, size_t missing_count,
-                                        uint64_t newest_kv_bytes, const std::string& newest_kv) {
+                                        uint64_t newest_kv_bytes, const std::string& newest_kv,
+                                        const std::vector<std::string>& preferred_kv = {}) {
         if (missing_count > keys.size() || missing_bytes > all_bytes ||
             !projection_working_set_fits(keys.size(), all_bytes, newest_kv_bytes)) return false;
         const bool present = has(newest_kv);
         const uint64_t add_kv = present ? 0 : newest_kv_bytes;
-        const std::vector<std::string> keep_kv = present ? std::vector<std::string>{newest_kv} :
-                                                            std::vector<std::string>{};
+        std::vector<std::string> keep_kv = present ? std::vector<std::string>{newest_kv} :
+                                                      std::vector<std::string>{};
+        uint64_t remaining=max_bytes_-all_bytes-newest_kv_bytes;
+        for(const auto& name:preferred_kv) {
+            if(name==newest_kv||std::find(keep_kv.begin(),keep_kv.end(),name)!=keep_kv.end())continue;
+            const auto it=std::find_if(entries_.begin(),entries_.end(),[&](const Entry& e){return e.path.filename()==name;});
+            if(it==entries_.end()||it->bytes>remaining||keep_kv.size()+size_t(!present)>=max_count_)continue;
+            remaining-=it->bytes;keep_kv.push_back(name);
+        }
         // Make missing rows and P simultaneously feasible. Stale KV is
         // reclaimable, but a currently absent dependency is not free space
         // for retaining another old mark.
@@ -538,7 +583,8 @@ public:
     }
 
     std::shared_ptr<const ImageProjection> read_projection(
-        const ProjectionKey& key, const std::vector<uint8_t>& source, int dim, const Poll& poll) {
+        const ProjectionKey& key, const std::vector<uint8_t>& source, int dim, const Poll& poll,
+        bool finite_only = false) {
         if (!ok_ || dim <= 0) return {};
         const auto it = find_projection(projection_name(key));
         if (it == projections_.end()) return {};
@@ -573,6 +619,7 @@ public:
             }
             if (!in.read(reinterpret_cast<char*>(digest.data()), digest.size()) ||
                 in.peek() != std::char_traits<char>::eof() || in.bad() ||
+                (finite_only&&!image->finite()) ||
                 !projection_digest(*image, source, image->digest, alive) ||
                 digest != image->digest || !alive()) return {};
             return image;
@@ -753,6 +800,7 @@ private:
                     oldest = it;
             }
             if (oldest == projections_.end() || !erase_projection(oldest)) return false;
+            ++projection_quota_evictions_;
         }
         return true;
     }
@@ -815,12 +863,15 @@ private:
                 if (!pinned(*i) && (victim == entries_.end() || i->used < victim->used)) victim = i;
             }
             if (victim == entries_.end() || !erase(victim)) return false;
+            ++quota_evictions_;
         }
         return true;
     }
 
     fs::path dir_;
     bool ok_ = false;
+    const char* status_="not_open";
+    size_t quota_evictions_=0,projection_quota_evictions_=0;
     uint64_t max_bytes_ = 0, total_ = 0;
     size_t max_count_ = 0;
     std::vector<Entry> entries_, projections_;

@@ -3,6 +3,8 @@
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/prefill_checkpoint.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
+#include "strata/hy4flash_gguf/serve_protocol.hpp"
+#include "../../src/hy4flash_gguf/picture_bundle.hpp"
 #include "strata/hy4flash_gguf/indexer.hpp"
 #include "strata/hy4flash_gguf/mtp.hpp"
 #include "strata/hy4flash_gguf/swa_coverage.hpp"
@@ -83,6 +85,17 @@ struct OnePassOracle {
     std::array<int,2> counters{};
     std::string dir, model, empty, draft;
     std::size_t lat_row = 0, pe_row = 0;
+    std::vector<uint32_t> image_salt;
+    void image_state(const ImageSpans& spans,int n) {
+        image_salt.resize(n);size_t i=0;uint32_t salt=0;
+        for(int p=0;p<n;++p) {
+            if(i<spans.size()&&p==spans[i].begin) {
+                for(auto v:spans[i].digest)salt=(salt*16777619u)^v;
+                ++i;
+            }
+            image_salt[p]=salt;
+        }
+    }
 
     OnePassOracle(const std::filesystem::path& base, const std::string& model_path, bool dfly)
         : dir(base.string()), model(model_path), draft(dfly ? model_path : "") {
@@ -108,8 +121,8 @@ struct OnePassOracle {
         fake_idx=&idx;
     }
 
-    static uint8_t expected(int p,int b,std::size_t j) {
-        return uint8_t((uint64_t(p)*29 + b*71 + j)%251);
+    uint8_t expected(int p,int b,std::size_t j) const {
+        return uint8_t((uint64_t(p)*29 + b*71 + j+(p<int(image_salt.size())?image_salt[p]:0))%251);
     }
     void fill(uint8_t* a,uint8_t* r,int p,int b) {
         for (size_t j=0;j<lat_row;++j) a[j]=expected(p,b,j);
@@ -229,7 +242,10 @@ void one_pass_case(const std::filesystem::path& root, const std::string& model, 
     for(int m:marks) {
         auto edited=ids;edited[m]=-1;
         o.cold();
-        require(disk.restore(o.s,edited,0,[]{return true;})==m,"exact deepest semantic match at restart/edit");
+        CacheDiagnostics diag;disk.describe(diag);
+        require(disk.restore(o.s,edited,0,[]{return true;},&diag)==m,"exact deepest semantic match at restart/edit");
+        require(diag.disk_key_depth==m && diag.disk_exact_depth==m && diag.disk_restored==m &&
+                std::string(diag.source)=="disk","DFly/non-DFly exact diagnostic");
         o.check(m);
     }
     std::printf("one-pass oracle: prior=%d N=%d draft_identity=%d marks=%zu legacy_weight_sweeps=%d\n",
@@ -277,6 +293,341 @@ void cancelled_capture(const std::filesystem::path& root,const std::string& mode
     }),"producer synchronization failure propagated");
     require(!c.complete(524),"failed producer never publishes");
 }
+namespace cp=strata::glimmer::checkpoint;
+namespace pb=strata::hy4_flash::picture_bundle;
+constexpr int projection_dim=128;
+struct CpuPicturePrompt final:VisionPrompt {
+    std::vector<cp::PreparedImageProjection> prepared;
+    pb::Layout layout;
+    void embed(float*,int,int,void*) override{}
+    bool persist(cp::Store& store,const std::string& dir,int depth,uint64_t kv,const std::string& name,
+                 std::vector<std::string>& protect,uint64_t& bytes,const VisionPoll& poll,const std::vector<std::string>& preferred) const override {
+        return cp::persist_working_set(store,std::filesystem::u8path(dir),prepared,projection_dim,
+            depth,kv,name,protect,bytes,poll,preferred)==cp::RestartProjectionStatus::Complete;
+    }
+    bool working_set(int depth,uint64_t& bytes,size_t& count)const override {
+        return cp::projection_working_set_size(prepared,depth,bytes,count);
+    }
+    bool compatible(cp::Store& store,int depth)const override {
+        for(const auto& image:prepared)if(image.span.end<=depth&&store.projection_conflicts(image.projection_key,image.span.digest))return false;
+        return true;
+    }
+};
+template<class T> void put(std::ofstream& out,T value){out.write(reinterpret_cast<const char*>(&value),sizeof(value));}
+std::vector<int32_t> bundle(const std::filesystem::path& path,const std::vector<int>& keys,int tail=65,int shape_swap=-1) {
+    std::vector<int32_t> ids(64,7);
+    std::ofstream out(path,std::ios::binary|std::ios::trunc);
+    out.write("DSI1",4);put(out,int32_t(keys.size()));
+    for(size_t i=0;i<keys.size();++i) {
+        // Equal row count at a different geometry (6 rows): same placeholder
+        // IDs must not alias a different normalized image and RoPE layout.
+        const int w=int(i)==shape_swap?160:64,h=int(i)==shape_swap?32:64;
+        put(out,int64_t(ids.size()));put(out,int32_t(w));put(out,int32_t(h));
+        std::vector<uint8_t> rgb(size_t(w)*h*3,uint8_t(keys[i]));
+        out.write(reinterpret_cast<const char*>(rgb.data()),rgb.size());
+        ids.insert(ids.end(),(h/32)*(w/32+1),120120);
+        ids.insert(ids.end(),64,11);
+    }
+    ids.insert(ids.end(),tail,13);
+    return ids;
+}
+std::unique_ptr<CpuPicturePrompt> prepare_bundle(OnePassOracle& o,DiskCheckpoints& disk,cp::ProjectionCache& cache,
+    const std::filesystem::path& file,const std::vector<int32_t>& ids,int& encodes,cp::ProjectionPreparation& stats,
+    const std::string& context="exact-projector",const VisionPoll& poll=[] {return true;},bool write=false) {
+    // Use the real native GENI parser before the actual bundle reader and
+    // common projection coordinator. Only projector math is a synthetic oracle.
+    std::string wire="GENI 1 hck=read image_bundle_hex=";
+    const auto path=file.u8string();constexpr char hex[]="0123456789abcdef";
+    for(auto ch:path){const auto b=uint8_t(ch);wire+=hex[b>>4];wire+=hex[b&15];}
+    wire+=" ";for(auto id:ids)wire+=std::to_string(id)+",";wire.pop_back();
+    int max_new=0;SamplerConfig sc;bool keep=true,reuse=true,ignore=false,use_disk=false;
+    std::vector<int> marks;std::vector<int32_t> parsed;std::string parsed_file,err;
+    require(parse_gen(wire,max_new,sc,keep,reuse,ignore,false,marks,use_disk,parsed,parsed_file,err)
+        && parsed==ids&&use_disk,"native GENI dispatcher syntax");
+    std::ifstream in(std::filesystem::u8path(parsed_file),std::ios::binary);
+    auto images=pb::pictures(in,parsed,poll);
+    auto encode=[&](const std::vector<uint8_t>& bytes,cp::ImageProjection& image,std::string&) {
+        int w,h;std::memcpy(&w,bytes.data(),4);std::memcpy(&h,bytes.data()+4,4);
+        image.nx=w/32+1;image.ny=h/32;image.tokens=image.nx*image.ny;image.dim=projection_dim;
+        const int epoch=++encodes;
+        image.rows.resize(size_t(image.tokens)*image.dim);
+        // Deliberately non-repeatable FP32 if any old image is re-encoded.
+        for(size_t i=0;i<image.rows.size();++i)image.rows[i]=float(bytes[8])*0.125f+float(epoch)*0.0001f+float(i)*0.001f;
+        return true;
+    };
+    auto p=std::make_unique<CpuPicturePrompt>();
+    constexpr uint64_t image_bytes=6*projection_dim*sizeof(float);
+    if(!pb::prepare(cache,in,images,context,projection_dim,disk.projection_directory(),uint64_t(o.s.checkpoint_mib)<<20,
+        o.s.checkpoint_count,disk.projection_store(),poll,encode,20*image_bytes,100*image_bytes,
+        write,true,p->prepared,stats,err))return nullptr;
+    p->layout=pb::layout(int(ids.size()),images,p->prepared);p->spans=p->layout.spans;p->image_mask=p->layout.mask;
+    return p;
+}
+void vision_case(const std::filesystem::path& root,const std::string& model,int mib) {
+    OnePassOracle o(root,model,true);
+    o.s.checkpoint_mib=mib;o.s.vision_shard=model;o.s.vision_identity="exact vision fingerprint";
+    o.s.checkpoint_model_identity=checkpoint_models_fingerprint(model,o.draft,model);
+    std::filesystem::create_directories(root);
+    const auto file=root/"normalized bundle.dsi";
+    constexpr uint64_t bytes=6*projection_dim*sizeof(float);
+    cp::ProjectionCache cache(20*bytes);
+    int encodes=0;std::vector<int> keys;
+    for(int n=0;n<63;++n)keys.push_back(n+1);
+    ImageSpans stable;
+    std::vector<int32_t> final_ids;
+    std::vector<int> final_keys=keys;final_keys.push_back(keys[4]); // exact duplicate
+    int final_depth=0;
+    {
+        DiskCheckpoints disk(o.s);require(disk.enabled(),"vision uses locked real store");
+        cp::Store another(disk.projection_directory(),uint64_t(mib)<<20,5);require(!another.ok(),"concurrent worker cannot claim same cache");
+        for(int count:{42,43,63,64}) {
+            const std::vector<int> subset(final_keys.begin(),final_keys.begin()+count);
+            auto ids=bundle(file,subset);
+            cp::ProjectionPreparation st;
+            const int before=encodes;
+            auto pic=prepare_bundle(o,disk,cache,file,ids,encodes,st);
+            require(bool(pic),"native bundle projection prepare");
+            require(st.encoded==size_t(count==42?42:count==43?1:count==63?20:0),"only new unique pictures encoded under pressure");
+            require(encodes-before==int(st.encoded),"actual encoder call count");
+            require(std::equal(stable.begin(),stable.end(),pic->spans.begin()),"old exact FP32/ordered position digests unchanged");
+            if(count==64)require(st.duplicate==1 && pic->spans[4].digest==pic->spans.back().digest,"duplicate content shares exact rows");
+            stable=pic->spans;
+            require(pic->layout.axes[0]==0&&pic->layout.axes[63]==63,"pre-image RoPE equals text");
+            require(pic->layout.axes[ids.size()-1]==int(ids.size()-1)+pic->layout.delta,"post-image RoPE offset");
+            const int n=int(ids.size()),depth=(n-1)/4*4;
+            const std::vector<int> marks{depth,depth-64,64,depth-132};
+            CacheDiagnostics diag;disk.describe(diag);diag.set_marks(marks);
+            disk.set_picture(pic.get());disk.prepare_vision(o.s,ids,marks,[] {return true;},&diag);
+            require(diag.projection_planned_depth==depth && diag.projection_persisted_depth==0 && diag.projection_approved_marks>=1,
+                    "read-only vision planning does not claim persistence");
+            o.image_state(pic->spans,n);
+            PrefillCheckpointCapture capture;
+            const int begin=disk.restore(o.s,ids,0,[] {return true;},&diag);
+            require(begin>=0&&begin<depth,"disk lookup remains exact before new append");
+            require(disk.plan_prefill(o.s,ids,begin,n,marks,capture,&diag)==n,"inline vision capture plan");
+            o.pass(begin,n,capture);
+            disk.save_prefill(o.s,ids,n,marks,capture,[] {return true;},&diag);
+            disk.describe(diag);
+            require(diag.projection_files>0 && diag.projection_bytes>0,"projection occupancy is accounted separately");
+            require(diag.projection_persisted_depth==depth && diag.vision_commit_ms>=0 &&
+                    std::string(diag.vision_commit_status)=="commit_finished","only completed prompt publishes exact image dependencies");
+            o.cold();CacheDiagnostics restart;
+            require(disk.restore(o.s,ids,0,[] {return true;},&restart)==depth,"newest P and exact image dependencies retained");
+            require(restart.disk_key_depth==depth && restart.disk_exact_depth==depth && restart.disk_restored==depth &&
+                    std::string(restart.source)=="disk","vision snapshot identity verified before reuse");
+            o.check(depth);
+            final_ids=ids;final_depth=depth;
+            disk.set_picture(nullptr);
+            std::printf("vision oracle count=%d unique_encodes=%zu old_exact=%zu disk_reused=%d spill=%zu quota_mib=%d\n",
+                count,st.encoded,stable.size()-st.encoded,begin,st.retained_spill,mib);
+        }
+        // Live and parked state must discriminate geometry/content/order;
+        // the most recent unchanged prefix can resume exactly after appending.
+        o.initial(final_depth);ConversationCache ram(2,2);
+        auto append=final_ids;append.insert(append.end(),12,17);
+        CacheDiagnostics same;
+        require(ram.resume(o.s,nullptr,final_ids,append,true,stable,stable,&same)==final_depth,"live append retains all valid image rows");
+        require(same.live_lcp==int(final_ids.size())&&same.image_common==same.live_lcp&&
+                same.live_image_limit==final_depth&&std::string(same.image_status)=="matched","same-size exact images share semantic prefix");
+        auto different=stable;different.back().digest[0]^=1;
+        const int cap=different.back().begin/4*4;
+        CacheDiagnostics changed;
+        require(ram.resume(o.s,nullptr,final_ids,append,true,stable,different,&changed)<=cap,"same-size changed image cannot reuse through it");
+        require(changed.live_lcp==int(final_ids.size())&&changed.image_common==different.back().begin&&
+                std::string(changed.image_status)=="diverged"&&changed.live_best<=cap,"identical placeholders cannot disguise changed image");
+        o.initial(final_depth);ram.clear();
+        require(ram.resume(o.s,nullptr,final_ids,{999999,999998},true,stable,{})==0&&ram.parked_count()==1,"park actual image-bearing KV");
+        CacheDiagnostics parked;
+        require(ram.resume(o.s,nullptr,{},append,true,{},stable,&parked)==final_depth,"parked matching image prefix exact");
+        require(parked.ram_donor_image_common==final_depth&&std::string(parked.ram_image_status)=="matched"&&
+                std::string(parked.source)=="ram","actual parked image donor reported");
+        // A cancelled prefill can leave the committed token sequence inside
+        // the final image. The retained span is explicit, never a partial hit.
+        const int boundary=stable.back().begin;
+        const int interrupted=boundary+1;
+        o.initial(interrupted);
+        std::vector<int32_t> partial_ids(final_ids.begin(),final_ids.begin()+interrupted);
+        ConversationCache partial_cache(0,0);CacheDiagnostics partial;
+        require(partial_cache.resume(o.s,nullptr,partial_ids,append,true,stable,stable,&partial)<=boundary,
+                "cancelled mid-image prefix is clipped");
+        require(partial.live_lcp==interrupted&&partial.image_common==boundary&&
+                std::string(partial.image_status)=="partial","partial image reason reflects actual interrupted tokens");
+        auto missing_span=stable;missing_span.pop_back();o.initial(final_depth);
+        CacheDiagnostics missing;
+        require(partial_cache.resume(o.s,nullptr,final_ids,append,true,missing_span,stable,&missing)<=boundary,
+                "placeholder-only history cannot claim a missing image identity");
+        require(missing.live_lcp==int(final_ids.size())&&missing.image_common==boundary&&
+                std::string(missing.image_status)=="missing","missing span reason");
+    }
+    // P+L consume almost all of the 1 MiB quota. A missing S is an
+    // honest cold miss; a false image-bearing hit would always be wrong.
+    const int preimage_expected=mib==1?0:64;
+    // A brand new process RAM cache and disk store lock; no synthetic
+    // encoder invocation is allowed for previously persisted projections.
+    {
+        DiskCheckpoints disk(o.s);cp::ProjectionCache cold(20*bytes);cp::ProjectionPreparation st;
+        const int before=encodes;
+        auto pic=prepare_bundle(o,disk,cold,file,final_ids,encodes,st);
+        require(pic&&encodes==before&&st.disk==63&&pic->spans==stable,"cold exact rows from persisted shared-store sidecars");
+        disk.set_picture(pic.get());o.cold();
+        require(disk.restore(o.s,final_ids,0,[] {return true;})==final_depth,"cold restart restores P");
+        o.check(final_depth);
+        int touched=0;
+        pb::overlaps(pic->prepared,final_depth,64,[&](const auto&,int,int){++touched;});
+        require(touched==0,"actual chunk embed overlap excludes every old image after reused P");
+        auto edited=final_ids;edited[final_depth-10]=73;
+        o.cold();
+        require(disk.restore(o.s,edited,0,[] {return true;})==final_depth-64,"edit of last post reuses L, not full context");
+        o.check(final_depth-64);
+        auto appended_ids=bundle(file,final_keys,129);
+        auto same=prepare_bundle(o,disk,cold,file,appended_ids,encodes,st);
+        require(same&&encodes==before&&same->spans==stable,"repeated text after images does not encode");
+        disk.set_picture(same.get());o.cold();
+        require(disk.restore(o.s,appended_ids,0,[] {return true;})==final_depth,"text append reuses prior exact P");
+        disk.set_picture(nullptr);o.image_state({},int(final_ids.size()));o.cold();
+        require(disk.restore(o.s,final_ids,0,[] {return true;})==preimage_expected,"text placeholder-only request may use only pre-image S or cold miss");
+        o.check(preimage_expected);
+        auto reordered=final_keys;std::swap(reordered[0],reordered[1]);
+        auto same_ids=bundle(file,reordered);
+        require(same_ids==final_ids,"reordered equal-size image keeps all placeholder ids");
+        auto swap=prepare_bundle(o,disk,cold,file,same_ids,encodes,st);
+        require(swap&&swap->spans!=stable&&encodes==before,"reordered canonical rows reused but ordered identity changes");
+        disk.set_picture(swap.get());o.cold();
+        require(disk.restore(o.s,same_ids,0,[] {return true;})==preimage_expected,"reordering cannot falsely restore image KV");
+        auto geometry_ids=bundle(file,final_keys,65,0);require(geometry_ids==final_ids,"different geometry has equal token span");
+        auto geometry=prepare_bundle(o,disk,cold,file,geometry_ids,encodes,st);
+        require(geometry&&geometry->spans[0]!=stable[0]&&geometry->layout.delta!=pic->layout.delta,"different geometry changes positional identity");
+        disk.set_picture(geometry.get());o.cold();
+        require(disk.restore(o.s,geometry_ids,0,[] {return true;})==preimage_expected,"same token span different geometry misses safely");
+        // Cancel before encoding an unseen image, without publishing any
+        // partial checkpoint or losing the existing persistent image rows.
+        auto cancel_keys=final_keys;cancel_keys[0]=200;
+        auto cancel_ids=bundle(file,cancel_keys);const int pre=encodes;
+        bool cancelled=false;try{(void)prepare_bundle(o,disk,cold,file,cancel_ids,encodes,st,"exact-projector",[]{return false;});}
+        catch(const std::runtime_error&){cancelled=true;}
+        require(cancelled&&encodes==pre,"cancelled native bundle before projection");
+        // Corrupt first sidecar's payload (leave its digest and name intact).
+        // A fresh cache cannot inherit bad rows and a new digest must miss P.
+        const auto sidecar=std::filesystem::u8path(disk.projection_directory())/
+            cp::Store::projection_file_name(pic->prepared.front().projection_key);
+        {std::fstream corrupt(sidecar,std::ios::in|std::ios::out|std::ios::binary);require(bool(corrupt),"sidecar exists");
+         corrupt.seekg(90);char v=0;corrupt.read(&v,1);v^=char(0x5a);corrupt.seekp(90);corrupt.write(&v,1);}
+        auto original_ids=bundle(file,final_keys);
+        cp::ProjectionCache corrupt_cache(20*bytes);
+        auto recovered=prepare_bundle(o,disk,corrupt_cache,file,original_ids,encodes,st);
+        require(recovered&&recovered->spans[0].digest!=stable[0].digest,"corruption forces fresh exact rows, never aliases");
+        disk.set_picture(recovered.get());o.cold();
+        require(disk.restore(o.s,original_ids,0,[] {return true;})==preimage_expected,"corrupt projection cannot recreate false disk hit");
+        // The projector is part of every image identity, even when token
+        // IDs and the canonical replacement rows happen to be identical.
+        o.s.vision_identity+="changed";
+        disk.set_picture(pic.get());o.cold();
+        require(disk.restore(o.s,final_ids,0,[] {return true;})==preimage_expected,"changed projector identity prevents image KV hit");
+        disk.set_picture(nullptr);
+    }
+    std::printf("Hy4 GENI CPU vision exact row/identity oracle PASS, quota_mib=%d (scaled width=%d)\n",mib,projection_dim);
+}
+void vision_cancel_case(const std::filesystem::path& root,const std::string& model) {
+    OnePassOracle o(root,model,false);
+    o.s.checkpoint_count=1;o.s.checkpoint_mib=1;o.s.vision_shard=model;o.s.vision_identity="single-slot projector";
+    o.s.checkpoint_model_identity=checkpoint_models_fingerprint(model,"",model);
+    std::filesystem::create_directories(root);
+    const auto file=root/"cancel.dsi";
+    constexpr uint64_t bytes=6*projection_dim*sizeof(float);
+    cp::ProjectionCache cache(20*bytes);cp::ProjectionPreparation st;
+    std::vector<int> old_keys(42),new_keys(42);
+    for(int i=0;i<42;++i){old_keys[i]=i+1;new_keys[i]=i+101;}
+    auto old_ids=bundle(file,old_keys);int encodes=0;
+    ImageSpans old_spans;const int n=int(old_ids.size()),depth=(n-1)/4*4;
+    const std::vector<int> marks{depth};
+    {
+        DiskCheckpoints disk(o.s);
+        auto old=prepare_bundle(o,disk,cache,file,old_ids,encodes,st);
+        require(old&&st.encoded==42,"old P projection fixture");old_spans=old->spans;
+        disk.set_picture(old.get());disk.prepare_vision(o.s,old_ids,marks,[] {return true;});
+        o.image_state(old_spans,n);PrefillCheckpointCapture c;
+        require(disk.plan_prefill(o.s,old_ids,0,n,marks,c)==n,"old P plan");
+        o.pass(0,n,c);disk.save_prefill(o.s,old_ids,n,marks,c,[] {return true;});
+        o.cold();require(disk.restore(o.s,old_ids,0,[] {return true;})==depth,"old P saved");
+        o.check(depth);
+        for(bool cancel_at_final:{false,true}) {
+            auto new_ids=bundle(file,new_keys);require(new_ids==old_ids,"new images same placeholders");
+            auto newer=prepare_bundle(o,disk,cache,file,new_ids,encodes,st);
+            require(newer&&newer->spans!=old_spans,"different exact replacement rows");
+            disk.set_picture(newer.get());o.cold();o.image_state(newer->spans,n);
+            require(disk.restore(o.s,new_ids,0,[] {return true;})==0,"replacement cold miss");
+            // Planning the new P under a one-slot quota MUST NOT evict
+            // the older P or any of its projection dependencies.
+            CacheDiagnostics diag;disk.describe(diag);diag.set_marks(marks);
+            disk.prepare_vision(o.s,new_ids,marks,[] {return true;},&diag);
+            require(diag.projection_planned_depth==depth&&diag.projection_persisted_depth==0,
+                    "read-only image plan cannot claim published rows");
+            const int end=cancel_at_final?n:depth;
+            PrefillCheckpointCapture pending;
+            require(disk.plan_prefill(o.s,new_ids,0,end,marks,pending,&diag)==end,"capture new P without disk mutation");
+            o.pass(0,end,pending);
+            disk.save_prefill(o.s,new_ids,end,marks,pending,[&]{return !cancel_at_final;},&diag);
+            if(!cancel_at_final) {
+                require(diag.mark_text(true).find(":captured_pending")!=std::string::npos,"completed interior capture not yet published");
+                // The native serving cancellation path closes outstanding diagnostics.
+                diag.vision_commit_status="cancelled_before_commit";
+                diag.close_pending("cancelled_before_commit");
+            }
+            disk.describe(diag);
+            require(diag.mark_text(true).find(":cancelled_before_commit")!=std::string::npos &&
+                    diag.projection_persisted_depth==0&&diag.disk_evicted_now==0&&diag.projection_evicted_now==0 &&
+                    std::string(diag.vision_commit_status)=="cancelled_before_commit",
+                    "cancelled replacement reports no publication or eviction");
+            // Cancellation after a completed boundary, before full prompt,
+            // or immediately after tail success but before commit.
+            disk.set_picture(nullptr);
+            auto original=bundle(file,old_keys);
+            cp::ProjectionCache restart(20*bytes);const int pre=encodes;
+            auto recovered=prepare_bundle(o,disk,restart,file,original,encodes,st);
+            require(recovered&&recovered->spans==old_spans&&encodes==pre&&st.disk==42,
+                    "cancelled replacement must leave every original sidecar");
+            disk.set_picture(recovered.get());o.cold();o.image_state(old_spans,n);
+            require(disk.restore(o.s,original,0,[] {return true;})==depth,"cancelled replacement must leave old P");
+            o.check(depth);
+        }
+        disk.set_picture(nullptr);
+    }
+    std::puts("Hy4 vision cancellation after read-only plan and completed partial/full prefill preserves previous one-slot P and all 42 projections");
+}
+void vision_nonfinite_case(const std::filesystem::path& root) {
+    std::filesystem::create_directories(root);
+    const auto file=root/"nan.dsi";auto ids=bundle(file,{1});
+    std::ifstream in(file,std::ios::binary);auto images=pb::pictures(in,ids,[]{return true;});
+    std::vector<uint8_t> source;std::string err;require(pb::source(in,images[0],source,err),"normalized finite fixture source");
+    cp::ProjectionCache cache;cp::Store store(root/"cache",uint64_t{4}<<20,2);
+    cp::ProjectionKey key;require(cp::projection_key("finite",source,key,[]{return true;}),"source key");
+    auto bad=[](const std::vector<uint8_t>&,cp::ImageProjection& image,std::string&) {
+        image.tokens=6;image.nx=3;image.ny=2;image.dim=projection_dim;
+        image.rows.assign(6*projection_dim,1.f);image.rows[0]=std::numeric_limits<float>::quiet_NaN();return true;
+    };
+    cp::ProjectionPreparation stats;std::vector<cp::PreparedImageProjection> prepared;
+    const auto poll=[] {return true;};
+    require(!pb::prepare(cache,in,images,"finite",projection_dim,store.directory().string(),uint64_t{4}<<20,2,
+        &store,poll,bad,100000,100000,false,true,prepared,stats,err),"nonfinite new projection rejected");
+    auto infinite=[&](const std::vector<uint8_t>& src,cp::ImageProjection& image,std::string& why) {
+        bad(src,image,why);image.rows[0]=std::numeric_limits<float>::infinity();return true;
+    };
+    require(!pb::prepare(cache,in,images,"finite",projection_dim,store.directory().string(),uint64_t{4}<<20,2,
+        &store,poll,infinite,100000,100000,false,true,prepared,stats,err),"infinite new projection rejected");
+    cp::ImageProjection poisoned;require(bad(source,poisoned,err)&&cp::projection_digest(poisoned,source,poisoned.digest,poll),
+        "construct valid checksummed nonfinite legacy record");
+    require(store.save_projection(key,poisoned,poll),"store synthetic invalid sidecar");
+    int encoded=0;
+    auto good=[&](const std::vector<uint8_t>& src,cp::ImageProjection& image,std::string& why){
+        ++encoded;bad(src,image,why);image.rows[0]=2.f;return true;
+    };
+    require(pb::prepare(cache,in,images,"finite",projection_dim,store.directory().string(),uint64_t{4}<<20,2,
+        &store,poll,good,100000,100000,false,true,prepared,stats,err)&&encoded==1&&stats.encoded==1,
+        "nonfinite cached projection discarded and encoded afresh");
+    require(prepared[0].rows&&(*prepared[0].rows)[0]==2.f,"finite canonical replacement only");
+    require(!store.projection_conflicts(key,prepared[0].span.digest),"invalid projection file removed");
+    std::puts("Hy4 vision rejects checksummed NaN/Inf projection rows on encode and native sidecar read");
+}
 } // namespace
 
 int main() try {
@@ -313,48 +664,95 @@ int main() try {
         for(int i=n-8;i<n;++i)if(i>=0){int k=i%8;ring[k*2]=i+2.f;ring[k*2+1]=i+3.f;ring_rot[k]=i+4.f;pos[k]=i;}
     };
     auto clear=[&] { global.fill(-1);rotary.fill(-1);ring.fill(-1);ring_rot.fill(-1);pos.fill(-1);pools.fill(-1);kv.len=idx.valid_pos=0; };
+    {
+        CacheDiagnostics timer;
+        timer.finish_prefill(42.125,true);
+        timer.first_output_ms=999.0; // lazy DFly load or sampling may occur here
+        timer.finish_prefill(1000.0,false);
+        require(timer.prefill_complete && timer.compute_ms==42.125 &&
+                timer.save_line().find("first_output_ms=999.000")!=std::string::npos,"completed prefill is independent of first-output time");
+        CacheDiagnostics cancelled;
+        cancelled.computed=4096;cancelled.finish_prefill(233.5,false);
+        require(!cancelled.prefill_complete && cancelled.compute_ms==233.5 &&
+                cancelled.first_output_ms==-1 && cancelled.computed==4096,"partial cancellation has measured prompt-phase time but no first output");
+    }
     auto poll=[] {return true;};
     {
         DiskCheckpoints disk(s);require(disk.enabled(),"disk enable");
         DiskCheckpoints other(s);require(!other.enabled(),"exclusive ownership");
-        state(8);disk.save(s,ids,8,{24,16,12,8},poll);
+        CacheDiagnostics lock,save;other.describe(lock);disk.describe(save);
+        require(std::string(lock.disk_store)=="locked","lock diagnostic is not a cache miss");
+        save.set_marks({24,16,12,8});
+        state(8);disk.save(s,ids,8,{24,16,12,8},poll,&save);
+        require(save.mark_text(true).find("8:saved")!=std::string::npos,"save outcome");
         // Existing live donor ends at 17 (unpooled carry=1); its aligned reuse
         // is 16. L=16 and prior=12 both have intact SWA tags, even though no
         // checkpoint existed when these marks were originally evaluated.
         state(17);idx.carry=1;counters={1,4};kv.len=16;
-        disk.save_available(s,ids,16,{24,16,12,8},poll);
+        disk.save_available(s,ids,16,{24,16,12,8},poll,&save);
         require(idx.valid_pos==16 && idx.carry==0 && counters[0]==0,"live donor carry rewound");
-        state(24);disk.save(s,ids,24,{24,16,12,8},poll);
-        require(disk.restore(s,ids,24,poll)==24,"don't replace equal live prefix");
+        state(24);disk.save(s,ids,24,{24,16,12,8},poll,&save);
+        disk.describe(save);
+        require(save.disk_files==4 && save.disk_evicted_now==0 && save.mark_text(true)=="24:saved,16:saved,12:saved,8:saved","save summary");
+        CacheDiagnostics d;
+        require(disk.restore(s,ids,24,poll,&d)==24,"don't replace equal live prefix");
+        require(std::string(d.disk_status)=="live_or_ram_wins" && d.disk_key_depth==24 && d.disk_attempted==0,"equal live depth reason");
     }
     clear();
     {
-        DiskCheckpoints disk(s);require(disk.restore(s,ids,0,poll)==24,"restart correct P");
+        DiskCheckpoints disk(s);CacheDiagnostics restart;disk.describe(restart);
+        require(disk.restore(s,ids,0,poll,&restart)==24,"restart correct P");
+        require(restart.disk_files==4 && restart.disk_key_matches==4 && restart.disk_exact_depth==24 &&
+                restart.disk_restored==24 && restart.disk_attempted==1,"restart exact depth and counts");
+        restart.reused=24;restart.prompt=32;
+        require(restart.restore_line().find("recalc_planned=8")!=std::string::npos &&
+                restart.restore_line().find(s.checkpoint_identity)==std::string::npos &&
+                restart.restore_line().find(s.checkpoint_dir)==std::string::npos,"numeric-only diagnostic output");
         require(kv.len==24 && idx.valid_pos==24 && counters[1]==6,"committed positions");
         for(int i=0;i<24;i++)require(global[i*2]==i+0.25f && rotary[i]==i+0.75f,"exact global");
         for(int i=16;i<24;i++)require(pos[i%8]==i && ring[(i%8)*2]==i+2.f,"exact wrapped ring");
         for(int i=0;i<12;i++)require(pools[i]==i+123.f,"exact pooled");
         auto edited=ids;edited[16]=999;
-        clear();require(disk.restore(s,edited,0,poll)==16,"edit preceding assistant reuses L");
+        CacheDiagnostics edit;clear();require(disk.restore(s,edited,0,poll,&edit)==16,"edit preceding assistant reuses L");
+        require(edit.disk_deepest==24 && edit.disk_key_depth==16 && edit.disk_exact_depth==16,"edit disk match depth");
         auto older=ids;older[13]=999;
         clear();require(disk.restore(s,older,0,poll)==12,"materialized earlier mark");
         for(int i=9;i<12;++i)require(pos[i%8]==i,"earlier mark ring needed tags");
         for(int v:pos)require(v<12 || v==KvCache::kInvalidPos,"future tags invalidated");
         auto truncated=ids;truncated.resize(12);
-        clear();require(disk.restore(s,truncated,0,poll)==8,"truncate older prefix");
-        clear();require(disk.restore(s,ids,0,[] {return false;})==0,"cancel before transfer");
+        CacheDiagnostics trunc;clear();require(disk.restore(s,truncated,0,poll,&trunc)==8,"truncate older prefix");
+        require(trunc.disk_eligible==1 && trunc.disk_restored==8,"truncation diagnostic");
+        CacheDiagnostics cancel;clear();require(disk.restore(s,ids,0,[] {return false;},&cancel)==0,"cancel before transfer");
+        require(std::string(cancel.disk_status)=="cancelled" && cancel.disk_attempted==0,"cancel reason");
     }
     // A changed identity cannot restore any snapshot. Test a corrupt payload
     // and fallback to the next valid shorter mark on a cold process.
     auto other=s;other.checkpoint_identity="changed vector";
-    {DiskCheckpoints disk(other);clear();require(disk.restore(other,ids,0,poll)==0,"identity mismatch");}
+    {DiskCheckpoints disk(other);CacheDiagnostics mismatch;clear();require(disk.restore(other,ids,0,poll,&mismatch)==0,"identity mismatch");
+     require(std::string(mismatch.disk_status)=="identity_or_prefix_mismatch" && mismatch.disk_eligible==4 &&
+             mismatch.disk_key_matches==0 && mismatch.disk_attempted==0,"name mismatch is not verified payload");}
     for(const auto& item:std::filesystem::directory_iterator(root/"strata-hy4-v1")) {
         if(item.path().filename().string().starts_with("mkv1-24-")) {
             std::fstream f(item.path(),std::ios::binary|std::ios::in|std::ios::out);
             f.seekg(-1,std::ios::end);char x;f.get(x);f.seekp(-1,std::ios::end);f.put(char(x^1));
         }
     }
-    {DiskCheckpoints disk(s);clear();require(disk.restore(s,ids,0,poll)==16,"corrupt P fallback");require(reset_count==1,"invalidate partially uploaded payload");}
+    {DiskCheckpoints disk(s);CacheDiagnostics corrupt;clear();require(disk.restore(s,ids,0,poll,&corrupt)==16,"corrupt P fallback");require(reset_count==1,"invalidate partially uploaded payload");
+     require(corrupt.disk_key_depth==24 && corrupt.disk_exact_depth==24 && corrupt.disk_restored==16 &&
+             corrupt.disk_rejected==1 && corrupt.disk_last_failed_depth==24 &&
+             std::string(corrupt.disk_failure)=="checksum_mismatch","corrupt payload and fallback diagnostics");}
+    {auto q=s;q.checkpoint_dir=(root/"quota").string();q.checkpoint_count=1;
+     DiskCheckpoints disk(q);CacheDiagnostics save;disk.describe(save);save.set_marks({8,16});
+     state(8);disk.save(q,ids,8,{8},poll,&save);
+     state(16);disk.save(q,ids,16,{16},poll,&save);disk.describe(save);
+     require(save.disk_evictions==1 && save.disk_evicted_now==1 && save.disk_files==1,"observed quota eviction");
+     auto old=ids;old.resize(12);CacheDiagnostics miss;disk.describe(miss);
+     clear();require(disk.restore(q,old,0,poll,&miss)==0 && std::string(miss.disk_status)=="no_shorter_mark" &&
+             miss.disk_evictions==1 && miss.disk_evicted_now==0,"observed eviction not claimed as historical miss cause");}
+    {auto q=s;q.checkpoint_dir.clear();DiskCheckpoints disk(q);CacheDiagnostics d;disk.describe(d);
+     require(std::string(d.disk_store)=="unconfigured","disabled store");}
+    {auto q=s;q.checkpoint_identity.clear();DiskCheckpoints disk(q);CacheDiagnostics d;disk.describe(d);
+     require(std::string(d.disk_store)=="unsupported_profile","unsupported profile store");}
     // A replacement of the same size and bytes still changes file identity.
     // The pre-load fingerprint would not agree with the post-load fingerprint.
     { DiskCheckpoints disk(s); require(disk.enabled(),"identity valid prior to swap");
@@ -390,13 +788,20 @@ int main() try {
         if(parked) {
             require(ram.resume(ls,nullptr,original,{999999,999998},true)==0 && ram.parked_count()==1,"park actual SWA image");
             li.valid_pos=0;
-            require(ram.resume(ls,nullptr,{},next,true)==988,"restore aligned older parked donor");
+            CacheDiagnostics d;
+            require(ram.resume(ls,nullptr,{},next,true,{},{},&d)==988,"restore aligned older parked donor");
+            require(d.ram_lcp==988 && d.ram_best==988 && std::string(d.source)=="ram","parked LCP and source");
             require(tags1[988%cap]==KvCache::kInvalidPos && tags2[988%cap]==KvCache::kInvalidPos,"parked restore invalidates future tags");
         } else {
-            require(ram.resume(ls,nullptr,original,next,true)==988,"first 1000->988 edit retains exact SWA");
+            CacheDiagnostics d;
+            require(ram.resume(ls,nullptr,original,next,true,{},{},&d)==988,"first 1000->988 edit retains exact SWA");
+            require(d.live_lcp==988 && d.live_best==988 && std::string(d.source)=="live","live LCP and source");
         }
         append_one();auto live_ids=next;live_ids.resize(989);
-        require(ram.resume(ls,nullptr,live_ids,second,true)==0,"second edit to 980: missing 469-471 must never hit live or parked");
+        CacheDiagnostics d;
+        require(ram.resume(ls,nullptr,live_ids,second,true,{},{},&d)==0,"second edit to 980: missing 469-471 must never hit live or parked");
+        require(d.live_lcp==980 && d.live_aligned==980 && d.live_best==0 &&
+                std::string(d.live_status)=="swa_gap" && std::string(d.source)=="none","raw LCP is not feasible SWA");
         require(livekv.len==0,"invalid SWA is reset before next request");
     }
     reset_live();tags2[480%cap]=KvCache::kInvalidPos;
@@ -414,6 +819,10 @@ int main() try {
     one_pass_case(root/"one-pass-180k",model,false,160000,180017,{180016,180000,176384,174008,160532},0);
     one_pass_case(root/"one-pass-262k",model,true,180000,262129,{262128,260128,247296,220532,180012},0);
     cancelled_capture(root/"one-pass-cancel",model);
+    vision_case(root/"vision-wide",model,96);
+    vision_case(root/"vision-tight",model,1);
+    vision_cancel_case(root/"vision-cancel",model);
+    vision_nonfinite_case(root/"vision-nonfinite");
     std::puts("Hy4 production disk adapter: append/edit/truncate/restart/ring/indexer/lock/identity/cancel/corruption/live carry/file replacement and one-pass marks passed");
     return 0;
 } catch(const std::exception& e) {std::fprintf(stderr,"%s\n",e.what());return 1;}

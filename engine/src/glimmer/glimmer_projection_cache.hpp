@@ -41,7 +41,7 @@ public:
     Value resolve(const ProjectionKey& key, const std::vector<uint8_t>& source, int dim,
                   const fs::path& dir, uint64_t disk_bytes, size_t kv_count,
                   ProjectionOrigin& origin, std::string& err, const Poll& poll, Encode&& encode, bool write_disk = true,
-                  const ProjectionProtection& protect = {}) {
+                  const ProjectionProtection& protect = {}, Store* borrowed = nullptr,bool finite_only=false) {
         err.clear();
         bool cancelled = false;
         const auto alive = [&] {
@@ -55,8 +55,10 @@ public:
         const auto disk = [&](const ImageProjection* write_if_missing) -> Disk {
             if (dir.empty() || !disk_bytes || !kv_count || !alive()) return {};
             try {
-                Store store(dir, disk_bytes, kv_count);
-                if (auto value = store.read_projection(key, source, dim, alive)) return {std::move(value), true};
+                std::unique_ptr<Store> owned;
+                if(!borrowed) owned=std::make_unique<Store>(dir,disk_bytes,kv_count);
+                Store& store=borrowed?*borrowed:*owned;
+                if (auto value = store.read_projection(key,source,dim,alive,finite_only)) return {std::move(value), true};
                 const bool saved = write_disk && write_if_missing && alive() &&
                     store.save_projection(key, *write_if_missing, alive, protect);
                 return {{}, saved};
@@ -97,6 +99,7 @@ public:
 
         auto image = std::make_shared<ImageProjection>();
         if (!encode(source, *image, err)) return {};
+        if (finite_only&&!image->finite()) {err="non-finite projected image rows";return {};}
         if (image->dim != dim || !image->valid()) {
             err = "invalid projected image geometry or size";
             return {};
@@ -147,7 +150,8 @@ public:
     bool active_projection(const ProjectionKey& key, const std::vector<uint8_t>& source, int dim,
                            const fs::path& dir, uint64_t disk_bytes, size_t kv_count,
                            const ProjectionProtection& protect, bool write_disk,
-                           PreparedImageProjection& out, ProjectionOrigin& origin, const Poll& poll) {
+                           PreparedImageProjection& out, ProjectionOrigin& origin, const Poll& poll,
+                           Store* borrowed = nullptr,bool finite_only=false) {
         const auto it = std::find_if(active_.begin(), active_.end(), [&](const auto& item) {
             return item.projection_key == key && item.elements ==
                 static_cast<uint64_t>(item.span.end) * dim;
@@ -161,8 +165,10 @@ public:
             // Another process may have published different exact rows.
             // Keep the live working set immutable; the normal locked
             // conflict check prevents publishing KV under the other variant.
-            Store store(dir, disk_bytes, kv_count);
-            if (store.read_projection(key, source, dim, poll)) return true;
+            std::unique_ptr<Store> owned;
+            if(!borrowed)owned=std::make_unique<Store>(dir,disk_bytes,kv_count);
+            Store& store=borrowed?*borrowed:*owned;
+            if (store.read_projection(key,source,dim,poll,finite_only)) return true;
             if (store.can_admit_projection(out.elements * sizeof(float), protect) &&
                 !(poll && !poll())) {
                 ImageProjection image;
@@ -359,14 +365,14 @@ struct ProjectionPreparation {
     uint64_t ram_bytes = 0, scratch_bytes = 0;
 };
 
-template<class Encode>
-bool prepare_projections(ProjectionCache& cache, const std::string& context, int dim,
+template<class SourceReader,class Encode>
+bool prepare_projection_sources(ProjectionCache& cache, const std::string& context, int dim,
                          const fs::path& dir, uint64_t disk_bytes, size_t kv_count,
-                         const std::vector<std::string>& paths, std::vector<PreparedImageProjection>& out,
+                         size_t source_count, SourceReader&& read_source, std::vector<PreparedImageProjection>& out,
                          ProjectionPreparation& stats, std::string& err, const Poll& poll, Encode&& encode,
                          uint64_t ram_limit = kMaxProjectedRowsBytes,
                          uint64_t scratch_limit = uint64_t{1} << 30, bool write_disk = true,
-                         bool retain = true) {
+                         bool retain = true, Store* borrowed = nullptr,bool finite_only=false) {
     out.clear();
     err.clear();
     stats = {};
@@ -376,18 +382,17 @@ bool prepare_projections(ProjectionCache& cache, const std::string& context, int
     std::vector<std::pair<ProjectionKey, size_t>> unique;
     ProjectionProtection protect;
     std::vector<uint8_t> bytes;
-    const auto source_key = [&](const std::string& path, ProjectionKey& key) {
+    const auto source_key = [&](size_t index, ProjectionKey& key) {
         if (poll && !poll()) { err = "cancelled"; return false; }
-        if (!read_semantic_image_bytes(fs::path(std::u8string(path.begin(), path.end())), bytes, err))
-            return false;
+        if (!read_source(index,bytes,err)) return false;
         if (!projection_key(context, bytes, key, poll)) { err = "cancelled"; return false; }
         return true;
     };
     // Mark every requested key *before* admitting any projection. A miss
     // near the front must not evict an exact hit later in the same scan.
-    for (size_t i = 0; i < paths.size(); ++i) {
+    for (size_t i = 0; i < source_count; ++i) {
         ProjectionKey key{};
-        if (!source_key(paths[i], key)) return false;
+        if (!source_key(i, key)) return false;
         const auto hit = std::find_if(unique.begin(), unique.end(), [&](const auto& item) { return item.first == key; });
         if (hit != unique.end()) {
             sources.push_back({key, hit->second});
@@ -429,25 +434,25 @@ bool prepare_projections(ProjectionCache& cache, const std::string& context, int
         }
         return put_spill(image);
     };
-    for (size_t i = 0; i < paths.size(); ++i) {
+    for (size_t i = 0; i < source_count; ++i) {
         const auto& src = sources[i];
         if (src.index < prepared.size()) {
             // Even repeated paths are revalidated across the preflight
             // boundary; a changed file must not inherit the previous rows.
             ProjectionKey current{};
-            if (!source_key(paths[i], current)) return false;
+            if (!source_key(i, current)) return false;
             if (current != src.key) { err = "image file changed after cache preflight"; return false; }
             continue;
         }
         ProjectionKey current{};
-        if (!source_key(paths[i], current)) return false;
+        if (!source_key(i, current)) return false;
         if (current != src.key) { err = "image file changed after cache preflight"; return false; }
         ProjectionOrigin where{};
         PreparedImageProjection result;
         if (!cache.active_projection(src.key, bytes, dim, dir, disk_bytes, kv_count, protect,
-                                     write_disk, result, where, poll)) {
+                                     write_disk,result,where,poll,borrowed,finite_only)) {
             auto image = cache.resolve(src.key, bytes, dim, dir, disk_bytes, kv_count, where, err, poll,
-                                       encode, write_disk, protect);
+                                       encode,write_disk,protect,borrowed,finite_only);
             if (!image) return false;
             result = prepared_projection(src.key, image);
         }
@@ -480,12 +485,43 @@ bool prepare_projections(ProjectionCache& cache, const std::string& context, int
     return true;
 }
 
+template<class Encode>
+bool prepare_projections(ProjectionCache& cache, const std::string& context, int dim,
+                         const fs::path& dir, uint64_t disk_bytes, size_t kv_count,
+                         const std::vector<std::string>& paths, std::vector<PreparedImageProjection>& out,
+                         ProjectionPreparation& stats, std::string& err, const Poll& poll, Encode&& encode,
+                         uint64_t ram_limit = kMaxProjectedRowsBytes,
+                         uint64_t scratch_limit = uint64_t{1} << 30, bool write_disk = true,
+                         bool retain = true) {
+    auto reader=[&](size_t index,std::vector<uint8_t>& bytes,std::string& why) {
+        const auto& path=paths[index];
+        return read_semantic_image_bytes(fs::path(std::u8string(path.begin(),path.end())),bytes,why);
+    };
+    return prepare_projection_sources(cache,context,dim,dir,disk_bytes,kv_count,paths.size(),reader,out,
+        stats,err,poll,std::forward<Encode>(encode),ram_limit,scratch_limit,write_disk,retain);
+}
+
+inline bool projection_working_set_size(const std::vector<PreparedImageProjection>& images,int depth,
+                                        uint64_t& bytes,size_t& count) {
+    ProjectionProtection keys;bytes=0;
+    for(const auto& image:images) {
+        if(image.span.end>depth)break;
+        auto name=Store::projection_file_name(image.projection_key);
+        if(std::find(keys.begin(),keys.end(),name)!=keys.end())continue;
+        keys.push_back(std::move(name));
+        const auto n=Store::projection_disk_bytes(image.elements*sizeof(float));
+        if(n>std::numeric_limits<uint64_t>::max()-bytes)return false;
+        bytes+=n;
+    }
+    count=keys.size();return true;
+}
 enum class RestartProjectionStatus { Complete, Quota, Io };
 
 inline RestartProjectionStatus persist_working_set(
     Store& store, const fs::path& dir, const std::vector<PreparedImageProjection>& images,
     int dim, int depth, uint64_t checkpoint_bytes, const std::string& checkpoint_name,
-    ProjectionProtection& protected_rows, uint64_t& bytes, const Poll& poll) {
+    ProjectionProtection& protected_rows, uint64_t& bytes, const Poll& poll,
+    const std::vector<std::string>& preferred_kv = {}) {
     ProjectionProtection keys;
     std::vector<const PreparedImageProjection*> missing;
     uint64_t missing_bytes = 0;
@@ -509,7 +545,7 @@ inline RestartProjectionStatus persist_working_set(
     if (!store.projection_working_set_fits(keys.size(), bytes, checkpoint_bytes))
         return RestartProjectionStatus::Quota;
     if (!missing.empty() && !store.reserve_projection_working_set(keys, bytes, missing_bytes,
-                                            missing.size(), checkpoint_bytes, checkpoint_name))
+                                            missing.size(), checkpoint_bytes, checkpoint_name, preferred_kv))
         return RestartProjectionStatus::Io;
     for (const auto* image : missing) {
         if (poll && !poll()) return RestartProjectionStatus::Io;

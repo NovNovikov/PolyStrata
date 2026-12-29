@@ -3,6 +3,7 @@
 // Matches vision_gguf.cu / vision_kernels.cuh layer-for-layer on mmproj-Hy4.1-flash-bf16.gguf.
 #include "strata/hy4flash_gguf/vision.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "vision_weights.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -31,38 +32,11 @@ constexpr int kEdge   = 128;
 
 enum class CpuAct : int { Linear = 0, GeluTanh = 1, GeluErf = 2 };
 
-inline float bf16_to_f32(uint16_t u) {
-    uint32_t bits = static_cast<uint32_t>(u) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(float));
-    return f;
-}
-
-inline float fp16_to_f32(uint16_t h) {
-    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-    const uint32_t exp  = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
-    const uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
-    uint32_t bits = 0;
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            float v = std::ldexp(static_cast<float>(mant), -24);
-            return sign ? -v : v;
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(float));
-    return f;
-}
+using namespace vision_weights;
 
 struct MatrixView {
     const uint8_t* data = nullptr;
-    uint32_t type = 0;   // 0=F32, 1=F16, 30=BF16
+    uint32_t type = 0;   // 0=F32, 1=F16, 8=Q8_0, 30=BF16
     int in_dim = 0;
     int out_dim = 0;
 };
@@ -71,6 +45,7 @@ struct CpuWeights {
     GgufFile file;
     float epsilon = 1e-6f;
     std::map<std::string, const float*> vectors;
+    std::map<std::string,std::vector<float>> converted_vectors;
     std::map<std::string, MatrixView> matrices;
 
     explicit CpuWeights(const std::string& path) : file(path) {
@@ -94,25 +69,28 @@ struct CpuWeights {
             if (meta("clip.vision." + key).num() != value)
                 throw std::runtime_error("unsupported hy4-flash mmproj " + key);
         }
+        for(auto key:{"clip.vision.image_mean","clip.vision.image_std"}) {
+            const auto& v=meta(key);
+            if(v.count!=3||!std::all_of(v.items.begin(),v.items.end(),[](auto& x){return x.num()==0.5;}))
+                throw std::runtime_error("unsupported hy4-flash mmproj image normalization");
+        }
         epsilon = static_cast<float>(meta("clip.vision.attention.layer_norm_epsilon").num());
         if (!(epsilon > 0.0f && std::isfinite(epsilon)) || !meta("clip.use_gelu").u)
             throw std::runtime_error("unsupported hy4-flash mmproj normalization or activation");
 
         auto tensor = [&](const std::string& name, std::vector<uint64_t> dims, bool matrix = false,
                           int in_d = 0, int out_d = 0) {
-            auto t = file.find(name);
-            if (!t || t->shape != dims || (t->type != 0 && !(matrix && (t->type == 1 || t->type == 30))))
-                throw std::runtime_error("missing or incompatible mmproj tensor: " + name);
-            const size_t n = static_cast<size_t>(t->elements());
-            const size_t bytes = n * (t->type == 0 ? 4u : 2u);
-            const auto start = file.data_start(), size = file.file_size();
-            if (start > size || t->offset > size - start || bytes > size - start - t->offset)
-                throw std::runtime_error("truncated mmproj tensor: " + name);
-            const uint8_t* src = file.tensor_data(*t);
-            if (!matrix) {
-                vectors.emplace(name, reinterpret_cast<const float*>(src));
+            const auto checked=check_tensor(file,name,dims,matrix);
+            const auto type=checked.info->type;
+            const auto* src=file.tensor_data(*checked.info);
+            if(!matrix) {
+                if(type==0)vectors.emplace(name,reinterpret_cast<const float*>(src));
+                else {
+                    auto& decoded=converted_vectors.emplace(name,convert_vector(src,checked.elements,type)).first->second;
+                    vectors.emplace(name,decoded.data());
+                }
             } else {
-                matrices.emplace(name, MatrixView{src, t->type, in_d, out_d});
+                matrices.emplace(name,MatrixView{src,type,in_d,out_d});
             }
         };
 
@@ -297,6 +275,11 @@ void cpu_linear(const CpuWeights& w, const std::string& name, const float* x, fl
                         if (residual) v += yr[o];
                         yr[o] = apply_act(v, act);
                     }
+                } else if(mv.type==8) {
+                    for(int o=0;o<out_d;++o) {
+                        float v=dot_q8(xr,mv.data,size_t(o)*in_d,in_d)+bias[o];
+                        if(residual)v+=yr[o];yr[o]=apply_act(v,act);
+                    }
                 } else {
                     const auto* wt = reinterpret_cast<const float*>(mv.data);
                     for (int o = 0; o < out_d; ++o) {
@@ -325,6 +308,11 @@ void cpu_linear(const CpuWeights& w, const std::string& name, const float* x, fl
                         float v = dot_f32_f16(xr, wt + static_cast<size_t>(o) * in_d, in_d) + bias[o];
                         if (residual) v += yr[o];
                         yr[o] = apply_act(v, act);
+                    }
+                } else if(mv.type==8) {
+                    for(int o=o0;o<o1;++o) {
+                        float v=dot_q8(xr,mv.data,size_t(o)*in_d,in_d)+bias[o];
+                        if(residual)v+=yr[o];yr[o]=apply_act(v,act);
                     }
                 } else {
                     const auto* wt = reinterpret_cast<const float*>(mv.data);
@@ -395,7 +383,7 @@ void cpu_attention(const float* q, const float* k, const float* v, float* out, i
     });
 }
 
-void encode_one_image_cpu(const CpuWeights& w, const CpuPictureInput& pic, float* result, int n_threads) {
+void encode_one_image_cpu(const CpuWeights& w, const CpuPictureInput& pic, float* result, int n_threads,const VisionPoll& poll={}) {
     const int width = pic.width, height = pic.height;
     const int gw = width / 16, gh = height / 16;
     const int n = gw * gh;
@@ -450,6 +438,7 @@ void encode_one_image_cpu(const CpuWeights& w, const CpuPictureInput& pic, float
     std::vector<float> work(static_cast<size_t>(n) * kFfn);
 
     for (int i = 0; i < kLayers; ++i) {
+        if(poll&&!poll())throw std::runtime_error("cancelled");
         const std::string p = "v.blk." + std::to_string(i) + ".";
         cpu_layernorm(x.data(), w.vec(p + "ln1.weight"), w.vec(p + "ln1.bias"), norm_x.data(), n, w.epsilon, n_threads);
         cpu_linear(w, p + "attn_q", norm_x.data(), q.data(), n, kHidden, kHidden, CpuAct::Linear, false, n_threads);
@@ -499,6 +488,25 @@ void encode_one_image_cpu(const CpuWeights& w, const CpuPictureInput& pic, float
 
 }  // namespace
 
+namespace {
+struct CpuVisionSession final : CpuVisionEncoder {
+    CpuWeights weights;
+    int threads;
+    explicit CpuVisionSession(const std::string& shard):weights(shard),
+        threads(int(std::max(1u,std::min(std::thread::hardware_concurrency()?std::thread::hardware_concurrency():4u,16u)))) {}
+    bool encode(const CpuPictureInput& image,std::vector<float>& out,std::string& error,const VisionPoll& poll) override {
+        try {
+            out.resize(size_t(image.rows())*kOutput);
+            encode_one_image_cpu(weights,image,out.data(),threads,poll);
+            return true;
+        } catch(const std::exception& e){error=e.what();return false;}
+    }
+};
+}
+std::unique_ptr<CpuVisionEncoder> make_cpu_vision_encoder(const std::string& shard,std::string& error) {
+    try{return std::make_unique<CpuVisionSession>(shard);}
+    catch(const std::exception& e){error=e.what();return nullptr;}
+}
 bool encode_pictures_cpu(const std::string& shard, const std::vector<CpuPictureInput>& images,
                          std::vector<float>& out_rows, std::string& error) {
     try {
