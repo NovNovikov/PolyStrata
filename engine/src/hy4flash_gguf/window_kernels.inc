@@ -2,12 +2,18 @@
 // original token/rank output layout and the exact per-expert reduction kernels.
 __global__ void window_publish_k(WindowMailbox* m,const int32_t* ids,int n) {
     const int i=threadIdx.x;if(i<n)m->ids[i]=ids[i];
-    if(i==0){m->stall[0]=0;m->stall[1]=0;}
+    if(i==0){m->stall[0]=0;m->stall[1]=0;m->stall[2]=0;}
     __syncthreads();__threadfence_system();__syncthreads();
     if(i==0){const uint32_t e=m->request+1;if(!e)m->error=1;else m->request=e;}
 }
 __global__ void window_plan_k(WindowMailbox* m,int32_t* indices,int n) {
-    if(threadIdx.x==0)while(m->plan_ready<m->request&&!m->error)STRATA_HY4_NAP(128);
+    if(threadIdx.x==0) {
+        if(m->measure_plan) {
+            const long long t0=clock64();
+            while(m->plan_ready<m->request&&!m->error)STRATA_HY4_NAP(128);
+            m->stall[2]=static_cast<unsigned long long>(clock64()-t0);
+        } else while(m->plan_ready<m->request&&!m->error)STRATA_HY4_NAP(128);
+    }
     __syncthreads();__threadfence_system();
     for(int i=threadIdx.x;i<n;i+=blockDim.x)indices[i]=m->error?-1:((volatile int32_t*)m->index)[i];
 }

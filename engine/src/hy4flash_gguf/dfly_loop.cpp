@@ -42,6 +42,9 @@ struct DflyPerfScope {
         double propose_ms=0,verify_ms=0,rewind_ms=0,promotion_ms=0;
         OffloadCounters verify{},rewind{};
         WindowPerfCounters supply{};
+        std::array<uint64_t,6> execution{};
+        std::array<uint64_t,4> sources{};
+        uint64_t timing_samples=0;
     };
     bool enabled=perf_on();
     // Index zero is a round aborted before a verification width was selected.
@@ -77,8 +80,11 @@ struct DflyPerfScope {
                 "rewind_expert_h2d=%llu rewind_resident_h2d=%llu rewind_resident_d2h=%llu "
                 "window_layers=%llu window_entries=%llu window_unique=%llu dma_jobs=%llu "
                 "hits=%llu misses=%llu cpu_unique=%llu cpu_rows=%llu cpu_wall_ms=%.3f "
-                "copy_wall_ms=%.3f cpu_wait_ms_est=%.3f pcie_wait_ms_est=%.3f "
-                "width_split_probes=%llu w1_broadcast_layers=%llu\n",
+                "copy_wall_ms=%.3f cpu_wait_ms_est=%.3f pcie_wait_ms_est=%.3f plan_wait_ms_est=%.3f plan_wait_measured_layers=%llu "
+                "width_split_probes=%llu w1_broadcast_layers=%llu "
+                "exec_eager=%llu exec_warmup=%llu exec_instantiate=%llu exec_replay=%llu exec_retry=%llu "
+                "supply_regular=%llu supply_offload=%llu supply_l2_cold=%llu supply_l2_warm=%llu "
+                "joint_timing_samples=%llu l2_hits=%llu l2_read_d2d=%llu l2_fills=%llu l2_write_d2d=%llu l2_evicted=%llu\n",
                 i,u(a.rounds),u(a.completed),u(a.incomplete),u(a.cancelled),
                 u(w.attempts),u(w.verifies),u(w.verifies*i),u(w.attempts*i),u(w.rewinds),
                 a.total_round_ms,u(a.emitted_calls),u(a.emit_continue),
@@ -88,8 +94,15 @@ struct DflyPerfScope {
                 u(w.rewind.expert_bytes),u(w.rewind.resident_miss_h2d),u(w.rewind.resident_eviction_d2h),
                 u(w.verify.window_layers),u(w.verify.window_entries),u(w.verify.window_unique),u(w.verify.transfers),
                 u(w.verify.hits),u(w.verify.misses),u(w.supply.cpu_unique),u(w.supply.cpu_rows),w.supply.cpu_wall_ms,
-                w.supply.copy_wall_ms,w.supply.cpu_wait_ms_est,w.supply.pcie_wait_ms_est,
-                u(w.supply.width_probes),u(w.supply.w1_broadcast_layers));
+                w.supply.copy_wall_ms,w.supply.cpu_wait_ms_est,w.supply.pcie_wait_ms_est,w.supply.plan_wait_ms_est,u(w.supply.plan_wait_measured_layers),
+                u(w.supply.width_probes),u(w.supply.w1_broadcast_layers),
+                u(w.execution[int(DflyExec::eager)]),u(w.execution[int(DflyExec::warmup)]),
+                u(w.execution[int(DflyExec::instantiate)]),u(w.execution[int(DflyExec::replay)]),
+                u(w.execution[int(DflyExec::retry)]),
+                u(w.sources[int(DflySupply::regular)]),u(w.sources[int(DflySupply::offloaded)]),
+                u(w.sources[int(DflySupply::l2_cold)]),u(w.sources[int(DflySupply::l2_warm)]),
+                u(w.timing_samples),u(w.supply.l2_hits),u(w.supply.l2_read),
+                u(w.supply.l2_fills),u(w.supply.l2_write),u(w.supply.l2_evicted));
         }
     }
 };
@@ -135,6 +148,8 @@ const char* dfly_finish_name(DflyFinish f) {
 }
 
 bool dfly_runtime_init(DflyRuntime& rt, const Geometry& g, std::string& err) {
+    rt.joint_costs.reset();
+    rt.cost_residency=nullptr;
     const int n_blk = (int) g.layers.size() - g.n_mtp_blocks;
     for (DflyCapture* c : {&rt.tail, &rt.win}) {
         c->sel_blocks.clear();
@@ -159,6 +174,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     const auto fail = [&](const std::string& why) {
         rt.drafter.drop_pending();
         rt.trusted = false;
+        rt.joint_costs.reset();
         std::string e2;
         const DflyResetResult rr = dfly_abort_reset(dense, cache, e2);
         if (rr == DflyResetResult::clean) {
@@ -198,7 +214,6 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     }();
     const bool explore=explore_option && req.window==DflyWindow::confidence &&
                        kseq.ks.empty() && kvseq.ks.empty();
-    DflyConfidenceGate gate(gcfg, &rt.verify_costs, explore);
     DflyPerfScope perf;
     if (!rt.trusted && cache.len != 0) {
         err = "dfly: the cache is not trusted after an earlier failure; start from position 0";
@@ -312,6 +327,18 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     if(const char* why=dfly_deferred_path_error(fo.dfly_defer_expert_promotion,complete_tier,no_window,available))
         return fail(std::string("dfly: ")+why); // before any draw or emitted token
     const bool offload_verify = !no_window && !complete_tier;
+    if(explore) {
+        const unsigned mode=unsigned(offload_verify)|(unsigned(fo.dfly_defer_expert_promotion)<<1)|
+            (unsigned(fo.decode_graphs)<<2)|(unsigned(req.device_logits)<<3)|
+            (unsigned(fo.resident_experts_full_ram)<<4)|(unsigned(fo.gpu_mode)<<5);
+        if(!rt.joint_costs || rt.cost_residency!=&dense || rt.cost_target!=gguf || rt.cost_draft!=req.draft_path ||
+           rt.cost_tier_bytes!=dense.tier_bytes || rt.cost_slots!=dense.tier_slots || rt.cost_mode!=mode) {
+            rt.joint_costs=std::make_unique<DflyAdaptiveCosts>();
+            rt.cost_residency=&dense;
+            rt.cost_target=gguf;rt.cost_draft=req.draft_path;
+            rt.cost_tier_bytes=dense.tier_bytes;rt.cost_slots=dense.tier_slots;rt.cost_mode=mode;
+        }
+    }
     if (offload_verify && !expert_window_enabled()) {
         err = "dfly: a partial expert tier requires the offload verification window "
               "(STRATA_HY4_FLASH_WINDOW=1, STRATA_HY4_FLASH_ASYNC_MOE=1, STRATA_DF_PDL=0)";
@@ -340,6 +367,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     DflyContext ctx;
     if (!dfly_context_from_capture(rt.tail, 0, layers, ctx, err)) return fail("dfly: " + err);
 
+    DflyConfidenceGate gate(gcfg,&rt.verify_costs,explore,explore?rt.joint_costs.get():nullptr);
     const auto t_dec = std::chrono::steady_clock::now();
     int32_t draft[DflyDrafter::kMaxK];
     float conf[DflyDrafter::kMaxK];
@@ -384,6 +412,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         }
         // How many of the k drafts the verify takes: all of them, or the confidence gate's (or the hook's) prefix.
         int kv = k;
+        if(explore)gate.position(a);
         const bool comparable=k==eff_max;
         if (k > 0 && !kvseq.ks.empty()) kv = std::min(k, kvseq.at(round_index));
         else if (k > 0 && req.window == DflyWindow::confidence) kv = gate.choose(conf, k, comparable);
@@ -409,6 +438,13 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.logits_last_only = false;
         co.device_logits_out = req.device_logits ? &dlg : nullptr;
         co.dfly = &rt.win;
+        DflyTimingSample verify_execution;
+        co.dfly_timing=(explore || perf.enabled)?&verify_execution:nullptr;
+        // The supplier can run one neighboring split on a designated round,
+        // never simultaneously with the outer width probe.
+        co.dfly_coordinate_split=explore;
+        co.dfly_split_probe=explore && comparable && !fell_back && !probed && k>0 &&
+                            kseq.ks.empty() && kvseq.ks.empty();
         // With offloaded experts use the target's ordinary speculative verification window.
         // The capture still records all candidate rows for Dfly's next proposal and rewind.
         co.speculative = offload_verify;
@@ -451,6 +487,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const auto after_verify=dense.offload;
         if(perf.enabled) {
             ++width.verifies;
+            ++width.execution[int(verify_execution.execution)];
+            ++width.sources[int(verify_execution.supply)];
             accumulate_offload(width.verify,offload_since(before_verify,after_verify));
         }
         if(before_supply_valid) {
@@ -460,10 +498,17 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             d.cpu_rows+=after_supply.cpu_rows-before_supply.cpu_rows;
             d.width_probes+=after_supply.width_probes-before_supply.width_probes;
             d.w1_broadcast_layers+=after_supply.w1_broadcast_layers-before_supply.w1_broadcast_layers;
+            d.l2_hits+=after_supply.l2_hits-before_supply.l2_hits;
+            d.l2_read+=after_supply.l2_read-before_supply.l2_read;
+            d.l2_fills+=after_supply.l2_fills-before_supply.l2_fills;
+            d.l2_write+=after_supply.l2_write-before_supply.l2_write;
+            d.l2_evicted+=after_supply.l2_evicted-before_supply.l2_evicted;
             d.cpu_wall_ms+=after_supply.cpu_wall_ms-before_supply.cpu_wall_ms;
             d.copy_wall_ms+=after_supply.copy_wall_ms-before_supply.copy_wall_ms;
             d.cpu_wait_ms_est+=after_supply.cpu_wait_ms_est-before_supply.cpu_wait_ms_est;
             d.pcie_wait_ms_est+=after_supply.pcie_wait_ms_est-before_supply.pcie_wait_ms_est;
+            d.plan_wait_ms_est+=after_supply.plan_wait_ms_est-before_supply.plan_wait_ms_est;
+            d.plan_wait_measured_layers+=after_supply.plan_wait_measured_layers-before_supply.plan_wait_measured_layers;
         }
 
         const auto rewind=[&](int keep) {
@@ -579,10 +624,15 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         // Whole engine round, including SWA journal, sampler, rewind and
         // new capture context; output sinks may block independently.
         const double engine_round_ms=explore?ms_since(t_round):round_ms;
-        if(train_gate && explore)
-            gate.observe(conf,kv,m,r,engine_round_ms-propose_ms,engine_round_ms,comparable && !finished);
-        if(explore && offload_verify && !fell_back)
+        if(train_gate && explore) {
+            gate.observe(conf,kv,m,r,engine_round_ms-propose_ms,engine_round_ms,
+                         comparable && !finished,&verify_execution);
+            if(perf.enabled && comparable && !finished && verify_execution.comparable())++width.timing_samples;
+        }
+        if(explore && offload_verify && !fell_back && verify_execution.comparable()) {
+            explore_cap.regime(4u*unsigned(verify_execution.execution)+unsigned(verify_execution.supply));
             explore_cap.observe(kv,m,r,engine_round_ms,comparable && !finished);
+        }
         perf_round.stop_clock();
         for (int j = 0; j < m; ++j) {
             produced.push_back(out[(std::size_t) j]);

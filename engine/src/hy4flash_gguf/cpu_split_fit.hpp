@@ -1,5 +1,6 @@
 #pragma once
 #include "strata/hy4flash_gguf/pcie_model.hpp"
+#include "strata/hy4flash_gguf/window_cpu_policy.hpp"
 
 
 #include <algorithm>
@@ -107,13 +108,14 @@ struct CpuSplitFit {
         return "unknown";
     }
 
-    void solve(PcieModel& model) const {
+    void solve(PcieModel& model,bool solve_gpu=true) const {
         if (mode != Mode::Bounded) {
-            model.solve();
+            model.solve_cpu();
+            if(solve_gpu)model.solve_gpu();
             apply_pcie_guard(model);
             return;
         }
-        model.solve_gpu();
+        if(solve_gpu)model.solve_gpu();
         if (model.ncpu < 8) {
             link_beats_cpu = false;
             return;
@@ -172,6 +174,10 @@ struct CpuSplitFit {
 
     void sample(PcieModel& model, int cpu, int gpu, double cpu_ms, double gpu_ms) {
         model.sample_gpu(gpu, gpu_ms);
+        sample_cpu(model,cpu,gpu,cpu_ms);
+    }
+
+    void sample_cpu(PcieModel& model,int cpu,int gpu,double cpu_ms) {
         if (!cpu) {
             model.sample_cpu(0, gpu, cpu_ms);
             return;
@@ -244,6 +250,54 @@ private:
             fit.solve_cpu();
         }
         model = fit;
+    }
+};
+
+// Ordinary overlay policy is separate from the PCIe-only estimator. Preserve
+// the existing selectable CPU regression and adaptive experiments, but fit
+// GPU branch cost against actual H2D and D2D bytes/calls, not total misses.
+struct OrdinaryTierFit {
+    WindowWidthFit width;
+    PcieModel cpu_model;
+    CpuSplitFit cpu_fit;
+    CpuSplitProbe cpu_probe;
+    bool configured=false;
+    unsigned solves=0;
+
+    void configure(const CpuSplitFit& fit,const CpuSplitProbe& probe) {
+        if(configured)return;
+        configured=true;
+        cpu_fit.mode=fit.mode;cpu_fit.pcie_guard=fit.pcie_guard;
+        cpu_probe.enabled=probe.enabled;cpu_probe.pcie_guard=probe.pcie_guard;
+        cpu_model.on=true;
+    }
+    template<std::size_t N>
+    int choose(int missing,int l2,int feasible,int fallback,const std::array<int,N>& rows,
+               double expert_mib,double victim_mib) {
+        // CPU fit uses actual H2D job count, whereas the supplier fit uses MiB.
+        if(expert_mib>0)width.supplier.cpu.d=cpu_model.d/expert_mib;
+        int count=width.choose_supplier(missing,l2,feasible,fallback,rows,expert_mib,victim_mib,true,1);
+        if(cpu_probe.enabled)count=cpu_probe.choose(count,feasible,cpu_model);
+        return count;
+    }
+    void observe(int cpu_rows,int h2d_jobs,int gpu_jobs,int fills,const WindowSupplierWork& work,
+                 double cpu_ms,double gpu_ms,double expert_mib) {
+        if(cpu_probe.enabled)cpu_probe.observe(cpu_model,cpu_rows,h2d_jobs,cpu_ms);
+        cpu_fit.sample_cpu(cpu_model,cpu_rows,h2d_jobs,cpu_ms);
+        ++cpu_model.ngpu;cpu_model.ngpu_p+=h2d_jobs>0;
+        auto& m=width.supplier;
+        m.cpu.ncpu=cpu_model.ncpu;
+        m.observe(cpu_rows,work,fills,gpu_jobs,cpu_ms,gpu_ms,0,0,false,false);
+        if(!m.dirty)return;
+        m.publish(false);
+        if(!m.ready)return;
+        // Give the existing optional PCIe guard the fitted H2D marginal
+        // only; D2D reads and admission writes are not PCIe bandwidth.
+        cpu_model.g0=m.coeff[0];cpu_model.g=m.coeff[1]*expert_mib+m.coeff[3];
+        cpu_fit.solve(cpu_model,false);
+        m.cpu.a=cpu_model.a;m.cpu.c=cpu_model.c;
+        m.cpu.d=expert_mib>0?cpu_model.d/expert_mib:0;
+        ++solves;
     }
 };
 

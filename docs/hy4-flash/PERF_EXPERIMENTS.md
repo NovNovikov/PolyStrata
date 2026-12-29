@@ -81,3 +81,53 @@ greedy equivalence is expected, and next-turn results after restore, edit,
 restart, cancellation and repeated 4K/75K contexts. GPU/CPU numerical rounding
 may vary where assignment is changed; never infer numerical equality from
 matching output lengths. Test no flags before choosing a new default.
+
+### Combining offload experiments
+
+With width balancing and the extra expert cache both active, the supplier
+keeps exact-key L2 hits on the GPU. This is also mandatory with fixed/ratio,
+width-fit off, and cold-first off/on: only RAM misses are CPU candidates;
+row caps and free primary-slot preference still apply. In auto mode without
+width fitting, the existing early/late feedback governs the CPU cap rather
+than contaminating the legacy pure-PCIe regression with D2D jobs. The
+source-aware width fit models host upload, device copy, submission and CPU
+work from completed windows, using mailbox wait estimates to price
+overlap. The supplier protects all L2 readers across staging phases. Admission
+is restricted to previously reused weights, with a bounded write budget and
+no speculative overflow fills. A prefill loan still invalidates the bank.
+The ordinary one-token async path (including DFly off) also classifies L2
+readers before CPU assignment. They remain GPU jobs; the ratio counts all
+primary misses, but only host misses compete for the CPU cap. The auto fit
+uses actual H2D and D2D bytes and admission calls, with separate CPU fitting
+and the existing CPU guard/probe settings. `HY4_FLASH_CPU_TIER_FIT` reports
+its source-aware fit by expert pool; the legacy PCIe-only coefficients are
+not measurements of the L2 path.
+
+DFly Explore learns timing separately by actual eager or replay execution,
+supplier/cache state, prefix-depth range and number of drafts proposed. Warmup,
+graph instantiation, graph fallback and supplier-probe rounds cannot set
+steady-state width costs. The supplier can try one neighboring split on selected
+rounds without also probing the verify width. Timing survives between comparable
+requests; confidence calibration is still fresh per request.
+
+With perf stats enabled, the existing `HY4_PERF_DFLY_WIDTH` line also reports
+execution mode counts, L2 source state counts, L2 reads and admission writes,
+and how many rounds supplied width-training timing. These measurements do not
+establish a performance improvement without a GPU run.
+
+The joint fit records plan-publication wait separately from staging wait; the
+CPU merge wait is after both. Early CPU completion establishes only a lower
+bound on overlap, not a measured late-arrival duration. Coordinated supplier
+probes rotate across router layers for each width and execution class, including
+committed turns where the selected layer has no feasible neighbor. The
+supplier's bounded cadence stays with native residency, separately for
+actual width, eager/replay, cache state and deferred-promotion policy; both
+the cadence and layer cursor are separate for each bucket. Short chats
+do not reset it. Outer-width probe rounds are excluded. Only successful
+nonempty commits consume a scheduled turn.
+
+Sparse prefill remains opt-in and is not recommended as a speed optimization.
+In the RTX 4090 experiment at commit 342adfe3, it did not reproduce any of
+the nine control outputs (7,944 vs 6,846 total generated tokens); warm prefill
+was 149.2 vs 527.7 tokens/s. This does not by itself prove an arithmetic error,
+but exact output parity is unverified. It is not part of the five-flag combo.

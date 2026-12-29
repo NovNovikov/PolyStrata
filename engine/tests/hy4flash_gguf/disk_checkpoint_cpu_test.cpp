@@ -1,6 +1,7 @@
 // CPU memory oracle for the production DiskCheckpoints adapter. No model or GPU;
 // the test links the same conversation_cache.cpp and uses host buffers in place of device memory.
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
+#include "strata/hy4flash_gguf/checkpoint_env.hpp"
 #include "strata/hy4flash_gguf/prefill_checkpoint.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
 #include "strata/hy4flash_gguf/serve_protocol.hpp"
@@ -677,6 +678,49 @@ int main() try {
                 cancelled.first_output_ms==-1 && cancelled.computed==4096,"partial cancellation has measured prompt-phase time but no first output");
     }
     auto poll=[] {return true;};
+    {
+        auto canonical=[](std::vector<std::string> raw,bool win) {
+            std::vector<char*> vars;
+            for(auto& text:raw)vars.push_back(text.data());
+            vars.push_back(nullptr);
+            std::vector<std::string> out;
+            const bool valid=hy4_checkpoint_env(vars.data(),win,out);
+            return std::pair{valid,out};
+        };
+        auto identity=[&](std::vector<std::string> raw,bool win) {
+            auto [ok,values]=canonical(std::move(raw),win);
+            require(ok,"canonical environment");
+            cp::NumericalIdentity id;
+            id.string("mock-hy4-model-and-vector");
+            if(win)id.string(hy4_checkpoint_env_schema(true));
+            for(auto& v:values)id.string(v);
+            return id.bytes;
+        };
+        const std::string low="strata_hy4_flash_prefill_sparse=0",mixed="Strata_Hy4_Flash_Prefill_Sparse=0";
+        const std::string high="STRATA_HY4_FLASH_PREFILL_SPARSE=0",different="strata_hy4_flash_prefill_sparse=1";
+        require(identity({low},true)==identity({mixed},true) && identity({low},true)==identity({high},true) &&
+                identity({low},true)!=identity({different},true),"Windows names folded but values distinct");
+        require(identity({"hy4_flash_alias=AbC","strata_df_pdl=0"},true)!=
+                identity({"HY4_FLASH_ALIAS=abc","STRATA_DF_PDL=0"},true),"values preserve case across aliases");
+        require(canonical({high,low},true).first && identity({high,low},true)==identity({high},true) &&
+                !canonical({high,different},true).first,"duplicate equal aliases collapse, conflicts disable store");
+        require(identity({low},false)!=identity({high},false) && identity({low},false)==identity({different},false) &&
+                *hy4_checkpoint_env_schema(false)=='\0',"Linux legacy case sensitivity and schema unchanged");
+        // Old Windows behavior used the unsalted, case-sensitive raw
+        // vector. Verify an existing real disk mark is a cold miss.
+        auto w=s;w.checkpoint_dir=(root/"env-identity").string();
+        w.checkpoint_identity=identity({low},false);
+        {DiskCheckpoints disk(w);state(16);disk.save(w,ids,16,{16},poll);}
+        w.checkpoint_identity=identity({low},true);
+        {DiskCheckpoints disk(w);clear();require(disk.restore(w,ids,0,poll)==0,"old Windows identity cold miss");
+            state(16);disk.save(w,ids,16,{16},poll);}
+        w.checkpoint_identity=identity({mixed},true);
+        {DiskCheckpoints disk(w);clear();require(disk.restore(w,ids,0,poll)==16,"restart with case-alias restores exact mark");}
+        w.checkpoint_identity=identity({different},true);
+        {DiskCheckpoints disk(w);clear();CacheDiagnostics d;require(disk.restore(w,ids,0,poll,&d)==0 && d.disk_files==2,
+            "changed flag cold miss, both old files retained");}
+        clear();
+    }
     {
         DiskCheckpoints disk(s);require(disk.enabled(),"disk enable");
         DiskCheckpoints other(s);require(!other.enabled(),"exclusive ownership");

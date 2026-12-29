@@ -1,5 +1,6 @@
 #pragma once
 // Choose how many proposed DFly tokens the target verifies in the current round.
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -48,6 +49,44 @@ struct DflyWindowCosts {
     double estimate(const DflyCostConfig& c, int kv) const;
 };
 
+// Observed execution, not eligibility inferred from flags. Training on
+// graph preparation or a concurrent supplier probe confounds width cost.
+enum class DflyExec : uint8_t { none, eager, warmup, instantiate, replay, retry };
+enum class DflySupply : uint8_t { regular, offloaded, l2_cold, l2_warm };
+struct DflyTimingSample {
+    DflyExec execution=DflyExec::none;
+    DflySupply supply=DflySupply::regular;
+    bool split_probe=false;
+    bool steady() const { return execution==DflyExec::eager || execution==DflyExec::replay; }
+    bool comparable() const { return steady() && !split_probe; }
+};
+struct DflyAdaptiveCosts {
+    static constexpr int bands=7;
+    // Keep timing, not acceptance, across requests with matching residency.
+    // Buckets prevent long-prefix attention, eager, replay, and L2 cold-start
+    // measurements from changing each other's width cost.
+    struct ProbeState {
+        uint64_t step=0;
+        std::array<uint64_t,kDflyPolicySlots+1> last{};
+    };
+    DflyWindowCosts measured[kDflyPolicySlots][2][4][bands]{};
+    ProbeState probe_state[kDflyPolicySlots][2][4][bands]{};
+    ProbeState* probes_for(DflyTimingSample sample,int position,int proposed) {
+        if(!sample.steady() || proposed<1 || proposed>kDflyPolicySlots)return nullptr;
+        return &probe_state[proposed-1][sample.execution==DflyExec::replay][int(sample.supply)][band(position)];
+    }
+    static int band(int position) {
+        int b=0;
+        for(int p=std::max(0,position)/2048;p && b<bands-1;p/=2)++b;
+        return b;
+    }
+    const DflyWindowCosts* find(DflyTimingSample sample,int position,int proposed) const {
+        if(!sample.steady() || proposed<1 || proposed>kDflyPolicySlots)return nullptr;
+        return &measured[proposed-1][sample.execution==DflyExec::replay][int(sample.supply)][band(position)];
+    }
+    void observe(const DflyCostConfig& c,DflyTimingSample sample,int position,int proposed,int kv,double ms);
+};
+
 struct DflyGateConfig {
     /// Per-slot Platt calibration on logit(confidence).
     std::array<double, kDflyPolicySlots> a{0.896, 0.857, 0.776, 0.776, 0.776, 0.776, 0.776, 0.776};
@@ -73,9 +112,15 @@ public:
     unsigned increases() const noexcept { return increases_; }
     unsigned retreats() const noexcept { return retreats_; }
     void observe(int kv, int m, int r, double round_ms, bool comparable);
+    void regime(unsigned value) {
+        if(regime_==value)return;
+        if(regime_ && cap_>3)cap_=3; // return an unproven widening trial to its steady ceiling
+        regime_=value;good_=bad_=age_=0;
+        rate_={};n_={};
+    }
 private:
     int maximum_=0, cap_=0;
-    unsigned good_=0, bad_=0, age_=0, cooldown_=0, increases_=0, retreats_=0;
+    unsigned good_=0, bad_=0, age_=0, cooldown_=0, increases_=0, retreats_=0, regime_=0;
     std::array<double,kDflyPolicySlots+1> rate_{};
     std::array<unsigned,kDflyPolicySlots+1> n_{};
 };
@@ -103,14 +148,17 @@ struct DflyRoundAccounting {
 class DflyConfidenceGate {
 public:
     /// `verify_costs` outlives the gate and is shared by the process's requests.
-    DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs, bool explore=false);
+    DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs, bool explore=false,
+                       DflyAdaptiveCosts* joint_costs=nullptr);
+    void position(int value) { position_=value; }
 
     /// How many of the k drafts to verify, 0..k, from their confidences. The request's first round verifies
     /// all k: it sets lambda.
     int choose(const float* conf, int k, bool comparable=true);
     /// After the rewind: kv drafts verified, m outputs, r matched; `rest_ms` the round minus the proposal,
     /// `round_ms` the whole round. `conf` the same values `choose` saw.
-    void observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms, bool comparable=true);
+    void observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms, bool comparable=true,
+                 const DflyTimingSample* execution=nullptr);
     bool probed() const noexcept { return probed_; }
     unsigned probes() const noexcept { return probes_; }
     unsigned samples(int width) const noexcept {
@@ -127,6 +175,9 @@ private:
     // Independent request-local total-round estimates and measured sample ages.
     // The disabled path still uses the original process-wide verify-only fit.
     DflyWindowCosts total_{};
+    DflyAdaptiveCosts* joint_=nullptr;
+    DflyTimingSample last_execution_{};
+    int position_=0,proposed_=0;
     bool explore_=false,probed_=false;
     unsigned comparable_steps_=0,probes_=0;
     std::array<unsigned,kDflyPolicySlots+1> samples_{},last_sample_{};

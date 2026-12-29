@@ -60,6 +60,18 @@ double DflyWindowCosts::estimate(const DflyCostConfig& c, int kv) const {
     return n_scale > 0 ? ratio * scale : ratio;
 }
 
+void DflyAdaptiveCosts::observe(const DflyCostConfig& c,DflyTimingSample sample,int position,int proposed,int kv,double ms) {
+    if(!sample.comparable() || proposed<1 || proposed>kDflyPolicySlots ||
+       kv<0 || kv>proposed || !(ms>0) || !std::isfinite(ms))return;
+    auto& costs=measured[proposed-1][sample.execution==DflyExec::replay][int(sample.supply)][band(position)];
+    costs.observe(c,kv,ms);
+    // The H20 ratio estimates only an unmeasured width. Once this width
+    // actually ran, seed its private EMA directly, not from another width.
+    if(costs.n[(std::size_t)kv]==1)costs.ema[(std::size_t)kv]=ms;
+    auto* p=probes_for(sample,position,proposed);
+    p->last[(std::size_t)kv]=p->step;
+}
+
 bool dfly_gate_config_parse(const std::string& spec, DflyGateConfig& c, std::string& err) {
     DflyGateConfig t = c;
     std::stringstream ss(spec);
@@ -141,8 +153,9 @@ void DflyExploreCap::observe(int kv, int m, int r, double round_ms, bool compara
     }
 }
 
-DflyConfidenceGate::DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs, bool explore)
-    : c_(c), costs_(verify_costs), explore_(explore) {}
+DflyConfidenceGate::DflyConfidenceGate(const DflyGateConfig& c,DflyWindowCosts* verify_costs,bool explore,
+                                       DflyAdaptiveCosts* joint_costs)
+    : c_(c),costs_(verify_costs),joint_(joint_costs),explore_(explore) {}
 
 double DflyConfidenceGate::p(int slot, float conf) const {
     const double x = std::clamp((double) conf, 1e-6, 1.0 - 1e-6);
@@ -155,12 +168,14 @@ double DflyConfidenceGate::rate() const { return ms_ > 0.0 ? tok_ / ms_ : 0.0; }
 int DflyConfidenceGate::choose(const float* conf, int k, bool comparable) {
     probed_=false;
     k = std::clamp(k, 0, kDflyPolicySlots);
+    proposed_=k;
     const double lambda = rate();
     if (explore_ && comparable && k>0) ++comparable_steps_;
     if (k == 0 || !(lambda > 0.0)) return k;   // the request's first round verifies everything: it sets lambda
-    if (explore_ && total_.n_scale == 0) return k; // no comparable measured time yet
+    const DflyWindowCosts* costs=joint_?joint_->find(last_execution_,position_,k):&total_;
+    if (explore_ && (!costs || costs->n_scale==0))return k;
     const auto cost = [&](int kv) {
-        if (explore_) return total_.estimate(c_.costs,kv);
+        if (explore_) return costs->estimate(c_.costs,kv);
         return costs_ != nullptr ? costs_->estimate(c_.costs, kv) : c_.costs.cost_ratio[(std::size_t) kv];
     };
     int best = 0;
@@ -178,17 +193,19 @@ int DflyConfidenceGate::choose(const float* conf, int k, bool comparable) {
     // alternative at most once per 64 rounds. Do not spend the final short
     // window or an indexer transition on a sample of a different regime.
     constexpr unsigned warm_interval=16, refresh_interval=64;
-    if (explore_ && comparable && comparable_steps_ % warm_interval == 0) {
+    auto* bucket=joint_?joint_->probes_for(last_execution_,position_,k):nullptr;
+    const uint64_t steps=bucket && explore_ && comparable?++bucket->step:comparable_steps_;
+    if (explore_ && comparable && (!joint_ || bucket) && steps % warm_interval == 0) {
+        const auto count=[&](int w){return bucket?uint64_t(costs->n[(std::size_t)w]):uint64_t(samples_[(std::size_t)w]);};
+        const auto age=[&](int w){return bucket?bucket->last[(std::size_t)w]:uint64_t(last_sample_[(std::size_t)w]);};
         int probe=-1;
         for(int j=0;j<=k;++j) {
             if(j==best)continue;
-            const auto idx=(std::size_t)j;
-            const bool under=samples_[idx]<2;
-            if(!under && (comparable_steps_%refresh_interval!=0 ||
-                         comparable_steps_-last_sample_[idx]<refresh_interval)) continue;
-            if(probe<0 || samples_[idx]<samples_[(std::size_t)probe] ||
-               (samples_[idx]==samples_[(std::size_t)probe] && last_sample_[idx]<last_sample_[(std::size_t)probe]))
-                probe=j;
+            const bool under=count(j)<2;
+            if(!under && (steps%refresh_interval!=0 ||
+                         steps-age(j)<refresh_interval)) continue;
+            if(probe<0 || count(j)<count(probe) ||
+               (count(j)==count(probe) && age(j)<age(probe)))probe=j;
         }
         if(probe>=0) {probed_=true;++probes_;return probe;}
     }
@@ -196,7 +213,7 @@ int DflyConfidenceGate::choose(const float* conf, int k, bool comparable) {
 }
 
 void DflyConfidenceGate::observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms,
-                                 bool comparable) {
+                                 bool comparable,const DflyTimingSample* execution) {
     const int compared = std::min(kv, m);   // slot i was compared iff row i was picked
     for (int i = 0; i < compared; ++i) {
         const double y = i < r ? 1.0 : 0.0;
@@ -205,13 +222,27 @@ void DflyConfidenceGate::observe(const float* conf, int kv, int m, int r, double
     tok_ = c_.rate_decay * tok_ + (double) m;
     ms_ = c_.rate_decay * ms_ + round_ms;
     if (explore_) {
-        if (comparable && kv>=0 && kv<=kDflyPolicySlots && round_ms>0.0 && std::isfinite(round_ms)) {
+        // Confidence remains request-local even when timing is ineligible.
+        // A graph fallback must not keep selecting from stale replay costs.
+        if(joint_ && execution) {
+            if(execution->steady() || execution->execution==DflyExec::retry) {
+                last_execution_=*execution;
+                if(execution->execution==DflyExec::retry)last_execution_.execution=DflyExec::eager;
+            } else if(last_execution_.steady()) {
+                last_execution_.supply=execution->supply;
+            }
+        }
+        if (comparable && (!joint_ || (execution && execution->comparable() && proposed_>=1 && kv<=proposed_)) && kv>=0 && kv<=kDflyPolicySlots && round_ms>0.0 && std::isfinite(round_ms)) {
             const auto idx=(std::size_t)kv;
             // Directly seed a freshly measured width rather than inheriting the
             // H20 prior after the first real measurement. Further measurements
             // still use the same outlier-resistant asymmetric EMA.
-            total_.observe(c_.costs,kv,round_ms);
-            if (samples_[idx]++ == 0)total_.ema[idx]=round_ms;
+            if(joint_)joint_->observe(c_.costs,*execution,position_,proposed_,kv,round_ms);
+            else {
+                total_.observe(c_.costs,kv,round_ms);
+                if(samples_[idx]==0)total_.ema[idx]=round_ms;
+            }
+            ++samples_[idx];
             last_sample_[idx]=comparable_steps_;
         }
     } else if (costs_ != nullptr) {

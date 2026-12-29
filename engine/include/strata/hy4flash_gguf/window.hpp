@@ -16,7 +16,9 @@ struct alignas(64) WindowMailbox {
     /// Device clock cycles THIS LAYER's kernels spent stalled: [0] on the staged PCIe experts, [1] on the
     /// CPU's rows. A branch whose work overlapped the GPU's own costs nothing here, which is the whole
     /// point - a host-side duration cannot tell an overlapped copy from one the GPU waited out.
-    volatile unsigned long long stall[2]={};
+    /// [2] is plan publication wait, separately reported for the joint model.
+    volatile unsigned long long stall[3]={};
+    uint32_t measure_plan=0; // joint fit only; fixed before launching the layer
     uint32_t cpu_mask[kWindowTokens]={};
     int32_t ids[kWindowEntries]={};
     // Phase zero is resident; subsequent phases own at most 32 distinct misses.

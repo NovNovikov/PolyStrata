@@ -10,6 +10,12 @@ struct WindowLayer {
     int32_t last_ids[kWindowEntries]={};
     int last_tokens=0;
     DeferredWindowRoutes<kWindowTokens,kWindowTopK> deferred_routes;
+    struct FitSample {
+        bool ready=false,l2=false,wait_valid=false;
+        int cpu_rows=0,gpu_jobs=0,fills=0;
+        WindowSupplierWork work{};
+        double cpu_ms=0,copy_ms=0,cpu_wait=0,supplier_wait=0;
+    } fit_sample;
     ~WindowLayer() {
         if(device.index)cudaFree(device.index);
         if(host)cudaFreeHost(host);
@@ -48,8 +54,8 @@ struct WindowCpu {
     // Balance measured CPU and GPU branch times when assigning cache misses.
     strata::hy4_flash::PcieModel cost{};
     std::unique_ptr<WindowWidthFit[]> width_fits;
-    WindowWidthFit& width_fit(int pool,int tokens) noexcept {
-        return width_fits[(std::size_t)pool*(kWindowTokens+1)+(std::size_t)tokens];
+    WindowWidthFit& width_fit(int pool,int tokens,bool replay) noexcept {
+        return width_fits[((std::size_t)pool*2+std::size_t(replay))*(kWindowTokens+1)+(std::size_t)tokens];
     }
     double cpu_ms=0;                 ///< the CPU branch of the layer in flight, written by the worker
     unsigned long long fits=0, solves=0;
@@ -78,6 +84,17 @@ struct Hy4FlashWindowExecutor {
     bool pending_heat=false;
     bool defer_admission=false;
     bool w1_broadcast=false;
+    bool replay_fit=false,steady_fit=true,coordinated_split=false,split_probe_allowed=false,split_probed=false;
+    bool split_cadence_eligible=false;
+    // Same native residency/configuration as width fits. Separate actual
+    // eager/replay, L2 source state, and deferred admission regimes.
+    WindowSupplierProbes<kWindowTokens+1> split_probes;
+    unsigned split_supply=0;
+    WindowSupplierProbeState& probe_state() {
+        return split_probes.get(replay_fit,split_supply,defer_admission,tokens);
+    }
+    std::vector<int> split_layers;
+    int split_target=-1;
     WindowPerfCounters perf{};
     DeferredStageOwnership<kMaxPools,kWindowStage> staged;
     uint64_t deferred_rounds=0, deferred_accepted_bytes=0, deferred_rejected_bytes=0;
@@ -296,7 +313,11 @@ int plan_window_cpu(WindowLayer& a,int tokens,const int* distinct,int nd,const i
         const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_BALANCE");
         return e==nullptr || std::atoi(e)!=0;
     }();
-    const bool modeled=balance_on && !c.width_fits && cpu_split==CpuSplit::Auto && c.cost.ready();
+    // When the overlay is active, only the opt-in source-aware width fit
+    // models both transfer types. Without it retain the per-width late/early
+    // feedback controller instead of treating mixed D2D/H2D as pure PCIe.
+    const bool tier_active=decode_extra_cache.active();
+    const bool modeled=balance_on && !tier_active && !c.width_fits && cpu_split==CpuSplit::Auto && c.cost.ready();
     int layer_room=INT_MAX;
     if(modeled)layer_room=std::max(0,missing-c.cost.pick(missing,0));
     for(int t=0;t<tokens;++t) {
@@ -308,22 +329,15 @@ int plan_window_cpu(WindowLayer& a,int tokens,const int* distinct,int nd,const i
     const int allowed=cpu_cache_first?std::max(0,missing-free):missing;
     const bool cold_first=window_cold_first_enabled() && hot_cpu_cold_first;
     const bool width_fit=c.width_fits!=nullptr;
-    if(cold_first || width_fit) {
+    if(cold_first || width_fit || tier_active) {
         std::array<WindowCpuCandidate,kWindowEntries> candidates{};
-        int count=0;
-        for(int j=nd-1;j>=0;--j) {
-            const int i=distinct[j];
-            if(m.index[0][i]>=0)continue;
-            auto& candidate=candidates[(std::size_t)count++];
-            candidate.owner=i;
-            if(cold_first)candidate.heat=heat.score((std::size_t)a.block*n_expert+m.ids[i]);
-            for(int r=i;r<tokens*kWindowTopK;++r)if(owner[r]==i) {
-                const uint32_t bit=1u<<(r/kWindowTopK);
-                if(candidate.rows&bit)throw std::runtime_error("duplicate expert in window row");
-                candidate.rows|=bit;
-                ++candidate.row_count;
-            }
-        }
+        int l2=0;
+        // Every non-peer policy excludes exact L2 readers (even with width
+        // fitting and cold-first disabled). The worker claims them before fills.
+        const int count=window_ram_candidates(candidates,distinct,nd,owner,tokens*kWindowTopK,kWindowTopK,
+            [&](int i){return m.index[0][i]>=0;},
+            [&](int i){return tier_active && decode_extra_cache.find(a.block*n_expert+m.ids[i])>=0;},
+            [&](int i){return cold_first?heat.score((std::size_t)a.block*n_expert+m.ids[i]):uint16_t(0);},l2);
         // The fit needs legal alternatives. Determine its cold-start fallback
         // using the old per-row balance, then permit the fitted/probe selection
         // to use the configured full CPU cap, never CPU-owned resident hits.
@@ -339,9 +353,17 @@ int plan_window_cpu(WindowLayer& a,int tokens,const int* distinct,int nd,const i
         }
         int n=window_cpu_fitting_prefix(candidates,count,std::min(allowed,layer_room),room,cold_first,prefix_rows);
         if(width_fit) {
-            auto& fit=c.width_fit(a.pool,tokens);
+            auto& fit=c.width_fit(a.pool,tokens,window_exec.replay_fit);
             const uint64_t before=fit.probes;
-            n=fit.choose(missing,n,fallback,prefix_rows);
+            const int probe_policy=!window_exec.steady_fit?0:!window_exec.coordinated_split?1:
+                window_exec.split_probe_allowed && !window_exec.split_probed &&
+                a.block==window_exec.split_target?2:0;
+            constexpr double mib=1024.0*1024.0;
+            const double expert_mib=(a.stride[0]+a.stride[1]+a.stride[2])/mib;
+            n=tier_active?fit.choose_supplier(missing,l2,n,fallback,prefix_rows,expert_mib,q.slot_bytes/mib,
+                                          !window_exec.defer_admission && hot_cache,probe_policy):
+                       fit.choose(missing,n,fallback,prefix_rows,probe_policy);
+            if(fit.probes!=before)window_exec.split_probed=true;
             if(window_perf_enabled())window_exec.perf.width_probes+=fit.probes-before;
         }
         for(int j=0;j<n;++j) {
@@ -450,6 +472,8 @@ void window_loop() {
             }
             a.last_tokens=window_exec.tokens;
             auto* cpu=window_exec.cpu.get();
+            const auto before_h2d=h2d_bytes;
+            const auto before_l2=decode_extra_cache.totals;
             const int tokens=window_exec.tokens;
             const int cpu_count=cpu?plan_window_cpu(a,tokens,distinct,nd,owner):0;
             if(cpu_count) {
@@ -485,6 +509,8 @@ void window_loop() {
                 jobs.push_back({ids[i],slot,0,old});
             }
             if(!window_exec.defer_admission)async_map_dirty=true;
+            DecodeExtraClaims protected_l2(decode_extra_cache,a.block*n_expert,jobs);
+            unsigned l2_fill_budget=1; // all staging phases share a per-layer write budget
             flag_store(&m.plan_ready,epoch);
             pcie_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-branch_t0).count();
             if(trace)std::fprintf(stderr,"WINDOW plan layer=%d jobs=%zu\n",a.block,jobs.size());
@@ -515,7 +541,8 @@ void window_loop() {
                     if (exclusive) {
                         const auto before=resident_miss_h2d;
                         const std::vector<Miss> batch(jobs.begin()+first,jobs.begin()+end);
-                        if (!transfer_exclusive(a.block,a.stride,batch,!window_exec.defer_admission)) {window_fail("expert exchange");return;}
+                        if (!transfer_exclusive(a.block,a.stride,batch,!window_exec.defer_admission,
+                                                true,&l2_fill_budget)) {window_fail("expert exchange");return;}
                         window_exec.bytes+=resident_miss_h2d-before;
                     } else {
                         // Hybrid zero-copy DMA for pinned anon_shadow planes + parallel pinned staging for unpinned mmap planes.
@@ -592,27 +619,54 @@ void window_loop() {
             }
             if(cpu && cpu_split==CpuSplit::Auto) {
                 // Charge only transfers that stall GPU progress when estimating offload cost.
-                const double k=window_exec.cycles_per_ms>0?window_exec.cycles_per_ms:1.0;
-                const double pcie_stall=double(m.stall[0])/k, cpu_stall=double(m.stall[1])/k;
+                const double k=window_exec.cycles_per_ms;
+                const bool valid_clock=k>0;
+                const double pcie_stall=valid_clock?double(m.stall[0])/k:0.0;
+                const double cpu_stall=valid_clock?double(m.stall[1])/k:0.0;
+                const double plan_stall=valid_clock?double(m.stall[2])/k:0.0;
                 const bool width_mode=cpu->width_fits!=nullptr;
                 if(width_mode) {
-                    int cpu_rows=0;
-                    for(int i=0;i<cpu_count;++i)cpu_rows+=cpu->jobs[i].count;
-                    cpu->width_fit(a.pool,tokens).observe(cpu_rows,(int)jobs.size(),
-                                                          cpu_count?cpu->cpu_ms:0.0,pcie_ms);
-                } else {
+                    if(window_exec.steady_fit) {
+                        int cpu_rows=0;
+                        for(int i=0;i<cpu_count;++i)cpu_rows+=cpu->jobs[i].count;
+                        auto& sample=a.fit_sample;
+                        sample.ready=true;sample.l2=decode_extra_cache.active();
+                        sample.cpu_rows=cpu_rows;sample.gpu_jobs=int(jobs.size());
+                        sample.cpu_ms=cpu_count?cpu->cpu_ms:0.0;sample.copy_ms=pcie_ms;
+                        sample.cpu_wait=cpu_stall;sample.supplier_wait=pcie_stall+plan_stall;
+                        sample.wait_valid=valid_clock;
+                        if(sample.l2) {
+                            constexpr double mib=1024.0*1024.0;
+                            const auto& d=decode_extra_cache.totals;
+                            sample.fills=int(d.fills-before_l2.fills);
+                            sample.work={(h2d_bytes-before_h2d)/mib,
+                                (d.read_d2d-before_l2.read_d2d+d.write_d2d-before_l2.write_d2d)/mib,
+                                3.0*(jobs.size()+sample.fills)};
+                        }
+                    }
+                } else if(valid_clock && !decode_extra_cache.active()) {
                     cpu->cost.on=true;
                     cpu->cost.sample(cpu_count,(int)jobs.size(),cpu_stall,pcie_stall);
                 }
                 cpu->pcie_total+=pcie_ms;
                 cpu->cpu_stall+=cpu_stall; cpu->pcie_stall+=pcie_stall;
-                if(++cpu->fits%64==0 && !width_mode){cpu->cost.solve();++cpu->solves;}
+                if(++cpu->fits%64==0 && !width_mode && !decode_extra_cache.active()){cpu->cost.solve();++cpu->solves;}
             }
             if(window_perf_enabled()) {
                 auto& perf=window_exec.perf;
                 perf.copy_wall_ms+=pcie_ms;
+                const auto& l2=decode_extra_cache.totals;
+                perf.l2_hits+=l2.hits-before_l2.hits;
+                perf.l2_read+=l2.read_d2d-before_l2.read_d2d;
+                perf.l2_fills+=l2.fills-before_l2.fills;
+                perf.l2_write+=l2.write_d2d-before_l2.write_d2d;
+                perf.l2_evicted+=l2.evicted-before_l2.evicted;
                 if(window_exec.cycles_per_ms>0.0) {
                     perf.pcie_wait_ms_est+=double(m.stall[0])/window_exec.cycles_per_ms;
+                    if(m.measure_plan) {
+                        perf.plan_wait_ms_est+=double(m.stall[2])/window_exec.cycles_per_ms;
+                        ++perf.plan_wait_measured_layers;
+                    }
                     perf.cpu_wait_ms_est+=double(m.stall[1])/window_exec.cycles_per_ms;
                 }
                 if(window_exec.w1_broadcast)++perf.w1_broadcast_layers;
@@ -623,6 +677,7 @@ void window_loop() {
                 }
             }
             ++window_exec.windows;window_exec.entries+=count;window_exec.unique+=nd;
+            protected_l2.release(); // ownership must be drained before host commit/loan
             a.served.store(epoch);window_exec.active.store(false);
         }
         if(window_exec.failed.load())return;
@@ -640,7 +695,8 @@ void window_loop() {
 // Copy a still-live staged expert into a permanent slot. The complement
 // exchange follows the exact same ownership invariant as transfer_exclusive:
 // save the victim before overwrite; publish the RAM/GPU change after sync.
-bool promote_staged_expert(WindowLayer& a,const Miss& m,int staging_slot,uint64_t& d2h) {
+bool promote_staged_expert(WindowLayer& a,const Miss& m,int staging_slot,uint64_t& d2h,
+                           unsigned& extra_budget) {
     auto& q=pools[a.pool];
     const int key=a.block*n_expert+m.expert;
     const auto absent=core::detail::kNoCacheComplement;
@@ -655,7 +711,7 @@ bool promote_staged_expert(WindowLayer& a,const Miss& m,int staging_slot,uint64_
     DecodeExtraCacheStats extra{};
     const int extra_slot=decode_extra_cache.active() && m.outgoing_key>=0 &&
         decode_extra_cache.find(m.outgoing_key)<0 ?
-        decode_extra_cache.admit(m.outgoing_key,-1,&extra.evicted) : -1;
+        decode_extra_cache.admit_useful(m.outgoing_key,-1,extra_budget,&extra.evicted) : -1;
     size_t pos=0;
     for(int r=0;r<3;++r) {
         auto* dst=static_cast<uint8_t*>(tier.p)+q.plane[r]+size_t(m.slot)*q.stride_r[r];
@@ -715,6 +771,18 @@ bool replay_window_admissions(int rows) {
             if(slot>=0){claimed[q.g0+slot]=group_mark;used[q.g0+slot]=1;}
         }
     }
+    const auto claim_l2=[&](bool on) {
+        if(!decode_extra_cache.active())return;
+        for(const auto& ptr:w.layers)if(ptr)for(int i=0;i<rows*kWindowTopK;++i) {
+            const int key=ptr->block*n_expert+ptr->deferred_routes.ids[i];
+            if(on)decode_extra_cache.protect(key);else decode_extra_cache.unprotect(key);
+        }
+    };
+    claim_l2(true);
+    struct ReleaseClaims {
+        const decltype(claim_l2)& f;
+        ~ReleaseClaims(){f(false);}
+    } release_claims{claim_l2};
     for(auto& ptr:w.layers) {
         if(!ptr)continue;
         auto& a=*ptr;
@@ -722,6 +790,7 @@ bool replay_window_admissions(int rows) {
         const int permanent=q.n-q.overflow;
         bool ok=true;
         const uint64_t bytes=a.stride[0]+a.stride[1]+a.stride[2];
+        unsigned extra_budget=1;
         const auto add=a.deferred_routes.commit(rows,[&](int id) {
             if(!ok)return;
             const int key=a.block*n_expert+id;
@@ -734,11 +803,11 @@ bool replay_window_admissions(int rows) {
             const bool complement_swap=exclusive && old>=0 &&
                 ram_offset[old]==core::detail::kNoCacheComplement;
             if(live>=0) {
-                if(!promote_staged_expert(a,m,permanent+live,d2h)){return false;}
+                if(!promote_staged_expert(a,m,permanent+live,d2h,extra_budget)){return false;}
                 pd2d+=bytes;
             } else if(exclusive) {
                 const auto before_h=resident_miss_h2d,before_d=decode_extra_cache.totals.read_d2d;
-                if(!transfer_exclusive(a.block,a.stride,{m})){return false;}
+                if(!transfer_exclusive(a.block,a.stride,{m},true,true,&extra_budget)){return false;}
                 ph2d+=resident_miss_h2d-before_h;
                 pd2d+=decode_extra_cache.totals.read_d2d-before_d;
                 if(complement_swap)d2h+=q.slot_bytes;
@@ -790,36 +859,67 @@ bool replay_window_admissions(int rows) {
     return true;
 }
 void discard_window_admission() {
-    if(!window_exec.defer_admission || !drain_window())return;
+    if(!drain_window())return;
     window_exec.pending_heat=false;
+    if(!window_exec.defer_admission)return;
     window_exec.staged.clear();
     for(auto& a:window_exec.layers)if(a)a->deferred_routes.reset();
 }
 void observe_window_heat(int accepted_rows) {
-    if ((!hot_cache && !window_exec.defer_admission) || !window_exec.pending_heat) return;
+    if (!window_exec.pending_heat) return;
     if (!drain_window()) { window_exec.pending_heat = false; return; }
     window_exec.pending_heat = false;
     const int rows = std::clamp(accepted_rows, 0, window_exec.tokens);
-    if (hot_cache && rows > 0) {
-        heat.advance_tokens((uint64_t) rows);
+    const bool record_extra=decode_extra_cache.active();
+    if (rows > 0 && ((hot_cache && window_exec.defer_heat) || record_extra)) {
+        if(hot_cache && window_exec.defer_heat)heat.advance_tokens((uint64_t) rows);
+        if(record_extra)decode_extra_cache.advance((uint64_t)rows);
         const int entries = rows * kWindowTopK;
         for (auto& ptr : window_exec.layers) {
             if (!ptr || ptr->last_tokens < rows) continue;
             const int base_key = ptr->block * n_expert;
             for (int i = 0; i < entries; ++i) {
                 const int id = ptr->last_ids[i];
-                if (id >= 0 && id < n_expert) heat.observe((std::size_t) (base_key + id));
+                if (id >= 0 && id < n_expert) {
+                    const int key=base_key+id;
+                    if(hot_cache && window_exec.defer_heat)heat.observe(std::size_t(key));
+                    if(record_extra)decode_extra_cache.note_use(key);
+                }
             }
         }
     }
     if(window_exec.defer_admission) {
-        replay_window_admissions(rows);
+        if(!replay_window_admissions(rows))return;
         window_exec.staged.clear();
         for(auto& a:window_exec.layers)if(a)a->deferred_routes.reset();
+    }
+    // Timings remain provisional until this window really committed. A
+    // failed forward, discarded graph, or zero-row rollback cannot train it.
+    if(auto* c=window_exec.cpu.get();rows>0 && c && c->width_fits) {
+        for(const auto& a:window_exec.layers)if(a && a->fit_sample.ready) {
+            const auto& sample=a->fit_sample;
+            auto& fit=c->width_fit(a->pool,window_exec.tokens,window_exec.replay_fit);
+            if(sample.l2)fit.supplier.observe(sample.cpu_rows,sample.work,sample.fills,sample.gpu_jobs,
+                                              sample.cpu_ms,sample.copy_ms,sample.cpu_wait,sample.supplier_wait,
+                                              sample.wait_valid);
+            else fit.observe(sample.cpu_rows,sample.gpu_jobs,sample.cpu_ms,sample.copy_ms);
+        }
+        if(window_exec.split_cadence_eligible)
+            window_exec.probe_state().commit(window_exec.split_layers.size(),
+                                             window_exec.split_probe_allowed && window_exec.split_target>=0);
+        // Publish only between windows, not while measuring a candidate.
+        for(int p=0;p<n_pools;++p) c->width_fit(p,window_exec.tokens,window_exec.replay_fit).publish();
     }
 }
 bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float clamp,bool defer_heat=false,bool defer_admission=false) {
     if(!drain_async()||!drain_window())return false;
+    if(auto* c=window_exec.cpu.get();c && c->width_fits) {
+        for(auto& a:window_exec.layers)if(a)a->fit_sample.ready=false;
+    }
+    window_exec.split_probed=false;
+    window_exec.split_cadence_eligible=false;
+    window_exec.split_probe_allowed=false;
+    window_exec.split_target=-1;
     window_exec.pending_heat=false;
     window_exec.defer_heat=defer_heat;
     window_exec.defer_admission=defer_admission;
@@ -830,6 +930,7 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
     }
     for(int pi=0;pi<n_pools;++pi)if(pools[pi].overflow<kWindowStage)return false;
     if(window_exec.layers.empty()) {
+        window_exec.split_layers.clear();
         // A returned prefill loan can enter verify before any ordinary open_block call.
         gg=&file;
         if(!ensure_copy())return false;
@@ -846,11 +947,11 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
         if (cpu_max || use_window_peer) {
             cpu=std::make_unique<WindowCpu>();
             if(!use_window_peer && cpu_split==CpuSplit::Auto && window_width_balance_enabled())
-                cpu->width_fits=std::make_unique<WindowWidthFit[]>((std::size_t)n_pools*(kWindowTokens+1));
-            if(!use_window_peer && (window_cold_first_enabled() || window_width_balance_enabled()))
-                std::fprintf(stderr,"HY4_FLASH_WINDOW_CPU_POLICY cold_first=%d width_fit=%d\n",
+                cpu->width_fits=std::make_unique<WindowWidthFit[]>((std::size_t)n_pools*2*(kWindowTokens+1));
+            if(!use_window_peer && (window_cold_first_enabled() || window_width_balance_enabled() || decode_extra_cache.bank()))
+                std::fprintf(stderr,"HY4_FLASH_WINDOW_CPU_POLICY cold_first=%d width_fit=%d l2_source_priority=%d\n",
                              int(window_cold_first_enabled() && hot_cpu_cold_first),
-                             int(cpu->width_fits!=nullptr));
+                             int(cpu->width_fits!=nullptr),int(decode_extra_cache.bank()!=nullptr));
             auto& c=*cpu;
             c.peer_mode = use_window_peer;
             c.input_elements=size_t(kWindowTokens)*expert_dim;
@@ -881,6 +982,10 @@ bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float cla
             }
             if(cudaHostAlloc((void**)&a->host,sizeof(WindowMailbox),strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped))!=cudaSuccess)return false;
             std::memset(a->host,0,sizeof(WindowMailbox));
+            if(cpu && cpu->width_fits) {
+                window_exec.split_layers.push_back((int)il);
+            }
+            a->host->measure_plan=window_perf_enabled() || (cpu && cpu->width_fits);
             if(cudaHostGetDevicePointer((void**)&a->device.mailbox,a->host,0)!=cudaSuccess ||
                cudaMalloc((void**)&a->device.index,sizeof(a->host->index))!=cudaSuccess)return false;
             auto& q=pools[a->pool];

@@ -1540,6 +1540,8 @@ struct ExpertSlices {
     std::atomic<bool> resident_dma_failed{false}; // split or full RAM: retain unconfirmed DMA sources until worker exit
     uint64_t resident_miss_h2d=0,resident_eviction_d2h=0;
     DecodeExtraCache decode_extra_cache;
+    // The diagnostic no-window DFly path still verifies speculative rows.
+    std::atomic<bool> extra_nonwindow_verify{false};
     bool decode_extra_short_loan=false;
 
     bool lend_decode_extra_cache() {
@@ -1737,7 +1739,7 @@ struct ExpertSlices {
     }
 
     bool transfer_full_ram(int layer,const size_t sizes[3],const std::vector<Miss>& missing,
-                           bool extra_admit=true) {
+                           bool extra_admit=true,bool extra_verify=false,unsigned* extra_budget=nullptr) {
         const auto fail=[&]{full_ram_supply.poison();return false;};
         if(!full_ram_supply.usable() || layer<0 || std::size_t(layer)>=pool_of.size() || pool_of[layer]<0)return fail();
         const auto& q=pools[pool_of[layer]];
@@ -1764,7 +1766,7 @@ struct ExpertSlices {
                     return cudaMemcpyAsync(dst,exchange+off,bytes,cudaMemcpyHostToDevice,copy)==cudaSuccess;
                 },[&](void* dst,const void* src,std::size_t bytes) {
                     return cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToDevice,copy)==cudaSuccess;
-                },[&]{return resident_copy_sync(copy);},stats);
+                },[&]{return resident_copy_sync(copy);},stats,extra_verify,extra_budget);
             if(!ok)return fail();
             h2d_bytes+=stats.ram.h2d;resident_miss_h2d+=stats.ram.h2d;exchanges+=stats.ram.evictions;
             d2d_bytes+=stats.extra.read_d2d+stats.extra.write_d2d;n_fetch+=(long)missing.size();
@@ -1836,8 +1838,9 @@ struct ExpertSlices {
     // CPU-selected experts and protected GPU hits are disjoint from this list. The device
     // owner map is published by the caller only after the copy stream has completed.
     bool transfer_exclusive(int layer,
-                            const size_t sizes[3], const std::vector<Miss>& missing,bool extra_admit=true) {
-        if(full_ram)return transfer_full_ram(layer,sizes,missing,extra_admit);
+                            const size_t sizes[3], const std::vector<Miss>& missing,bool extra_admit=true,
+                            bool extra_verify=false,unsigned* extra_budget=nullptr) {
+        if(full_ram)return transfer_full_ram(layer,sizes,missing,extra_admit,extra_verify,extra_budget);
         if (direct_ram_base()) return transfer_pinned_group(layer, sizes, missing);
         const auto& q = pools[pool_of[layer]];
         for (const Miss& m : missing) {
@@ -1967,6 +1970,11 @@ struct ExpertSlices {
     CpuSplitProbe cpu_probe{};
     // The last decision, written by `choose_cpu` and read by `async_loop` when it samples. Both run on the
     // async thread, in that order, within one layer - no synchronisation and no staleness across layers.
+    // Separate fit for the optional L2 supplier, by physical expert pool.
+    // Its GPU branch includes normal GPU work and measured H2D/D2D service;
+    // the PCIe-only legacy fit must not learn from these mixed-source samples.
+    std::array<OrdinaryTierFit,kMaxPools> ordinary_tier_fit{};
+    bool split_tier=false;
     int split_nmiss=0;            ///< misses this layer had
     int split_cpu_n=0;            ///< experts actually given to the CPU, after every clamp
     // Measure CPU work through publication of the resulting rows to device memory.
@@ -2104,6 +2112,7 @@ struct ExpertSlices {
             else if(valid) { valid=false; for(const Miss& m:missing) if(m.slot==slot && m.expert==ids[j]) valid=true; }
             if(!valid) { std::fprintf(stderr,"CAUSAL_WRONG_SLOT block=%d rank=%d slot=%d\n",block_id,j,slot); return false; }
         }
+        if(!decode_extra_cache.stage_ordinary_group(block_id,n_expert,ids,k))return false;
         guard.complete=true;return true;
     }
 
@@ -2200,7 +2209,8 @@ struct ExpertSlices {
 
     bool stage_async(AsyncLayer& a, const std::vector<Miss>& missing) {
         if (missing.empty()) return true;
-        if (exclusive) return transfer_exclusive(a.block, a.stride, missing);
+        if (exclusive) return transfer_exclusive(a.block,a.stride,missing,true,
+                                                extra_nonwindow_verify.load(std::memory_order_relaxed));
         const void* sources[kWays][3] = {};
         bool all_direct = async_direct;
         bool any_direct = false;
@@ -2262,6 +2272,33 @@ struct ExpertSlices {
     uint32_t choose_cpu(const AsyncLayer& a, const int32_t* ids) {
         if (!cpu_max) return 0;
         int limit=cpu_max;
+        split_tier=decode_extra_cache.active();
+        if(split_tier) {
+            const auto base=std::size_t(a.block)*n_expert;
+            const auto sources=OrdinarySupplierSources::classify(ids,async_k,n_expert,
+                [&](int id){return slot_of[base+id]>=0;},
+                [&](int id){return decode_extra_cache.find(int(base+id))>=0;});
+            const auto& q=pools[a.pool];
+            const int free=cpu_cache_first?std::max(0,q.n-q.overflow-q.next_free):0;
+            const int feasible=sources.capacity(cpu_max,free);
+            const int fallback=cpu_split==CpuSplit::Fixed?feasible:
+                std::min(feasible,sources.missing-int(double(sources.missing)*cpu_gpu_frac));
+            int count=fallback;
+            if(cpu_split==CpuSplit::Auto) {
+                std::array<int,kWays+1> rows{};
+                for(int i=0;i<=feasible;++i)rows[i]=i;
+                constexpr double mib=1024.*1024.;
+                auto& fit=ordinary_tier_fit[a.pool];
+                fit.configure(cpu_fit,cpu_probe);
+                count=fit.choose(sources.missing,sources.l2_count,feasible,fallback,rows,
+                                 a.host_stride/mib,q.slot_bytes/mib);
+            }
+            const auto mask=sources.cpu_mask(count,async_k,hot_cache&&hot_cpu_cold_first,
+                [&](int j){return heat.score(base+ids[j]);});
+            split_nmiss=sources.missing;
+            split_cpu_n=count;
+            return mask;
+        }
         // The missed experts of this layer. `fixed` only needs this under cache-first, but `ratio` and
         // `auto` size themselves from it, so it is counted once here and reused. A decode step's top-16
         // holds no repeats (the router picks distinct experts), so this count IS the distinct count.
@@ -2640,6 +2677,8 @@ struct ExpertSlices {
             flag_store(&a.host->plan_ready,request);
             if(idle_miss_pub) flag_store(&a.host->miss_ready,request);
             if(off_mask && !submit_cpu(a,request,off_mask,ids)){async_fail(23,"CPU queue busy");break;}
+            const auto before_extra=split_tier&&!fast?decode_extra_cache.totals:DecodeExtraCacheStats{};
+            const auto before_h2d=split_tier&&!fast?h2d_bytes:0;
             if(inject || (!fast && !stage_async(a,missing))){async_fail(4,inject?"injected supply abort":"staging or DMA failed");break;}
             // The GPU is blocked on this real miss. Publish all cross-layer evictions only after
             // expert DMA completes; later layer probes cannot execute until B and this layer's done.
@@ -2666,11 +2705,30 @@ struct ExpertSlices {
                 }
                 const bool gpu_ok=ta!=0 && tw>=ta && (tw-ta)<=1000000000ull;
                 if(gpu_ok && have_cpu) {
-                    if(cpu_probe.enabled) cpu_probe.observe(cpu_cost,split_cpu_n,gpu_n,cpu_ms);
-                    cpu_fit.sample(cpu_cost,split_cpu_n,gpu_n,cpu_ms,(double)(tw-ta)*1e-6);
-                    ++split_samples;
-                    // Update the cost fit after this layer finishes and before assigning its next batch.
-                    if((split_samples&15u)==0){cpu_fit.solve(cpu_cost);++split_solves;}
+                    const double gpu_ms=(double)(tw-ta)*1e-6;
+                    if(split_tier) {
+                        constexpr double mib=1024.*1024.;
+                        const auto& d=decode_extra_cache.totals;
+                        const int fills=int(d.fills-before_extra.fills);
+                        const WindowSupplierWork work{(h2d_bytes-before_h2d)/mib,
+                            (d.read_d2d-before_extra.read_d2d+d.write_d2d-before_extra.write_d2d)/mib,
+                            3.*(missing.size()+fills)};
+                        // GPU stamps cover the complete branch (including overlapped
+                        // local compute), not transfer wait alone. Compare it with
+                        // the measured CPU service; never claim mailbox slack here.
+                        if(cpu_split==CpuSplit::Auto) {
+                            auto& fit=ordinary_tier_fit[a.pool];
+                            const auto h2d_jobs=int(d.misses-before_extra.misses);
+                            fit.observe(split_cpu_n,h2d_jobs,int(missing.size()),fills,work,
+                                        cpu_ms,gpu_ms,a.host_stride/mib);
+                        }
+                    } else {
+                        ++split_samples;
+                        if(cpu_probe.enabled) cpu_probe.observe(cpu_cost,split_cpu_n,gpu_n,cpu_ms);
+                        cpu_fit.sample(cpu_cost,split_cpu_n,gpu_n,cpu_ms,gpu_ms);
+                        // Update the cost fit after this layer finishes and before assigning its next batch.
+                        if((split_samples&15u)==0){cpu_fit.solve(cpu_cost);++split_solves;}
+                    }
                 } else ++split_fallbacks;
                 a.split_stats_host[0]=a.split_stats_host[1]=0;   // never pair a stale stamp with a new epoch
             }
@@ -2936,6 +2994,13 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
                     " ready=%d fit a=%.4f c=%.4f d=%.4f g0=%.4f g=%.4f p0=%.4f\n",
                     cpu_split==CpuSplit::Ratio?"ratio":"auto",split_samples,split_solves,split_fallbacks,
                     (int)cpu_cost.ready(),cpu_cost.a,cpu_cost.c,cpu_cost.d,cpu_cost.g0,cpu_cost.g,cpu_cost.p0);
+            for(int p=0;p<n_pools;++p)if(ordinary_tier_fit[p].configured) {
+                const auto& f=ordinary_tier_fit[p];const auto& m=f.width.supplier;
+                std::fprintf(stderr,"HY4_FLASH_CPU_TIER_FIT pool=%d mode=%s samples=%u solves=%u ready=%d"
+                    " cpu_a=%.4f cpu_c=%.4f cpu_d_per_h2d=%.4f gpu_base=%.4f gpu_h2d_mib=%.4f gpu_d2d_mib=%.4f gpu_submit=%.4f probes=%llu\n",
+                    p,f.cpu_fit.name(),m.samples,f.solves,int(m.ready),f.cpu_model.a,f.cpu_model.c,f.cpu_model.d,
+                    m.coeff[0],m.coeff[1],m.coeff[2],m.coeff[3],(unsigned long long)(f.width.probes+f.cpu_probe.trials));
+            }
             if(cpu_split==CpuSplit::Auto)
                 std::fprintf(stderr,"HY4_FLASH_CPU_FIT mode=%s observed=%llu fitted=%d downweighted=%llu first_ms=%.3f first_weight=%.5f\n",
                     cpu_fit.name(),(unsigned long long)cpu_fit.observed,cpu_cost.ncpu,(unsigned long long)cpu_fit.downweighted,
@@ -4098,7 +4163,8 @@ if(cudaStreamCreateWithPriority(&copy,cudaStreamNonBlocking,hi_p)!=cudaSuccess)r
 
         // Wait for the previous copies before reusing their pinned buffers.
         if (exclusive && !miss.empty()) {
-            if (!transfer_exclusive(block, stride, miss)) return false;
+            if (!transfer_exclusive(block,stride,miss,true,
+                                    extra_nonwindow_verify.load(std::memory_order_relaxed)))return false;
         } else if (!miss.empty()) {
             static const bool direct_option=[] {
                 const char* v=std::getenv("STRATA_HY4_FLASH_VERIFY_DIRECT_DMA");return v&&std::atoi(v)!=0;
@@ -8445,6 +8511,19 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         nt>=1 && nt<=kWindowTokens && !g_layer_major && res && opt.cache && base_pos>0 &&
         !wk.slices.complete && !opt.on_routing && !opt.on_block &&
         !opt.teacher_state && !pt && !opt.poison_scratch;
+    if(wk.slices.decode_extra_cache.bank()) {
+        const bool verify=!window_decode && (opt.speculative ||
+            (opt.dfly && opt.dfly->mode==DflyCapture::Mode::verify_window));
+        if(!wk.slices.drain_async() || !wk.slices.drain_window()) {
+            err="extra expert cache phase handoff failed";return false;
+        }
+        wk.slices.extra_nonwindow_verify.store(verify,std::memory_order_relaxed);
+        // Keep ordinary route observations provisional until the exact pass
+        // has completed. Rewind owns speculative heat; ordinary all-hit
+        // planning and miss uploads must never count the same route twice.
+        if(!verify && !window_decode)wk.slices.decode_extra_cache.begin_ordinary();
+        else wk.slices.decode_extra_cache.discard_ordinary();
+    }
     const bool defer_admission = opt.dfly_defer_expert_promotion && opt.dfly &&
         opt.dfly->mode==DflyCapture::Mode::verify_window;
     if(defer_admission && !wk.slices.complete && (!window_decode || opt.gpu_mode!=0 || wk.slices.peer.ready())) {
@@ -8863,6 +8942,27 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     const bool verify_capturing = verify_entry && verify_entry->warm && !verify_replay;
     const bool token_replay = (token_path && pass_graph != nullptr) || verify_replay;
     const bool token_capturing = (token_path && pass_warm && !token_replay) || verify_capturing;
+    DflyTimingSample verify_sample{};
+    if(opt.dfly_timing || window_decode) {
+        verify_sample.execution=!retry?DflyExec::retry:token_replay?DflyExec::replay:token_capturing?DflyExec::instantiate:
+            (window_graph_path || verify_path)?DflyExec::warmup:DflyExec::eager;
+        if(window_decode) {
+            auto& w=wk.slices.window_exec;
+            const auto& extra=wk.slices.decode_extra_cache;
+            verify_sample.supply=!extra.active()?DflySupply::offloaded:
+                extra.occupied()<std::min<std::size_t>(32,std::max<std::size_t>(1,extra.capacity()/4))?
+                    DflySupply::l2_cold:DflySupply::l2_warm;
+            w.replay_fit=token_replay;
+            w.steady_fit=verify_sample.steady();
+            w.coordinated_split=opt.dfly_coordinate_split;
+            w.split_supply=unsigned(verify_sample.supply);
+            w.split_cadence_eligible=w.coordinated_split && w.steady_fit && opt.dfly_split_probe &&
+                                     w.cpu && w.cpu->width_fits;
+            if(w.split_cadence_eligible)w.split_target=w.probe_state().target(w.split_layers);
+            w.split_probe_allowed=w.split_target>=0;
+        }
+    }
+
     struct TokenCaptureGuard {
         cudaStream_t stream;
         Scratch& scratch;
@@ -10358,7 +10458,6 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     window_guard.complete=true;
     if (defer_indexer_host) advance_indexer_host();
 
-    if (window_decode && slices.window_exec.defer_heat) slices.window_exec.pending_heat = true;
     if(g_layer_major && g_layer_major->layer < n_blocks - 1 &&
        g_layer_major->moe_phase != LayerMajorCall::MoePhase::Prepare && !g_layer_major->skip_dead_ffn){
         auto& lm=*g_layer_major;
@@ -10478,6 +10577,13 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     // capture has nothing it cannot contain. See Work::warm.
     if (res != nullptr && res->work != nullptr) res->work->warm = true;
     gg.report_dense_q8_summary();
+    if(slices.decode_extra_cache.ordinary_tracking())slices.decode_extra_cache.commit_ordinary((uint64_t)nt);
+    if(window_decode && (slices.window_exec.defer_heat || slices.decode_extra_cache.active() ||
+        (slices.window_exec.cpu && slices.window_exec.cpu->width_fits)))slices.window_exec.pending_heat=true;
+    if(opt.dfly_timing) {
+        verify_sample.split_probe=window_decode && slices.window_exec.split_probed;
+        *opt.dfly_timing=verify_sample;
+    }
     guard.completed = true;
     return true;
 } catch (const DenseArenaError& e) { err=e.what(); logits_out.clear(); return false; }
@@ -10515,7 +10621,9 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
         ~MatMode(){mat_set_decode_equivalent(previous);}
     } mode;
     mat_set_decode_equivalent(opt.decode_equivalent);
+    if(opt.dfly_timing)*opt.dfly_timing={};
     const auto pass = [&](const ForwardOptions& args) {
+        bool capture_retried=false;
         return run_window_capture_retry(err,
             [&](WindowCaptureRetry* retry) {
                 const auto poisoned=[&] {
@@ -10526,13 +10634,16 @@ bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std:
                 };
                 try {
                     const bool ok=forward_prefill_impl(gguf_path,g,pack_dir,tokens,logits_out,err,args,retry);
-                    return poisoned()?false:ok;
+                    if(poisoned())return false;
+                    if(ok && capture_retried && args.dfly_timing)args.dfly_timing->execution=DflyExec::retry;
+                    return ok;
                 } catch(...) {
                     if(poisoned())return false;
                     throw;
                 }
             },
             [&] {
+                capture_retried=true;
                 std::fprintf(stderr, "HY4_FLASH_WINDOW_GRAPH fallback: %s; retrying exact eager window at pos=%d width=%zu\n",
                              err.c_str(), args.cache ? args.cache->len : args.first_pos, tokens.size());
                 logits_out.clear();

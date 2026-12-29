@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strata/hy4flash_gguf/resident_full_ram.hpp"
+#include "strata/hy4flash_gguf/expert_heat.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +23,11 @@ class DecodeExtraCache {
     struct Slot { int key=-1, prev=-1, next=-1; };
     std::vector<Slot> slots_;
     std::vector<int> by_key_, free_;
+    std::vector<unsigned> claims_;
+    std::vector<uint16_t> ordinary_counts_;
+    std::vector<int> ordinary_keys_;
+    bool ordinary_tracking_=false;
+    ExpertHeat reuse_;
     uint8_t* bank_=nullptr;
     std::size_t pitch_=0;
     int head_=-1, tail_=-1;
@@ -48,6 +54,8 @@ public:
         const auto count=bytes/pitch;
         if(!count || count>std::size_t(std::numeric_limits<int>::max()))return false;
         slots_.resize(count);by_key_.assign(keys,-1);free_.reserve(count);
+        claims_.assign(keys,0);reuse_.reset(keys);
+        ordinary_counts_.assign(keys,0);ordinary_keys_.reserve(keys);
         for(std::size_t i=count;i>0;--i)free_.push_back(int(i-1));
         pitch_=pitch;bank_=static_cast<uint8_t*>(bank);
         return true;
@@ -55,6 +63,52 @@ public:
     void* bank() const { return bank_; }
     bool active() const { return bank_ && !loans_; }
     std::size_t capacity() const {return slots_.size();}
+    std::size_t occupied() const { return slots_.size()-free_.size(); }
+    void advance(uint64_t rows) { if(active())reuse_.advance_tokens(rows); }
+    void note_use(int key) {
+        if(!active() || !valid_key(key))return;
+        reuse_.observe(std::size_t(key));
+        touch(find(key));
+    }
+    bool ordinary_tracking() const { return ordinary_tracking_; }
+    void discard_ordinary() {
+        for(int key:ordinary_keys_)ordinary_counts_[key]=0;
+        ordinary_keys_.clear();
+        ordinary_tracking_=false;
+    }
+    void begin_ordinary() {
+        discard_ordinary();
+        ordinary_tracking_=active();
+    }
+    // Called exactly once by the validated ordinary slot planner (both
+    // synchronous and async, including the GPU all-hit mirror path).
+    bool stage_ordinary_group(int layer,int experts,const int32_t* ids,int count) {
+        if(!ordinary_tracking_)return true;
+        if(!active() || layer<0 || experts<=0 || count<0 || !ids ||
+           layer>(std::numeric_limits<int>::max()-(experts-1))/experts)return false;
+        for(int i=0;i<count;++i) {
+            if(ids[i]<0 || ids[i]>=experts || !valid_key(layer*experts+ids[i]))return false;
+        }
+        for(int i=0;i<count;++i) {
+            const int key=layer*experts+ids[i];
+            auto& count=ordinary_counts_[key];
+            if(!count)ordinary_keys_.push_back(key);
+            if(count<std::numeric_limits<uint16_t>::max())++count;
+        }
+        return true;
+    }
+    void commit_ordinary(uint64_t rows) {
+        if(ordinary_tracking_ && active()) {
+            reuse_.advance_tokens(rows);
+            for(int key:ordinary_keys_) {
+                reuse_.observe(std::size_t(key),ordinary_counts_[key]);
+                touch(find(key));
+            }
+        }
+        discard_ordinary();
+    }
+    void protect(int key) { if(valid_key(key))++claims_[key]; }
+    void unprotect(int key) { if(valid_key(key))--claims_[key]; }
     std::size_t bytes() const {return slots_.size()*pitch_;}
     bool valid_key(int key) const {return key>=0 && std::size_t(key)<by_key_.size();}
     int find(int key) const {return active() && valid_key(key)?by_key_[key]:-1;}
@@ -70,13 +124,30 @@ public:
         if(!free_.empty()){i=free_.back();free_.pop_back();}
         else {
             i=tail_;
-            if(i>=0 && i==protected_slot)i=slots_[i].prev;
+            while(i>=0 && (i==protected_slot || claims_[slots_[i].key]))i=slots_[i].prev;
             if(i<0)return -1;
             by_key_[slots_[i].key]=-1;unlink(i);
             if(evicted)++*evicted;
         }
         slots_[i].key=key;by_key_[key]=i;push_head(i);
         return i;
+    }
+    // A seen-once route is not evidence that moving its weights will pay off.
+    // Prefer keeping a protected group's reads and a more frequently reused
+    // resident over inserting a second, less useful candidate.
+    int admit_useful(int key,int protected_slot,unsigned& budget,uint64_t* evicted) {
+        if(!budget || !active() || !valid_key(key) || find(key)>=0)return -1;
+        const auto count=reuse_.score(std::size_t(key));
+        if(count<2)return -1;
+        if(free_.empty()) {
+            int victim=tail_;
+            while(victim>=0 && (victim==protected_slot || claims_[slots_[victim].key]))
+                victim=slots_[victim].prev;
+            if(victim<0 || count<reuse_.score(std::size_t(slots_[victim].key)))return -1;
+        }
+        const int slot=admit(key,protected_slot,evicted);
+        if(slot>=0)--budget;
+        return slot;
     }
     uint8_t* plane(int i,std::size_t offset,std::size_t bytes) const {
         if(!active() || i<0 || std::size_t(i)>=slots_.size() || offset>pitch_ || bytes>pitch_-offset)return nullptr;
@@ -85,8 +156,27 @@ public:
     // Loan only after supplying streams have completed. End only once all
     // prompt writers/readers have drained. A nested loan never restores L2
     // availability while another writer still owns the bank.
-    void lend() {if(!loans_++){totals.reclaimed+=slots_.size()-free_.size();clear();}}
+    void lend() {if(!loans_++){discard_ordinary();totals.reclaimed+=slots_.size()-free_.size();clear();}}
     void release() {if(loans_)--loans_;}
+};
+
+// Protect every incoming reader through all of a group’s staging phases.
+template<class Misses>
+struct DecodeExtraClaims {
+    DecodeExtraCache* extra;
+    int base;
+    const Misses& misses;
+    DecodeExtraClaims(DecodeExtraCache& cache,int first,const Misses& group)
+        : extra(cache.active()?&cache:nullptr),base(first),misses(group) {
+        if(extra)for(const auto& m:misses)extra->protect(base+m.expert);
+    }
+    void release() {
+        if(extra)for(const auto& m:misses)extra->unprotect(base+m.expert);
+        extra=nullptr;
+    }
+    ~DecodeExtraClaims() { release(); }
+    DecodeExtraClaims(const DecodeExtraClaims&)=delete;
+    DecodeExtraClaims& operator=(const DecodeExtraClaims&)=delete;
 };
 
 struct DecodeExtraUploadStats { FullRamUploadStats ram; DecodeExtraCacheStats extra; };
@@ -99,7 +189,8 @@ template<class Misses,class Source,class Primary,class Upload,class DeviceCopy,c
 bool decode_extra_upload_group(DecodeExtraCache& extra,FullRamSupplyState& supply,int layer,int experts,
                                int capacity,int permanent,const std::size_t strides[3],const std::size_t sizes[3],
                                const Misses& misses,bool direct,bool admit,Source source,Primary primary,
-                               Upload upload,DeviceCopy d2d,Drain drain,DecodeExtraUploadStats& published) {
+                               Upload upload,DeviceCopy d2d,Drain drain,DecodeExtraUploadStats& published,
+                               bool verify=false,unsigned* group_budget=nullptr) {
     published={};
     if(!extra.active() || !supply.usable())return false;
     struct Guard {FullRamSupplyState& s;bool ok=false;~Guard(){if(!ok)s.poison();}} guard{supply};
@@ -118,16 +209,20 @@ bool decode_extra_upload_group(DecodeExtraCache& extra,FullRamSupplyState& suppl
            (m.outgoing_key>=0 && (!extra.valid_key(m.outgoing_key) || m.slot>=permanent || m.outgoing_key==base+m.expert)))return false;
         for(int r=0;r<3;++r)if(!source(base+m.expert,r) || !primary(m.slot,r))return false;
     }
+    const DecodeExtraClaims guard_reads(extra,base,misses);
+    unsigned local_budget=1;
+    unsigned& fill_budget=group_budget?*group_budget:local_budget;
     const auto fail=[&]{(void)drain();return false;};
     DecodeExtraUploadStats out;
     bool pending=false;
     for(const auto& m:misses) {
         pending=true;
         const int key=base+m.expert;
+        if(!verify && admit && !extra.ordinary_tracking())extra.note_use(key);
         const int found=extra.find(key);
         // Protect the incoming L2 slot while preserving any primary victim.
         if(admit && m.outgoing_key>=0 && extra.find(m.outgoing_key)<0) {
-            const int dst=extra.admit(m.outgoing_key,found,&out.extra.evicted);
+            const int dst=extra.admit_useful(m.outgoing_key,found,fill_budget,&out.extra.evicted);
             if(dst>=0) {
                 for(int r=0;r<3;++r) {
                     if(!d2d(extra.plane(dst,offsets[r],strides[r]),primary(m.slot,r),strides[r]))return fail();
@@ -150,18 +245,21 @@ bool decode_extra_upload_group(DecodeExtraCache& extra,FullRamSupplyState& suppl
         if(from_l2) {
             ++out.extra.hits;
             // Avoid wasting supplemental capacity on a permanent duplicate.
-            if(m.slot<permanent)extra.forget(key);else if(admit)extra.touch(found);
+            if(m.slot<permanent)extra.forget(key);else if(admit && !verify)extra.touch(found);
         } else {
             ++out.extra.misses;
         }
-        if(!from_l2 && admit && m.slot>=permanent) {
-            const int dst=extra.admit(key,-1,&out.extra.evicted);
-            if(dst<0)return fail();
-            for(int r=0;r<3;++r) {
-                if(!d2d(extra.plane(dst,offsets[r],sizes[r]),primary(m.slot,r),sizes[r]))return fail();
-                out.extra.write_d2d+=sizes[r];
+        // An uncommitted verification row must never introduce its expert
+        // into L2. A proven-use victim can be preserved before overwrite.
+        if(!from_l2 && admit && !verify && m.slot>=permanent) {
+            const int dst=extra.admit_useful(key,-1,fill_budget,&out.extra.evicted);
+            if(dst>=0) {
+                for(int r=0;r<3;++r) {
+                    if(!d2d(extra.plane(dst,offsets[r],sizes[r]),primary(m.slot,r),sizes[r]))return fail();
+                    out.extra.write_d2d+=sizes[r];
+                }
+                ++out.extra.fills;
             }
-            ++out.extra.fills;
         }
         if(m.outgoing_key>=0)++out.ram.evictions;
         if(!direct && !from_l2) {

@@ -1,4 +1,5 @@
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
+#include "strata/hy4flash_gguf/checkpoint_env.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
 #include "strata/hy4flash_gguf/swa_coverage.hpp"
 #include "strata/hy4flash_gguf/prefill_checkpoint.hpp"
@@ -675,16 +676,19 @@ std::string checkpoint_identity(int argc, char** argv, const ServeState& s, cons
     // including new HY4 demux/capture/window kernels without needing to enumerate them by hand.
     std::vector<std::string> hy4_env;
 #ifdef _WIN32
-    char** variables=_environ;
-#else
-    char** variables=::environ;
-#endif
-    for (auto v=variables;v && *v;++v) {
-        const std::string one=*v;
-        if (one.starts_with("STRATA_HY4_") || one.starts_with("HY4_FLASH_") || one.starts_with("STRATA_DF_"))
-            hy4_env.push_back(one);
+    if(!hy4_checkpoint_env(_environ,true,hy4_env))return {};
+    id.string(hy4_checkpoint_env_schema(true));
+    // The fingerprint must agree with the effective getenv used by kernels,
+    // including the case-insensitive lookup and even an empty value.
+    for(const auto& e:hy4_env) {
+        const auto eq=e.find('=');
+        const auto name=e.substr(0,eq);
+        const auto* effective=std::getenv(name.c_str());
+        if(!effective || e.substr(eq+1)!=effective)return {};
     }
-    std::sort(hy4_env.begin(),hy4_env.end());
+#else
+    if(!hy4_checkpoint_env(::environ,false,hy4_env))return {};
+#endif
     for (const auto& e : hy4_env) id.string(e);
     cudaDeviceProp prop{};
     int device=0, driver=0, runtime=0;

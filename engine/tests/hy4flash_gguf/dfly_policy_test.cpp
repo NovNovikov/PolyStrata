@@ -250,6 +250,7 @@ int main() {
             const int nr=i%4, ng=(i/4)%4;
             fit.observe(nr,ng,nr?0.2+nr*0.8:0.0,ng*0.6);
         }
+        fit.publish();
         const std::array<int,4> cheaper{0,1,3,5};
         const int selected=fit.choose(4,3,0,cheaper);
         check(fit.cost.ready() && selected==1,"fit prices CPU entries versus distinct DMA jobs");
@@ -260,6 +261,277 @@ int main() {
         check(fit.probes==4,"one bounded split exploration per 64 eligible layers");
     }
 
+    // Two different transfer routes must not have the same price, even
+    // when they submit the same number of experts to fixed GPU slots.
+    {
+        WindowWidthFit fit;
+        fit.supplier.ready=true;
+        fit.supplier.cpu.c=0.2;
+        fit.supplier.coeff[1]=0.1;
+        fit.supplier.coeff[2]=0.015;
+        fit.supplier.coeff[3]=0.01;
+        fit.supplier.fill_rate=0.5;
+        auto& m=fit.supplier;
+        const auto host=WindowSupplierWork::predict(4,0,0,5,5);
+        const auto device=WindowSupplierWork::predict(0,4,0,5,5);
+        const auto with_fill=WindowSupplierWork::predict(0,4,1,5,5);
+        check(m.latency(0,host)>m.latency(0,with_fill) && m.latency(0,with_fill)>m.latency(0,device),
+              "L2 reads and admission writes are distinct from PCIe");
+        const std::array<int,4> rows{0,1,2,3};
+        const int chosen=fit.choose_supplier(4,3,1,0,rows,5,5,true,0);
+        check(chosen>=0 && chosen<=1 && fit.probes==0,"leave the three L2 hits on-device");
+        check(fit.choose_supplier(4,3,1,0,rows,5,5,true,2)==1-chosen && fit.probes==1,
+              "only the designated neighboring split is probed");
+        WindowSupplierFit observed;
+        for(int i=1;i<257;++i) {
+            const int h=i%5,l=(i/5)%5,f=(i/25)%2,rows=i%6;
+            const auto w=WindowSupplierWork::predict(h,l,f,5,6);
+            const double wall=.08+.15*w.h2d_mib+.02*w.d2d_mib+.01*w.submits;
+            observed.observe(rows,w,f,h+l,.1+.2*rows+.004*w.h2d_mib,wall,
+                             .1*rows,std::max(0.,wall-.04));
+        }
+        check(!observed.ready,"measured fit not published mid-window");
+        observed.publish();
+        check(observed.ready && observed.latency(0,host)>observed.latency(0,device),
+              "actual measurements learn separate transfer costs");
+    }
+
+    // Critical-path oracle: CPU starts before supplier waits, then the
+    // merge waits only for the remaining CPU work. The old fit subtracted
+    // seven milliseconds of supplier wait twice and chose the wrong split.
+    {
+        WindowWidthFit f;
+        auto& m=f.supplier;
+        m.ready=true;
+        m.cpu.c=10.;
+        m.coeff[1]=1.;
+        WindowSupplierWork chosen=WindowSupplierWork::predict(7,0,0,1,1);
+        m.observe(1,chosen,0,7,10.,7.,3.,7.);
+        check(m.cpu_slack_samples==1 && m.cpu_slack==0. &&
+              m.latency(1,chosen)==10.,"7ms supplier plus 3ms final CPU wait is 10ms");
+        const std::array<int,2> rows{0,1};
+        check(f.choose_supplier(8,0,1,1,rows,1,1,false,0)==0,
+              "8ms GPU-only path beats actual 10ms mixed path");
+        m.observe(1,chosen,0,7,4.,7.,0.,7.);
+        check(m.cpu_slack_samples==1 && m.cpu_slack==0. &&
+              m.early_cpu_samples==1,"early-arrival lower bound does not overwrite measured late overlap");
+        // Natural compute overlap and host dispatch delay (signed headroom).
+        WindowSupplierFit overlap;
+        overlap.cpu.c=13.;overlap.coeff[1]=1.;
+        overlap.observe(1,chosen,0,7,13.,7.,2.,7.);
+        check(overlap.cpu_slack==4. && overlap.latency(1,chosen)==9.,
+              "intrinsic GPU compute overlaps CPU, remaining waits add to nine");
+        WindowSupplierFit host_delay;
+        host_delay.cpu.c=2.;host_delay.coeff[1]=1.;
+        host_delay.observe(1,chosen,0,7,2.,7.,6.,7.);
+        check(host_delay.cpu_slack==-11. && host_delay.latency(1,chosen)==13.,
+              "uncovered CPU dispatch delay is not clipped away");
+        WindowSupplierFit no_clock;
+        no_clock.cpu.c=10.;no_clock.coeff[1]=1.;
+        no_clock.observe(1,chosen,0,7,10.,7.,64000.,100000.,false);
+        check(no_clock.copy_slack_samples==0 && no_clock.cpu_slack_samples==0 &&
+              no_clock.latency(1,chosen)==10.,"invalid clock excludes wait training and uses service model");
+    }
+
+    // One scheduled target, rotating over sparse materialized router
+    // layers per width/replay, even if a layer happens to have no misses.
+    {
+        const std::vector<int> layers{1,4,8,11};
+        std::array<std::array<WindowProbeRotation,9>,2> rotation{};
+        for(int i=0;i<12;++i) {
+            auto& replay=rotation[1][3];
+            check(replay.target(layers)==layers[i%4],"new probe targets the next materialized layer");
+            // failed attempt/replay retry cannot advance the target
+            check(replay.target(layers)==layers[i%4],"selection alone cannot advance rotation");
+            replay.commit(layers.size());
+        }
+        check(rotation[0][3].target(layers)==1 && rotation[1][2].target(layers)==1,
+              "independent cursors for widths and execution classes");
+        const std::vector<int> none;
+        check(rotation[1][2].target(none)==-1,"empty router set has no probe");
+        for(int i=0;i<4;++i) {
+            // each target is unique even if no legal CPU neighbor exists
+            auto& r=rotation[0][3];
+            check(r.target(layers)==layers[i],"ineligible selected layer also consumes its committed turn");
+            r.commit(layers.size());
+        }
+    }
+
+    // Actual supplier cadence lives with the native residency, not a chat.
+    // Outer probes use exclusive rounds; failed/zero-row rollbacks do not
+    // advance either cadence or the selected layer's rotation.
+    for(int turns:{6,23}) {
+        WindowSupplierProbes<9> probes;
+        auto& state=probes.get(true,int(DflySupply::l2_warm),false,3);
+        std::vector<int> layers(41);
+        for(int i=0;i<41;++i)layers[i]=i;
+        int hits[41]{},attempts=0,eligible=0;
+        for(int chat=0;chat<100;++chat)for(int t=0;t<turns;++t) {
+            const bool outer=((chat*turns+t)%16)==0;
+            const bool comparable=!(t==0 && chat%4==0);
+            if(outer || !comparable)continue;
+            const int target=state.target(layers);
+            if((t+chat)%29==0) {
+                const auto before=state.cadence.committed;
+                check(state.target(layers)==target && state.cadence.committed==before,
+                      "cancelled supplier selection changes no committed state");
+                continue;
+            }
+            ++eligible;
+            if(target>=0){++attempts;++hits[target];}
+            state.commit(layers.size(),target>=0);
+        }
+        check(attempts==eligible/int(WindowSupplierCadence::interval),"bounded probes on persistent committed cadence");
+        check(std::all_of(std::begin(hits),std::end(hits),[](int n){return n>0;}),"short requests still reach all 41 router layers");
+        WindowSupplierProbes<9> fresh;
+        check(fresh.get(true,int(DflySupply::l2_warm),false,3).target(layers)<0,"new native regime starts at cold cadence");
+    }
+
+    // Alternating actual widths and alternating source/deferred regimes
+    // must not alias either the 1/8 cadence or the layer cursor.
+    {
+        WindowSupplierProbes<9> probes;
+        std::vector<int> layers(41);
+        for(int i=0;i<41;++i)layers[i]=i;
+        int visits[2][2][41]{},attempts=0;
+        for(int i=0;i<3200;++i) {
+            const int width=i%2,regime=(i/2)%2;
+            auto& state=probes.get(true,int(DflySupply::l2_cold)+regime,regime!=0,width+2);
+            const int target=state.target(layers);
+            if(target>=0){++attempts;++visits[width][regime][target];}
+            state.commit(layers.size(),target>=0);
+        }
+        check(attempts==400,"periodic width/source combination obeys total 1/8 bound");
+        for(auto& width:visits)for(auto& regime:width)
+            check(std::all_of(std::begin(regime),std::end(regime),[](int n){return n>0;}),"all widths/regimes cover all router layers");
+        check(probes.get(false,int(DflySupply::l2_warm),true,3).target(layers)<0,"eager class independent of replay");
+    }
+
+    // Real outer confidence gate, not a hand-selected width sequence. The
+    // gate's rare exploration rounds cannot spend supplier turns, even
+    // while two steady verify widths alternate for thousands of rounds.
+    {
+        DflyAdaptiveCosts joint;DflyGateConfig cfg;cfg.eta=0;DflyWindowCosts prior;
+        DflyTimingSample reg{DflyExec::replay,DflySupply::l2_warm};
+        const double cost[4]={10,12,16,30};
+        for(int kv=0;kv<=3;++kv)for(int t=0;t<3;++t)joint.observe(cfg.costs,reg,100,3,kv,cost[kv]);
+        DflyConfidenceGate gate(cfg,&prior,true,&joint);
+        WindowSupplierProbes<9> probes;
+        std::vector<int> layers(41);for(int i=0;i<41;++i)layers[i]=i;
+        int eligible[4]{},sup[4]{},outer[4]{},visits[4][41]{},el=0;
+        for(int r=0;r<3200;++r) {
+            float conf[3]={.99999f,el%2?.99999f:.00001f,.00001f};
+            gate.position(100+r);int kv=gate.choose(conf,3,true);const bool width_probe=gate.probed();
+            auto sample=reg;
+            if(!width_probe) {
+                ++eligible[kv];++el;
+                auto& state=probes.get(true,int(reg.supply),false,kv+1);
+                const int target=state.target(layers);
+                sample.split_probe=target>=0;
+                if(sample.split_probe){++sup[kv];++visits[kv][target];}
+                state.commit(layers.size(),sample.split_probe);
+            } else ++outer[kv];
+            gate.observe(conf,kv,kv+1,kv,cost[kv],cost[kv],true,&sample);
+        }
+        check(eligible[1]>1000 && eligible[2]>1000 && outer[0]>0 && outer[3]>0,"real gate offers both steady widths and probes alternatives");
+        for(int kv=0;kv<4;++kv)check(sup[kv]==eligible[kv]/int(WindowSupplierCadence::interval),"outer probes never spend supplier cadence");
+        for(int kv:{1,2})check(std::all_of(std::begin(visits[kv]),std::end(visits[kv]),[](int n){return n>0;}),"real gate both steady widths reach every layer");
+    }
+
+    // Same round width, different execution and supply regimes. Canceled,
+    // preparatory, retried and supplier-probe timing must not leak into
+    // steady replay or a later request. Confidence itself remains local.
+    {
+        DflyGateConfig cfg;
+        DflyAdaptiveCosts m;
+        DflyTimingSample r{DflyExec::replay,DflySupply::l2_warm};
+        DflyTimingSample c{DflyExec::replay,DflySupply::l2_cold};
+        DflyTimingSample e{DflyExec::eager,DflySupply::l2_warm};
+        DflyConfidenceGate gate(cfg,nullptr,true,&m);
+        float conf[3]={.7f,.7f,.7f};
+        gate.position(4192);
+        (void)gate.choose(conf,3);
+        for(auto kind:{DflyExec::warmup,DflyExec::instantiate,DflyExec::retry}) {
+            DflyTimingSample transient{kind,DflySupply::l2_warm};
+            gate.observe(conf,2,1,0,100,100,true,&transient);
+        }
+        auto probe=r;probe.split_probe=true;
+        gate.observe(conf,2,1,0,70,70,true,&probe);
+        gate.observe(conf,2,0,0,75,75,false,&r);
+        check(m.find(r,4192,3)->n_scale==0,"transient and ineligible rounds cannot price replay");
+        gate.observe(conf,2,2,1,20,20,true,&r);
+        gate.observe(conf,2,2,1,35,35,true,&c);
+        gate.observe(conf,2,2,1,40,40,true,&e);
+        check(m.find(r,4192,3)->estimate(cfg.costs,2)==20.0 &&
+              m.find(c,4192,3)->estimate(cfg.costs,2)==35.0 &&
+              m.find(e,4192,3)->estimate(cfg.costs,2)==40.0 &&
+              m.find(r,65536,3)->n_scale==0 && m.find(r,4192,4)->n_scale==0,
+              "cache lifecycle, true execution method, and prefix depth separate cost samples");
+        // A measured width cannot inherit another width's hardware prior.
+        DflyAdaptiveCosts unequal;
+        unequal.observe(cfg.costs,r,4096,3,0,10.);
+        unequal.observe(cfg.costs,r,4096,3,3,100.);
+        auto* rates=unequal.find(r,4096,3);
+        check(rates && rates->estimate(cfg.costs,0)==10. &&
+              rates->estimate(cfg.costs,3)==100. &&
+              rates->n[3]==1,"first actual cost per width directly seeds its EMA");
+        unequal.observe(cfg.costs,r,4096,3,3,1000.);
+        check(rates->estimate(cfg.costs,3)>100. && rates->estimate(cfg.costs,3)<=103.,
+              "subsequent outlier is robustly clipped against the measured width");
+        check(unequal.find(c,4096,3)->n_scale==0 && unequal.find(r,4096,4)->n_scale==0,
+              "first-sample fix cannot contaminate other supply/proposal regimes");
+        unequal.observe(cfg.costs,r,4096,3,1,80.);
+        unequal.observe(cfg.costs,r,4096,3,2,90.);
+        DflyConfidenceGate select(cfg,nullptr,true,&unequal);
+        select.position(4096);
+        float near_certain[3]={.999f,.999f,.999f};
+        (void)select.choose(near_certain,3);
+        select.observe(near_certain,0,1,0,10.,10.,true,&r);
+        check(select.choose(near_certain,3)==0,"gate rejects expensive first-measured wide window");
+        check(gate.bias()!=0,"prior request learned its acceptance bias");
+        DflyConfidenceGate next(cfg,nullptr,true,&m);
+        next.position(4231);
+        check(next.bias()==0 && m.find(r,4231,3)->n_scale==1,"request has fresh bias and mature GPU cost");
+        DflyExploreCap cap(6);
+        cap.regime(1);
+        for(int i=0;i<4;++i)cap.observe(1,2,1,10,true);
+        for(int i=0;i<8;++i)cap.observe(3,4,3,10,true);
+        check(cap.cap()==4,"widening trial starts on stable samples");
+        cap.regime(1);cap.regime(2);
+        check(cap.cap()==3,"supplier regime transition retracts prior widening trial");
+    }
+
+    {
+        // Many short chats must not re-probe the first unknown width
+        // forever; a later width with true better cost becomes the winner.
+        DflyGateConfig cfg;
+        cfg.eta=0;
+        DflyAdaptiveCosts shared;
+        const DflyTimingSample r{DflyExec::replay,DflySupply::l2_warm};
+        const double real[]={10.,20.,8.,100.};
+        const float conf[]={.01f,.01f,.01f};
+        std::array<int,4> count{};
+        int probes=0;
+        for(int chat=0;chat<100;++chat) {
+            DflyConfidenceGate gate(cfg,nullptr,true,&shared);
+            gate.position(4096);
+            check(gate.bias()==0,"request confidence remains fresh");
+            for(int step=0;step<23;++step) {
+                const int w=gate.choose(conf,3);
+                ++count[w];probes+=gate.probed();
+                gate.observe(conf,w,1,0,real[w],real[w],true,&r);
+            }
+        }
+        check(shared.find(r,4096,3)->n[2]>=2 && count[2]>1000 && probes<=150,
+              "persistent bounded cadence learns neglected width across short requests");
+        auto* p=shared.probes_for(r,4096,3);
+        check(p->step>2000 && p->last[2]>0 &&
+              shared.probes_for({DflyExec::eager,DflySupply::l2_warm},4096,3)->step==0,
+              "probe age persists in its own bucket");
+        DflyAdaptiveCosts replacement;
+        check(replacement.probes_for(r,4096,3)->step==0 && replacement.find(r,4096,3)->n_scale==0,
+              "new residency discards observation age and measured costs together");
+    }
     // The override string.
     {
         DflyGateConfig c;

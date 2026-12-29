@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 // Run DFly proposal, target verification and rollback against one shared target cache.
 #include "strata/hy4flash_gguf/dfly.hpp"
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
@@ -47,6 +48,12 @@ struct DflyRuntime {
     /// The confidence window's measured cost of a round minus its proposal, by kv. It describes the card, so
     /// requests share it.
     DflyWindowCosts verify_costs;
+    std::unique_ptr<DflyAdaptiveCosts> joint_costs;
+    const DenseResidency* cost_residency=nullptr;
+    std::string cost_target,cost_draft;
+    uint64_t cost_tier_bytes=0;
+    int cost_slots=0;
+    unsigned cost_mode=0;
     /// false after a failure (`dfly_generate` reset the target to 0, or the worker must restart). A request
     /// then needs `cache.len == 0`; a caller that has put the cache back into a known state some other way
     /// (serve restoring a parked conversation whole) may set it true again.

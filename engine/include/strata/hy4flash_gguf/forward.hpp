@@ -1,5 +1,6 @@
 #pragma once
 #include "strata/hy4flash_gguf/vision.hpp"
+#include "strata/hy4flash_gguf/dfly_policy.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -131,6 +132,9 @@ struct ForwardOptions {
     /// resident dense set and `want_logits`. Exact verify windows with resident experts can use
     /// graphs cached by (width, indexer engagement); STRATA_HY4_FLASH_DFLY_GRAPH=0 keeps eager execution.
     DflyCapture* dfly = nullptr;
+    DflyTimingSample* dfly_timing = nullptr; ///< successful verify route, not graph intent
+    bool dfly_coordinate_split = false;
+    bool dfly_split_probe = false;
     /// Optional host ring snapshots of interior prompt marks, captured on the
     /// layer's producer stream before SWA commits overwrite them.
     PrefillCheckpointCapture* checkpoint_capture = nullptr;
@@ -245,7 +249,8 @@ inline void accumulate_offload(OffloadCounters& a,const OffloadCounters& b) {
 /// submission and drainage, not a pure PCIe-engine utilisation measure.
 struct WindowPerfCounters {
     uint64_t cpu_unique=0,cpu_rows=0,width_probes=0,w1_broadcast_layers=0;
-    double cpu_wall_ms=0,copy_wall_ms=0,cpu_wait_ms_est=0,pcie_wait_ms_est=0;
+    uint64_t l2_hits=0,l2_read=0,l2_fills=0,l2_write=0,l2_evicted=0,plan_wait_measured_layers=0;
+    double cpu_wall_ms=0,copy_wall_ms=0,cpu_wait_ms_est=0,pcie_wait_ms_est=0,plan_wait_ms_est=0;
 };
 /// Snapshot only after the forward's window worker has drained.
 WindowPerfCounters forward_window_perf(const DenseResidency& dense) noexcept;
