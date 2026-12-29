@@ -44,7 +44,7 @@ struct DflyPerfScope {
         WindowPerfCounters supply{};
         std::array<uint64_t,6> execution{};
         std::array<uint64_t,4> sources{};
-        uint64_t timing_samples=0;
+        uint64_t timing_samples=0,pair_baseline=0,pair_source=0,pair_distinct=0,pair_probes=0,pair_opportunity=0;
     };
     bool enabled=perf_on();
     // Index zero is a round aborted before a verification width was selected.
@@ -84,7 +84,7 @@ struct DflyPerfScope {
                 "width_split_probes=%llu w1_broadcast_layers=%llu "
                 "exec_eager=%llu exec_warmup=%llu exec_instantiate=%llu exec_replay=%llu exec_retry=%llu "
                 "supply_regular=%llu supply_offload=%llu supply_l2_cold=%llu supply_l2_warm=%llu "
-                "joint_timing_samples=%llu l2_hits=%llu l2_read_d2d=%llu l2_fills=%llu l2_write_d2d=%llu l2_evicted=%llu\n",
+                "joint_timing_samples=%llu pair_baseline=%llu pair_source=%llu pair_distinct=%llu pair_probes=%llu pair_opportunity=%llu l2_hits=%llu l2_read_d2d=%llu l2_fills=%llu l2_write_d2d=%llu l2_evicted=%llu\n",
                 i,u(a.rounds),u(a.completed),u(a.incomplete),u(a.cancelled),
                 u(w.attempts),u(w.verifies),u(w.verifies*i),u(w.attempts*i),u(w.rewinds),
                 a.total_round_ms,u(a.emitted_calls),u(a.emit_continue),
@@ -101,7 +101,8 @@ struct DflyPerfScope {
                 u(w.execution[int(DflyExec::retry)]),
                 u(w.sources[int(DflySupply::regular)]),u(w.sources[int(DflySupply::offloaded)]),
                 u(w.sources[int(DflySupply::l2_cold)]),u(w.sources[int(DflySupply::l2_warm)]),
-                u(w.timing_samples),u(w.supply.l2_hits),u(w.supply.l2_read),
+                u(w.timing_samples),u(w.pair_baseline),u(w.pair_source),u(w.pair_distinct),u(w.pair_probes),u(w.pair_opportunity),
+                u(w.supply.l2_hits),u(w.supply.l2_read),
                 u(w.supply.l2_fills),u(w.supply.l2_write),u(w.supply.l2_evicted));
         }
     }
@@ -149,6 +150,7 @@ const char* dfly_finish_name(DflyFinish f) {
 
 bool dfly_runtime_init(DflyRuntime& rt, const Geometry& g, std::string& err) {
     rt.joint_costs.reset();
+    rt.pair_costs.reset();
     rt.cost_residency=nullptr;
     const int n_blk = (int) g.layers.size() - g.n_mtp_blocks;
     for (DflyCapture* c : {&rt.tail, &rt.win}) {
@@ -175,6 +177,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         rt.drafter.drop_pending();
         rt.trusted = false;
         rt.joint_costs.reset();
+        rt.pair_costs.reset();
         std::string e2;
         const DflyResetResult rr = dfly_abort_reset(dense, cache, e2);
         if (rr == DflyResetResult::clean) {
@@ -327,13 +330,19 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     if(const char* why=dfly_deferred_path_error(fo.dfly_defer_expert_promotion,complete_tier,no_window,available))
         return fail(std::string("dfly: ")+why); // before any draw or emitted token
     const bool offload_verify = !no_window && !complete_tier;
+    const bool paired=explore && offload_verify && available && dense_dfly_pair_supported(dense);
+    static const bool pair_trials=[] {
+        const char* e=std::getenv("STRATA_HY4_FLASH_DFLY_JOINT_SPLIT");
+        return !e || std::atoi(e)!=0;
+    }();
     if(explore) {
         const unsigned mode=unsigned(offload_verify)|(unsigned(fo.dfly_defer_expert_promotion)<<1)|
             (unsigned(fo.decode_graphs)<<2)|(unsigned(req.device_logits)<<3)|
-            (unsigned(fo.resident_experts_full_ram)<<4)|(unsigned(fo.gpu_mode)<<5);
+            (unsigned(fo.resident_experts_full_ram)<<4)|(unsigned(fo.gpu_mode)<<5)|(unsigned(paired)<<8);
         if(!rt.joint_costs || rt.cost_residency!=&dense || rt.cost_target!=gguf || rt.cost_draft!=req.draft_path ||
            rt.cost_tier_bytes!=dense.tier_bytes || rt.cost_slots!=dense.tier_slots || rt.cost_mode!=mode) {
             rt.joint_costs=std::make_unique<DflyAdaptiveCosts>();
+            rt.pair_costs=paired?std::make_unique<DflyPairTable>():nullptr;
             rt.cost_residency=&dense;
             rt.cost_target=gguf;rt.cost_draft=req.draft_path;
             rt.cost_tier_bytes=dense.tier_bytes;rt.cost_slots=dense.tier_slots;rt.cost_mode=mode;
@@ -367,7 +376,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     DflyContext ctx;
     if (!dfly_context_from_capture(rt.tail, 0, layers, ctx, err)) return fail("dfly: " + err);
 
-    DflyConfidenceGate gate(gcfg,&rt.verify_costs,explore,explore?rt.joint_costs.get():nullptr);
+    DflyConfidenceGate gate(gcfg,&rt.verify_costs,explore,explore?rt.joint_costs.get():nullptr,
+                            paired?rt.pair_costs.get():nullptr,pair_trials);
     const auto t_dec = std::chrono::steady_clock::now();
     int32_t draft[DflyDrafter::kMaxK];
     float conf[DflyDrafter::kMaxK];
@@ -440,11 +450,18 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         co.dfly = &rt.win;
         DflyTimingSample verify_execution;
         co.dfly_timing=(explore || perf.enabled)?&verify_execution:nullptr;
-        // The supplier can run one neighboring split on a designated round,
-        // never simultaneously with the outer width probe.
+        // The paired policy allows bounded numeric calibration even on a
+        // rare width/whole-pair trial. Such measurements are not used to
+        // compare the pair's steady throughput. The independent policy
+        // retains the historical exclusive outer/inner probe schedule.
         co.dfly_coordinate_split=explore;
-        co.dfly_split_probe=explore && comparable && !fell_back && !probed && k>0 &&
+        co.dfly_split_probe=explore && comparable && !fell_back &&
+                            (paired?gate.pair_decision().allows_numeric_probe():!probed) && k>0 &&
                             kseq.ks.empty() && kvseq.ks.empty();
+        if(paired) {
+            co.dfly_pair_split=k>0?gate.pair_decision().split:DflyPairSplit::baseline;
+            co.dfly_pair_exec=gate.pair_execution();
+        }
         // With offloaded experts use the target's ordinary speculative verification window.
         // The capture still records all candidate rows for Dfly's next proposal and rewind.
         co.speculative = offload_verify;
@@ -489,6 +506,11 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             ++width.verifies;
             ++width.execution[int(verify_execution.execution)];
             ++width.sources[int(verify_execution.supply)];
+            width.pair_baseline+=verify_execution.pair_split==DflyPairSplit::baseline;
+            width.pair_source+=verify_execution.pair_split==DflyPairSplit::source_fit;
+            width.pair_distinct+=verify_execution.pair_distinct;
+            width.pair_opportunity+=verify_execution.pair_opportunity;
+            width.pair_probes+=paired && probed;
             accumulate_offload(width.verify,offload_since(before_verify,after_verify));
         }
         if(before_supply_valid) {
@@ -624,12 +646,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         // Whole engine round, including SWA journal, sampler, rewind and
         // new capture context; output sinks may block independently.
         const double engine_round_ms=explore?ms_since(t_round):round_ms;
-        if(train_gate && explore) {
+        if(train_gate && explore && !paired) {
             gate.observe(conf,kv,m,r,engine_round_ms-propose_ms,engine_round_ms,
                          comparable && !finished,&verify_execution);
             if(perf.enabled && comparable && !finished && verify_execution.comparable())++width.timing_samples;
         }
-        if(explore && offload_verify && !fell_back && verify_execution.comparable()) {
+        if(explore && !paired && offload_verify && !fell_back && verify_execution.comparable()) {
             explore_cap.regime(4u*unsigned(verify_execution.execution)+unsigned(verify_execution.supply));
             explore_cap.observe(kv,m,r,engine_round_ms,comparable && !finished);
         }
@@ -645,6 +667,31 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                     st.decode_ms=ms_since(t_dec);
                     return DflyFinish::cancel;
                 }
+            }
+        }
+        // A selected pair earns credit only after every output of this
+        // continuing round passed the sink. Do not retry or learn from a
+        // partially emitted/cancelled response.
+        if(paired && train_gate) {
+            gate.observe(conf,kv,m,r,engine_round_ms-propose_ms,engine_round_ms,
+                         comparable && !finished,&verify_execution);
+            if(perf.enabled && comparable && !finished && verify_execution.comparable() &&
+               verify_execution.pair_split==co.dfly_pair_split &&
+               verify_execution.pair_split!=DflyPairSplit::none)++width.timing_samples;
+            explore_cap.observe_pair(kv,m,r,engine_round_ms,comparable && !finished,gate.pair_decision(),verify_execution);
+            if(log_on()) {
+                const auto& d=gate.pair_decision();
+                std::fprintf(stderr,"HY4_DFLY_PAIR width=%d requested=%s actual=%s probe=%d focus_turn=%u numeric_allowed=%d split_changed=%d split_opportunity=%d "
+                    "exec=%u supply=%u confidence_bin=%u baseline_ms_per_token=%.3f source_ms_per_token=%.3f "
+                    "live_baseline_ms=%.3f live_source_ms=%.3f confirmed_baseline_changes=%u confirmed_source_changes=%u "
+                    "expected_tokens=%.3f round_ms=%.3f output_tokens=%d\n",
+                    w,dfly_pair_split_name(co.dfly_pair_split),dfly_pair_split_name(verify_execution.pair_split),
+                    int(d.probe),d.focus_turns,int(d.allows_numeric_probe()),int(verify_execution.pair_distinct),int(verify_execution.pair_opportunity),
+                    unsigned(verify_execution.execution),
+                    unsigned(verify_execution.supply),DflyPairBucket::band(kv,d.expected),
+                    d.baseline_ms_per_token,d.source_ms_per_token,d.live_baseline_ms,d.live_source_ms,
+                    d.baseline_changes,d.source_changes,d.expected,
+                    engine_round_ms,m);
             }
         }
         if(!finished || fin!=DflyFinish::nonfinite)perf_round.outcome=DflyRoundOutcome::complete;

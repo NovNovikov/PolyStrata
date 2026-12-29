@@ -106,9 +106,10 @@ not measurements of the L2 path.
 DFly Explore learns timing separately by actual eager or replay execution,
 supplier/cache state, prefix-depth range and number of drafts proposed. Warmup,
 graph instantiation, graph fallback and supplier-probe rounds cannot set
-steady-state width costs. The supplier can try one neighboring split on selected
-rounds without also probing the verify width. Timing survives between comparable
-requests; confidence calibration is still fresh per request.
+steady-state width costs. Outside the joint pair path below, the supplier can
+try one neighboring split on selected rounds without also probing the verify
+width. Timing survives between comparable requests; confidence calibration is
+still fresh per request.
 
 With perf stats enabled, the existing `HY4_PERF_DFLY_WIDTH` line also reports
 execution mode counts, L2 source state counts, L2 reads and admission writes,
@@ -117,14 +118,154 @@ establish a performance improvement without a GPU run.
 
 The joint fit records plan-publication wait separately from staging wait; the
 CPU merge wait is after both. Early CPU completion establishes only a lower
-bound on overlap, not a measured late-arrival duration. Coordinated supplier
-probes rotate across router layers for each width and execution class, including
+bound on overlap, not a measured late-arrival duration. Outside the joint pair
+path, coordinated supplier probes rotate across router layers for each width and execution class, including
 committed turns where the selected layer has no feasible neighbor. The
 supplier's bounded cadence stays with native residency, separately for
 actual width, eager/replay, cache state and deferred-promotion policy; both
 the cadence and layer cursor are separate for each bucket. Short chats
 do not reset it. Outer-width probe rounds are excluded. Only successful
 nonempty commits consume a scheduled turn.
+
+### Joint width and CPU/GPU selection
+
+When DFly confidence explore, auto width balancing, and the extra expert
+cache actually run together on a partial tier, the round selects a **pair**:
+verification width and window supplier. There is no additional required
+flag for Combo5. Other combinations keep their independent policies.
+
+* The starting point is the historical count-based CPU/GPU fit, **with**
+  corrected L2 source classification and eviction rules. Thus this baseline
+  is not a reproduction of 342adfe: use that exact executable for that
+  comparison. Both arms keep verified L2 readers on GPU and respect the same
+  CPU limits. The source-aware fit may propose a different split, but fitting
+  individual layers no longer grants it control of subsequent rounds.
+* On measured steady eager/replay rounds with a warm L2, intermittent
+  **whole-pair** trials can try a rarely chosen width with either supplier.
+  The counter is tied to the measured regime, not the output request. Each
+  regime allows at most one trial per 16 continuing committed rounds during
+  calibration, and one per 64 for maintenance when no arm is in active
+  calibration. For each width, comparison evidence is stratified by
+  expected emitted tokens, in bands no wider than one eighth of that
+  width. **Only designated control baseline/source rounds** enter the
+  comparative estimates. In particular, ordinary wide baseline selections
+  often come from easy text; comparing them against forced source trials
+  with hard text would systematically bias milliseconds per emitted token.
+  Ordinary baseline/source timings update independent live width prices,
+  and can disprove outdated evidence, but cannot prove a policy wins.
+  The cursor gathers a bounded cohort of up to eight offers in a recurring
+  matching confidence stratum, then rotates even if no usable timings
+  arrived. It can defer a due trial until the target confidence reappears
+  for at most 64 eligible global rounds, without spending an imaginary
+  probe. Every second cohort offer excludes numeric perturbation.
+  The controlled baseline and source remain fresh in 256 matching
+  opportunities (not unrelated positions); a stratum absent for over 256
+  global eligible rounds is forgotten. The currently selected profitable
+  pair gets a clean control renewal of its older arm at age 192, charged
+  against the same probe budget without resetting the cursor. Ordinary
+  timing noise is not a change point. The shift detector uses non-overlapping
+  eight-observation blocks of log wall time and log ms per output, a bounded
+  same-stratum reference distribution and its estimated sampling error.
+  Both measures must shift substantially in the same direction for two
+  independent blocks before comparative evidence is invalidated. Live
+  prices still update on every measured round. This is a conservative
+  change indicator, not a significance claim for GPU throughput. This stratification controls the acceptance mix; it
+  does not make different requests a counterfactual execution of the same
+  token routes.
+  Numeric fit exploration also remains active: each actual width and supplier
+  regime has a persistent, rotating one-layer neighboring split probe per
+  eight eligible committed windows, including alternate rare width/pair
+  cohort offers; reserved clean offers do not consume the local cadence.
+  A round with this local calibration is not a steady pair timing. If the
+  planned CPU count is zero, two independent positive probes with CPU
+  service time less than half of both fitted predictions invalidate only
+  those stale CPU regressions. Real cold-start assignments then retrain
+  them; the copy fits and expert cache survive. An ordinary positive
+  observation or non-endpoint numeric probe discards the surprise counter.
+  `HY4_DFLY_PAIR_CPU_REFRESH` logs a CPU-only model reset.
+* The challenger must differ on at least one layer and beat the same-width
+  baseline on both whole-round milliseconds and actual ms per emitted token.
+  It needs at least four recent samples on each side, a 3% margin, and
+  comparable calibrated draft confidence within the same stratum. Only a
+  measured controlled loss that exceeds both the performance margin and
+  estimated timing spread can trigger an increasing slow-candidate
+  cooldown; a single slow observation must not destroy the comparison.
+  The live cost guard can prefer baseline immediately whenever its current
+  price is better.
+  Coinciding assignments are not loss evidence. The actual legal chooser
+  reports whether any layer had a positive CPU/RAM alternative. A window
+  with no such option (for example all requested experts are already on GPU)
+  measures the selected policy's live cost, but does not enter either
+  comparative arm. A persistent all-local phase prices the common outcome
+  and backs off pointless controls without clearing qualified distinct
+  evidence; any measured real opportunity ends that idle cooldown.
+  With a feasible alternative, all clean controlled outcomes (including
+  coincident assignments) enter the actual matched policy price. A source
+  must win on this aggregate, have at least four control samples per arm,
+  and have observed an actually different assignment among its recent 32
+  source controls; four different assignments are not required. Control
+  pricing uses bounded exponentially weighted statistics, not just the
+  favorable differing subset. Natural same-split executions price the actual
+  source without selectively feeding the baseline only common positions.
+  A rolling 32-outcome history of feasible source executions with no actual
+  difference, enough common timing samples, and no currently demonstrated
+  comparative gain permits a measured common-price update and bounded
+  cooldown. An occasional run of equivalent assignments alone never
+  invalidates a current matched win. Live source pricing uses up to 256
+  effective measurements in a recurring context; the comparative freshness
+  limit still applies independently. A fresh complete measured control
+  cohort with an actual different assignment can replace a statistically
+  incompatible older live estimate. The strongest measured near-incumbent
+  challenger receives a bounded refresh even if fluctuations in live
+  price temporarily displace it; this spends the existing control budget.
+  The width decision uses measured pair wall times and current estimated
+  accepted tokens. A failed, cancelled, terminal, diagnostic, shortened,
+  graph-warmup/capture/retry or incompatible round cannot train the pair.
+  A source-fit choice falls back to baseline if actual execution isn't the
+  same steady graph/eager class with warm L2. Measurements are process-local;
+  no fitted state is loaded from disk. DFly's wider proposal cap uses real
+  comparable baseline width trials even when selected as probes, so a
+  successful four-row verification does not indefinitely prevent evaluating
+  five through eight rows. Unqualified distinct challenger trials and
+  numeric layer calibration cannot trigger a wider proposal cap.
+* For a conservative A/B, `STRATA_HY4_FLASH_DFLY_JOINT_SPLIT=0` keeps the
+  count-based baseline only in the joint path (width and baseline-only width
+  probes remain adaptive). The independent flags still disable their
+  experiments. `HY4_PERF_DFLY_WIDTH` adds actual baseline/source, changed
+  split, actual legal opportunity and probe counts; `STRATA_HY4_FLASH_DFLY_LOG=1` also emits
+  `HY4_DFLY_PAIR` with the confidence bin, controlled ms per emitted token,
+  separately measured live prices, confirmed shift counts, requested vs
+  actual arm, wall time and emitted count. Per-arm averages are not counterfactual comparisons of
+  the same tokens.
+
+The host regression drives the real gate and supplier selectors with a cost
+that depends on their chosen CPU rows and PCIe transfers. It checks both the
+PCIe bottleneck and a rarely selected width with a genuinely beneficial
+alternate split, including short requests. Further cases update both real
+numeric fits through a CPU service-time change, recover from collapsing
+source assignments, and exercise the real cap filter through the configured
+maximum K=7. With all sixteen arms competing in a high-confidence stratum
+and numerical probes active, a previously rare but profitable W4 supplier
+must acquire fresh evidence and stay useful, including after widening and
+a workload change. Additional mixed-confidence cases (randomized 12/25/50%
+easy positions, all easy, and exact alternating easy/hard positions) require
+sustained exploitation of the genuinely faster pair on easy positions,
+compatible narrow choices on hard ones, and bounded progress when an
+old confidence stratum disappears. Intermittent L2-hit and feasible
+same-split coincidences (1/5/10%), plus a long genuinely all-local phase
+followed by real allocation opportunities, check that transient equality
+does not destroy a profitable policy and idle controls recover. Real
+feasible split mixtures with 50% and 75% equality (including a periodic
+75% pattern) must still improve the aggregate simulated output cost, including
+the probes; 90%/100% equality without an advantage over the best baseline
+width, a physically slower mixture, and a distinct-but-equal-price synthetic
+control must not promote the challenger.
+The stationary-noise cases multiply the
+real selected CPU/PCIe service costs by common per-position factors (1.7x,
+3x and heavy-tailed draws). A common persistent time-scale change must not
+destroy the relative winner, and a real CPU/PCIe crossover must stop selecting
+the formerly faster source fit. These are not predictions of GPU throughput. No improvement over the best measured configuration (Graph Safe
+alone on 342adfe) is claimed without comparable native measurements.
 
 Sparse prefill remains opt-in and is not recommended as a speed optimization.
 In the RTX 4090 experiment at commit 342adfe3, it did not reproduce any of

@@ -49,6 +49,7 @@ struct DflyRuntime {
     /// requests share it.
     DflyWindowCosts verify_costs;
     std::unique_ptr<DflyAdaptiveCosts> joint_costs;
+    std::unique_ptr<DflyPairTable> pair_costs;
     const DenseResidency* cost_residency=nullptr;
     std::string cost_target,cost_draft;
     uint64_t cost_tier_bytes=0;

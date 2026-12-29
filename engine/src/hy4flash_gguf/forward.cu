@@ -8956,6 +8956,12 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
             w.steady_fit=verify_sample.steady();
             w.coordinated_split=opt.dfly_coordinate_split;
             w.split_supply=unsigned(verify_sample.supply);
+            if(opt.dfly_pair_split!=DflyPairSplit::none && extra.active() && w.cpu && w.cpu->width_fits) {
+                w.pair_split=opt.dfly_pair_split==DflyPairSplit::source_fit && w.steady_fit &&
+                    verify_sample.execution==opt.dfly_pair_exec && verify_sample.supply==DflySupply::l2_warm?
+                    DflyPairSplit::source_fit:DflyPairSplit::baseline;
+                verify_sample.pair_split=w.pair_split;
+            }
             w.split_cadence_eligible=w.coordinated_split && w.steady_fit && opt.dfly_split_probe &&
                                      w.cpu && w.cpu->width_fits;
             if(w.split_cadence_eligible)w.split_target=w.probe_state().target(w.split_layers);
@@ -10582,6 +10588,8 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
         (slices.window_exec.cpu && slices.window_exec.cpu->width_fits)))slices.window_exec.pending_heat=true;
     if(opt.dfly_timing) {
         verify_sample.split_probe=window_decode && slices.window_exec.split_probed;
+        verify_sample.pair_distinct=window_decode && slices.window_exec.pair_distinct;
+        verify_sample.pair_opportunity=window_decode && slices.window_exec.pair_opportunity;
         *opt.dfly_timing=verify_sample;
     }
     guard.completed = true;
@@ -10606,6 +10614,13 @@ bool dense_experts_complete(const DenseResidency& res) {
     // `Work` and its `ExpertSlices` are private to this file, so the question has to be answered here
     // rather than by the caller reaching in. Null `work` means no pass has run yet.
     return res.work != nullptr && res.work->slices.complete;
+}
+
+bool dense_dfly_pair_supported(const DenseResidency& res) {
+    if(!res.work)return false;
+    const auto& s=res.work->slices;
+    return s.decode_extra_cache.active() && s.cpu_experts && s.cpu_max>0 &&
+           s.cpu_split==decltype(s.cpu_split)::Auto && s.window_width_balance_enabled();
 }
 
 bool forward_prefill(const std::string& gguf_path, const Geometry& g, const std::string& pack_dir,

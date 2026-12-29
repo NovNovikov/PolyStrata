@@ -53,10 +53,17 @@ struct DflyWindowCosts {
 // graph preparation or a concurrent supplier probe confounds width cost.
 enum class DflyExec : uint8_t { none, eager, warmup, instantiate, replay, retry };
 enum class DflySupply : uint8_t { regular, offloaded, l2_cold, l2_warm };
+enum class DflyPairSplit : uint8_t { none, baseline, source_fit };
+constexpr const char* dfly_pair_split_name(DflyPairSplit split) {
+    return split==DflyPairSplit::baseline?"baseline":split==DflyPairSplit::source_fit?"source_fit":"none";
+}
 struct DflyTimingSample {
     DflyExec execution=DflyExec::none;
     DflySupply supply=DflySupply::regular;
     bool split_probe=false;
+    DflyPairSplit pair_split=DflyPairSplit::none;
+    bool pair_distinct=false; ///< source fit actually differed from the baseline on at least one layer
+    bool pair_opportunity=false; ///< at least one layer had a legal positive CPU/RAM alternative
     bool steady() const { return execution==DflyExec::eager || execution==DflyExec::replay; }
     bool comparable() const { return steady() && !split_probe; }
 };
@@ -87,6 +94,114 @@ struct DflyAdaptiveCosts {
     void observe(const DflyCostConfig& c,DflyTimingSample sample,int position,int proposed,int kv,double ms);
 };
 
+// Compare complete verification rounds, not the layer predictor's objective.
+struct DflyPairStats {
+    double ms=0, tokens=0, expected=0;
+    double ms_variance=0., unit_ms=0., unit_variance=0.;
+    unsigned count=0;
+    uint64_t last=0;
+    void observe(double elapsed,int emitted,double estimated_tokens,uint64_t step,unsigned history=16);
+    double per_token() const { return count?ms/tokens:0.; }
+    bool clearly_slower_than(const DflyPairStats& baseline) const;
+};
+
+// Distinguish sustained changes from ordinary timing variation in a
+// confidence stratum. Every observation updates live cost immediately;
+// only two separate block-level changes can invalidate controlled proof.
+struct DflyPriceShift {
+    static constexpr unsigned block_size=8, history_limit=32;
+    std::array<double,2> reference{},reference_variance{},mean{},m2{};
+    unsigned count=0,reference_count=0,changes=0;
+    int pending=0;
+    bool observe(double elapsed,int emitted);
+};
+constexpr unsigned kDflyPairConfidenceBands=8;
+struct DflyPairArm {
+    // Comparison evidence is exclusively from designated control trials.
+    DflyPairStats baseline, source;
+    DflyPairStats live_baseline,live_source;
+    DflyPairStats equivalent,common; // feasible equivalent outcomes / no-opportunity outcomes
+    DflyPriceShift baseline_shift,source_shift;
+    uint64_t tick=0, seen_step=0, quarantine=0, empty_probe_after=0;
+    unsigned rejections=0, no_ops=0, empty_controls=0, empty_backoffs=0;
+    unsigned route_samples=0;
+    uint32_t distinct_routes=0; // recent actual (not merely controlled) feasible source executions
+    void note_route(bool distinct) {
+        route_samples=std::min(32u,route_samples+1);
+        distinct_routes=(distinct_routes<<1)|unsigned(distinct);
+    }
+    bool empty_confirmed=false;
+    uint32_t distinct_recent=0; // one bit per recent controlled source outcome
+    unsigned distinct_controls() const {
+        unsigned n=0;
+        for(uint32_t x=distinct_recent;x;x&=x-1)++n;
+        return n;
+    }
+    void clear_source_proof() {source={};distinct_recent=0;}
+    void source_control(double ms,int emitted,double expected,bool distinct) {
+        source.observe(ms,emitted,expected,tick,32);
+        distinct_recent=(distinct_recent<<1)|unsigned(distinct);
+    }
+};
+struct DflyPairWidth {
+    // Ordinary baseline timing prices the verify width but does not vote
+    // on whether the other supplier wins a controlled comparison.
+    DflyPairStats baseline;
+    std::array<DflyPairArm,kDflyPairConfidenceBands> evidence{};
+};
+struct DflyPairDecision {
+    int drafts=0;
+    DflyPairSplit split=DflyPairSplit::baseline;
+    bool probe=false;
+    unsigned next_cursor=0;
+    double baseline_ms_per_token=0., source_ms_per_token=0., expected=0.;
+    unsigned focus_arm=0, focus_turns=0;
+    bool clean_probe=false;
+    double live_baseline_ms=0.,live_source_ms=0.;
+    unsigned baseline_changes=0,source_changes=0;
+    // Alternate opportunities for numeric calibration and a clean whole-pair
+    // timing even if the two cadence generators are phase locked.
+    bool allows_numeric_probe() const { return !probe || (!clean_probe && (!focus_turns || focus_turns%2!=0)); }
+};
+struct DflyPairBucket {
+    static constexpr unsigned interval=16, min_samples=4, max_age=256;
+    static constexpr unsigned focus_limit=2*min_samples;
+    static_assert(2*focus_limit*interval<=max_age);
+    static constexpr double margin=0.03;
+    std::array<DflyPairWidth,kDflyPolicySlots+1> width{};
+    DflyWindowCosts baseline_cost;
+    uint64_t step=0;
+    uint64_t last_probe=0;
+    unsigned cursor=0, focus_arm=0, focus_turns=0;
+    unsigned waiting_arm=~0u;
+    uint64_t wait_since=0;
+    static unsigned band(int kv,double expected);
+    DflyPairArm& cell(int kv,double expected) {return width[(std::size_t)kv].evidence[band(kv,expected)];}
+    const DflyPairArm& cell(int kv,double expected) const {return width[(std::size_t)kv].evidence[band(kv,expected)];}
+    DflyPairArm& note_context(int kv,double expected);
+    static bool needs_sample(const DflyPairStats& a,uint64_t tick) {
+        return a.count<min_samples || tick-a.last>max_age;
+    }
+    DflyPairDecision choose(const DflyCostConfig& c,int k,
+                            const std::array<double,kDflyPolicySlots+1>& expected,
+                            bool allow_probes,bool allow_source);
+    void observe(const DflyCostConfig& c,int kv,DflyPairSplit actual,bool distinct,
+                 double elapsed,int emitted,double estimated_tokens,bool controlled,bool opportunity=true);
+    void spend_probe(const DflyPairDecision& d) {
+        last_probe=step;cursor=d.next_cursor;focus_arm=d.focus_arm;focus_turns=d.focus_turns;
+    }
+    bool source_wins(int kv,double expected=0.) const;
+};
+struct DflyPairTable {
+    DflyPairBucket buckets[kDflyPolicySlots][2][2][DflyAdaptiveCosts::bands]{};
+    DflyPairBucket* find(DflyTimingSample sample,int position,int proposed) {
+        if(!sample.steady() || proposed<1 || proposed>kDflyPolicySlots ||
+           (sample.supply!=DflySupply::l2_cold && sample.supply!=DflySupply::l2_warm))return nullptr;
+        return &buckets[proposed-1][sample.execution==DflyExec::replay]
+                       [sample.supply==DflySupply::l2_warm][DflyAdaptiveCosts::band(position)];
+    }
+};
+
 struct DflyGateConfig {
     /// Per-slot Platt calibration on logit(confidence).
     std::array<double, kDflyPolicySlots> a{0.896, 0.857, 0.776, 0.776, 0.776, 0.776, 0.776, 0.776};
@@ -112,6 +227,8 @@ public:
     unsigned increases() const noexcept { return increases_; }
     unsigned retreats() const noexcept { return retreats_; }
     void observe(int kv, int m, int r, double round_ms, bool comparable);
+    void observe_pair(int kv,int m,int r,double round_ms,bool comparable,
+                      const DflyPairDecision& requested,const DflyTimingSample& actual);
     void regime(unsigned value) {
         if(regime_==value)return;
         if(regime_ && cap_>3)cap_=3; // return an unproven widening trial to its steady ceiling
@@ -149,7 +266,8 @@ class DflyConfidenceGate {
 public:
     /// `verify_costs` outlives the gate and is shared by the process's requests.
     DflyConfidenceGate(const DflyGateConfig& c, DflyWindowCosts* verify_costs, bool explore=false,
-                       DflyAdaptiveCosts* joint_costs=nullptr);
+                       DflyAdaptiveCosts* joint_costs=nullptr,DflyPairTable* pairs=nullptr,
+                       bool pair_trials=true);
     void position(int value) { position_=value; }
 
     /// How many of the k drafts to verify, 0..k, from their confidences. The request's first round verifies
@@ -159,6 +277,8 @@ public:
     /// `round_ms` the whole round. `conf` the same values `choose` saw.
     void observe(const float* conf, int kv, int m, int r, double rest_ms, double round_ms, bool comparable=true,
                  const DflyTimingSample* execution=nullptr);
+    const DflyPairDecision& pair_decision() const { return pair_decision_; }
+    DflyExec pair_execution() const { return last_execution_.execution; }
     bool probed() const noexcept { return probed_; }
     unsigned probes() const noexcept { return probes_; }
     unsigned samples(int width) const noexcept {
@@ -177,6 +297,9 @@ private:
     DflyWindowCosts total_{};
     DflyAdaptiveCosts* joint_=nullptr;
     DflyTimingSample last_execution_{};
+    DflyPairTable* pairs_=nullptr;
+    bool pair_trials_=true;
+    DflyPairDecision pair_decision_{};
     int position_=0,proposed_=0;
     bool explore_=false,probed_=false;
     unsigned comparable_steps_=0,probes_=0;

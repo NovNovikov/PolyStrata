@@ -135,6 +135,8 @@ struct ForwardOptions {
     DflyTimingSample* dfly_timing = nullptr; ///< successful verify route, not graph intent
     bool dfly_coordinate_split = false;
     bool dfly_split_probe = false;
+    DflyPairSplit dfly_pair_split = DflyPairSplit::none;
+    DflyExec dfly_pair_exec = DflyExec::none; ///< expected steady execution of the selected pair
     /// Optional host ring snapshots of interior prompt marks, captured on the
     /// layer's producer stream before SWA commits overwrite them.
     PrefillCheckpointCapture* checkpoint_capture = nullptr;
@@ -170,6 +172,7 @@ bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOp
 /// the tier from the available device memory, up to the configured budget. Before then
 /// this returns false. Partial residency can select different prefill and decode paths.
 bool dense_experts_complete(const DenseResidency& res);
+bool dense_dfly_pair_supported(const DenseResidency& res);
 
 bool expert_window_enabled();
 

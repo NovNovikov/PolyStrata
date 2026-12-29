@@ -267,6 +267,7 @@ struct WindowWidthFit {
     PcieModel cost{};
     uint64_t observations=0,probes=0,decisions=0;
     WindowSupplierFit supplier;
+    unsigned endpoint_fast=0;
     bool dirty=false;
 
     int probe(int pick,int feasible,int policy) {
@@ -294,6 +295,56 @@ struct WindowWidthFit {
             }
         }
         return probe(pick,feasible,probe_policy);
+    }
+
+    template<std::size_t N>
+    int choose_pair(bool source_fit,int missing,int l2,int feasible,int fallback,
+                    const std::array<int,N>& prefix_rows,double weight_mib,double victim_mib,
+                    bool permit_fills,bool& distinct,int probe_policy=0,bool* endpoint_probe=nullptr,
+                    bool* opportunity=nullptr) {
+        if(endpoint_probe)*endpoint_probe=false;
+        if(feasible<=0)return 0;
+        if(opportunity)*opportunity=true;
+        // Both policies have the same legal candidates/caps and L2
+        // readers. The historical count fit remains the baseline.
+        const int baseline=choose(missing,feasible,fallback,prefix_rows,0);
+        const int chosen=source_fit && supplier.ready?
+            choose_supplier(missing,l2,feasible,fallback,prefix_rows,weight_mib,victim_mib,permit_fills,0):baseline;
+        distinct|=chosen!=baseline;
+        const int sampled=probe(chosen,feasible,probe_policy);
+        if(endpoint_probe)*endpoint_probe=chosen==0 && sampled>0;
+        return sampled;
+    }
+
+    // CPU=0 gives no positive CPU fit observations. At that endpoint a
+    // CPU-only service change can remain hidden for many hundreds of
+    // windows. Two separately budgeted positive probes must both report
+    // clearly lower service than the current count and source predictors.
+    // Re-enter the existing measured cold-start path for CPU only, not the
+    // PCIe/copy model or expert cache. Normal assignments then re-fit it.
+    bool recover_pair_cpu(int cpu_rows,int gpu_jobs,const WindowSupplierWork& work,double cpu_ms) {
+        if(cpu_rows<=0 || !std::isfinite(cpu_ms) || cpu_ms<=0.)return false;
+        const double count_prediction=cost.a+cost.c*cpu_rows+cost.d*gpu_jobs;
+        const auto& c=supplier.cpu;
+        const double source_prediction=c.a+c.c*cpu_rows+c.d*work.h2d_mib;
+        if(!cost.ready() || !supplier.ready ||
+           !(2.*cpu_ms<count_prediction && 2.*cpu_ms<source_prediction)) {
+            endpoint_fast=0;return false;
+        }
+        if(++endpoint_fast<2)return false;
+        endpoint_fast=0;
+        const auto clear=[](PcieModel& p) {
+            p.ncpu=0;p.a=p.c=p.d=0.;
+            for(int i=0;i<3;++i) {
+                p.B[i]=0.;
+                for(int j=0;j<3;++j)p.A[i][j]=0.;
+            }
+        };
+        clear(cost);clear(supplier.cpu);
+        supplier.ready=false;
+        supplier.cpu_slack=supplier.early_cpu_slack=0.;
+        supplier.cpu_slack_samples=supplier.early_cpu_samples=0;
+        return true;
     }
 
     // Assess feasible prefixes by actual CPU rows and remaining distinct DMA

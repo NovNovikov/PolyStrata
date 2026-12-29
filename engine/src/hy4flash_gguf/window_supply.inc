@@ -11,7 +11,7 @@ struct WindowLayer {
     int last_tokens=0;
     DeferredWindowRoutes<kWindowTokens,kWindowTopK> deferred_routes;
     struct FitSample {
-        bool ready=false,l2=false,wait_valid=false;
+        bool ready=false,l2=false,wait_valid=false,endpoint_probe=false,numeric_probe=false;
         int cpu_rows=0,gpu_jobs=0,fills=0;
         WindowSupplierWork work{};
         double cpu_ms=0,copy_ms=0,cpu_wait=0,supplier_wait=0;
@@ -35,7 +35,7 @@ bool window_cold_first_enabled() {
     }();
     return on;
 }
-bool window_width_balance_enabled() {
+static bool window_width_balance_enabled() {
     static const bool on=[] {
         const char* e=std::getenv("STRATA_HY4_FLASH_WINDOW_WIDTH_BALANCE");
         const char* balance=std::getenv("STRATA_HY4_FLASH_WINDOW_BALANCE");
@@ -86,6 +86,8 @@ struct Hy4FlashWindowExecutor {
     bool w1_broadcast=false;
     bool replay_fit=false,steady_fit=true,coordinated_split=false,split_probe_allowed=false,split_probed=false;
     bool split_cadence_eligible=false;
+    DflyPairSplit pair_split=DflyPairSplit::none;
+    bool pair_distinct=false,pair_opportunity=false;
     // Same native residency/configuration as width fits. Separate actual
     // eager/replay, L2 source state, and deferred admission regimes.
     WindowSupplierProbes<kWindowTokens+1> split_probes;
@@ -360,10 +362,20 @@ int plan_window_cpu(WindowLayer& a,int tokens,const int* distinct,int nd,const i
                 a.block==window_exec.split_target?2:0;
             constexpr double mib=1024.0*1024.0;
             const double expert_mib=(a.stride[0]+a.stride[1]+a.stride[2])/mib;
-            n=tier_active?fit.choose_supplier(missing,l2,n,fallback,prefix_rows,expert_mib,q.slot_bytes/mib,
+            if(tier_active && window_exec.pair_split!=DflyPairSplit::none) {
+                n=fit.choose_pair(window_exec.pair_split==DflyPairSplit::source_fit,
+                                  missing,l2,n,fallback,prefix_rows,expert_mib,q.slot_bytes/mib,
+                                  !window_exec.defer_admission && hot_cache,window_exec.pair_distinct,
+                                  probe_policy,&a.fit_sample.endpoint_probe,&window_exec.pair_opportunity);
+            } else {
+                n=tier_active?fit.choose_supplier(missing,l2,n,fallback,prefix_rows,expert_mib,q.slot_bytes/mib,
                                           !window_exec.defer_admission && hot_cache,probe_policy):
                        fit.choose(missing,n,fallback,prefix_rows,probe_policy);
-            if(fit.probes!=before)window_exec.split_probed=true;
+            }
+            if(fit.probes!=before) {
+                window_exec.split_probed=true;
+                a.fit_sample.numeric_probe=window_exec.pair_split!=DflyPairSplit::none;
+            }
             if(window_perf_enabled())window_exec.perf.width_probes+=fit.probes-before;
         }
         for(int j=0;j<n;++j) {
@@ -899,10 +911,17 @@ void observe_window_heat(int accepted_rows) {
         for(const auto& a:window_exec.layers)if(a && a->fit_sample.ready) {
             const auto& sample=a->fit_sample;
             auto& fit=c->width_fit(a->pool,window_exec.tokens,window_exec.replay_fit);
+            if(!sample.endpoint_probe && (sample.numeric_probe || sample.cpu_rows>0))fit.endpoint_fast=0;
+            if(sample.endpoint_probe && fit.recover_pair_cpu(sample.cpu_rows,sample.gpu_jobs,sample.work,sample.cpu_ms))
+                std::fprintf(stderr,"HY4_DFLY_PAIR_CPU_REFRESH width=%d pool=%d cpu_rows=%d cpu_ms=%.3f\n",
+                             window_exec.tokens,a->pool,sample.cpu_rows,sample.cpu_ms);
             if(sample.l2)fit.supplier.observe(sample.cpu_rows,sample.work,sample.fills,sample.gpu_jobs,
                                               sample.cpu_ms,sample.copy_ms,sample.cpu_wait,sample.supplier_wait,
                                               sample.wait_valid);
-            else fit.observe(sample.cpu_rows,sample.gpu_jobs,sample.cpu_ms,sample.copy_ms);
+            if(!sample.l2 || window_exec.pair_split==DflyPairSplit::baseline ||
+               (window_exec.pair_split==DflyPairSplit::source_fit && !window_exec.pair_distinct) ||
+               sample.endpoint_probe)
+                fit.observe(sample.cpu_rows,sample.gpu_jobs,sample.cpu_ms,sample.copy_ms);
         }
         if(window_exec.split_cadence_eligible)
             window_exec.probe_state().commit(window_exec.split_layers.size(),
@@ -914,9 +933,11 @@ void observe_window_heat(int accepted_rows) {
 bool prepare_window(Gguf& file,int tokens,int expert_dim,int expert_ff,float clamp,bool defer_heat=false,bool defer_admission=false) {
     if(!drain_async()||!drain_window())return false;
     if(auto* c=window_exec.cpu.get();c && c->width_fits) {
-        for(auto& a:window_exec.layers)if(a)a->fit_sample.ready=false;
+        for(auto& a:window_exec.layers)if(a)a->fit_sample={};
     }
     window_exec.split_probed=false;
+    window_exec.pair_split=DflyPairSplit::none;
+    window_exec.pair_distinct=false;window_exec.pair_opportunity=false;
     window_exec.split_cadence_eligible=false;
     window_exec.split_probe_allowed=false;
     window_exec.split_target=-1;
