@@ -17,6 +17,7 @@
 #include "cpu_experts.hpp"
 #include "exchange.hpp"
 #include "dma_cost.hpp"
+#include "resident_cache_grid.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -72,6 +73,7 @@ struct Options {
     bool gpu_experts = true;
     bool no_disk_expert_exchange = false; ///< opt-in: exchange ownership of RAM and main GPU slots
     bool no_disk_exchange_cache = false; ///< opt-in: staging's spare slots keep RAM-expert copies during decode next to the exchanges
+    bool no_disk_exchange_cache_rows = false; ///< opt-in: also borrow the existing --rows-vram buffer
     int exchange_max = 1;        ///< completed exchanges per eval boundary
     int exchange_cooldown = 0;   ///< evaluated decode rows before either expert can exchange again
     float exchange_budget_pct = 10.f; ///< soft budget for further exchanges vs preceding eval; always allow first
@@ -395,7 +397,14 @@ public:
     /// is given back.
     void trim();
     int cached_experts() const { return cached_ + (next_ ? next_->cached_experts() : 0); }
-    struct ResidentOwnership { int hot = 0, ram = 0, staging = 0, staging_free = 0; };
+    struct ResidentOwnership {
+        int hot = 0, ram = 0, staging = 0, staging_free = 0, row_copies = 0, row_free = 0;
+    };
+    struct ResidentRowsStats { size_t read_passes = 0, reclaims = 0, uploads = 0; };
+    const ResidentRowsStats& resident_rows_stats_for_test() const { return resident_rows_stats_; }
+    bool resident_rows_loan_failed() const { return resident_rows_fence_.failed(); }
+    enum class ResidentRowsFault { none, early_drop, after_claim, after_copy, initial_rows };
+    void arm_resident_rows_fault_for_test(ResidentRowsFault fault) { resident_rows_fault_ = fault; }
     /// test hook (poly_exchange_cache_test): where each resident expert's weights stand, counted; throws when
     /// slot, host twin and staging owner disagree, or when a copy stands in the exchange's scratch slot
     ResidentOwnership check_resident_ownership_for_test() const;
@@ -616,6 +625,13 @@ protected:
     void exchange_pair(int il, int hot, int cold, int fault = 0, bool verify = false);
     void exchange_available() const;
     void drop_resident_stage_cache();
+    ResidentRowsFailureScope protect_resident_rows() {
+        return ResidentRowsFailureScope(resident_cache_grid_.row_slots ? &resident_rows_fence_ : nullptr);
+    }
+    void drain_resident_read_rows();
+    void wait_resident_read_rows();
+    void resident_rows_fault_point(ResidentRowsFault fault);
+    void begin_resident_read_rows(int n, int calls);
     void plan_ahead(Layer& L, int il);
     void prepare_layer_dma(const Layer& L, int n);
     void run(const int32_t* tokens, int n);
@@ -1126,12 +1142,17 @@ protected:
     int64_t exchange_clock_ = 0; // evaluated decode rows, including tentative MTP rows, monotonic across requests
     std::string exchange_error_; // poisoned only if rollback could not restore both payloads
     double exchange_eval_ms_ = 0;
+    ResidentCacheGrid resident_cache_grid_;
+    ResidentRowsFence resident_rows_fence_;
+    ResidentRowsStats resident_rows_stats_;
+    ResidentRowsFault resident_rows_fault_ = ResidentRowsFault::none;
     std::vector<int> resident_stage_owners_;
     // what the staging buffer carried: the copies, and what it already held. Off unless STRATA_TRACE_STAGING is set.
     StageStats stage_stats_;
     int stage_pass_ = 0;          // the read pass the batch is in
     bool stage_trace_ = false;    // the counters are printed
-    size_t resident_stage_used_ = 0;
+    size_t resident_stage_used_ = 0; // includes optional disposable copies in the read rows
+    size_t resident_rows_used_ = 0;
     bool resident_stage_active_ = false;
 
     int64_t pos_ = 0;

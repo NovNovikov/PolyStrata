@@ -5,6 +5,7 @@
 
 namespace strata::poly {
 void Engine::exchange_available() const {
+    if (opt_.no_disk_exchange_cache_rows) resident_rows_fence_.check();
     if (!exchange_error_.empty()) throw std::runtime_error(exchange_error_);
 }
 

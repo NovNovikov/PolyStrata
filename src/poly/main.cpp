@@ -1248,9 +1248,10 @@ int serve(Session& ss, const Options& o) {
             }
         } catch (const std::exception& e) {
             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
-            if (dynamic_cast<const strata::poly::Mimo2AttentionError*>(&e)) {
-                // A failed CUDA dispatch can leave a partly updated KV or
-                // invalidated capture. Do not recover by reusing any slot.
+            if (engine.resident_rows_loan_failed() || dynamic_cast<const strata::poly::Mimo2AttentionError*>(&e)) {
+                // A failed CUDA dispatch can leave a partially updated KV,
+                // invalidated capture, or unfinished row/cache ownership transfer.
+                // Do not recover by reusing any slot.
                 std::printf("ERR %s\n", e.what());
                 std::fflush(stdout);
                 return 1;
@@ -1489,6 +1490,8 @@ void usage() {
                  "  --no-disk-expert-exchange  exchange RAM/main GPU experts during decode (requires --no-disk)\n"
         "  --no-disk-exchange-cache   with the exchange: staging's spare slots cache RAM-expert copies\n"
         "                             during decode too (the first slot stays the swap's scratch)\n"
+        "  --no-disk-exchange-cache-rows  also borrow the existing --rows-vram buffer during decode\n"
+        "                             (experimental; requires --no-disk-exchange-cache and --rows-vram)\n"
                  "  --coalesce-expert-dma  prepare bounded layer DMA before attention; merge gate/up H2D (requires --no-disk)\n"
                  "  --no-disk-exchange-max N  exchanges per eval, 1..64 (default 1)\n"
                  "  --no-disk-exchange-cooldown N  evaluated decode rows before exchanging again (default 0)\n"
@@ -1664,6 +1667,7 @@ int main(int argc, char** argv) {
         else if (a == "--coalesce-expert-dma") o.coalesce_expert_dma = true;
         else if (a == "--no-disk-expert-exchange") o.no_disk_expert_exchange = true;
         else if (a == "--no-disk-exchange-cache") o.no_disk_exchange_cache = true;
+        else if (a == "--no-disk-exchange-cache-rows") o.no_disk_exchange_cache_rows = true;
         else if (a == "--no-disk-exchange-max") o.exchange_max = std::atoi(val());
         else if (a == "--no-disk-exchange-cooldown") o.exchange_cooldown = std::atoi(val());
         else if (a == "--no-disk-exchange-budget-pct") o.exchange_budget_pct = (float) std::atof(val());

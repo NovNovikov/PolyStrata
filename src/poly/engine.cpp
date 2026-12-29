@@ -1402,6 +1402,13 @@ size_t Engine::trim_card_kv(int64_t end) {
 // Every expert on its way into the cache arrives and takes its slot.
 void Engine::settle_swaps() {
     if (n_swap_ == 0) return;
+    const auto loan_operation = protect_resident_rows();
+    if (resident_cache_grid_.row_slots) {
+        // Unlike the disk follower, no thread can submit an abandoned kAsked.
+        for (int j = 0; j < n_swap_; ++j)
+            if (swap_[(size_t) j].at.load() == Swap::kAsked)
+                throw std::logic_error("no-disk: abandoned row-loan upload");
+    }
     const auto failed = [&] {
         std::lock_guard<std::mutex> l(swap_m_);
         return !swap_error_.empty();
@@ -1653,6 +1660,10 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         throw std::runtime_error("--no-disk-expert-exchange requires --no-disk");
     if (o.no_disk_exchange_cache && !o.no_disk_expert_exchange)
         throw std::runtime_error("--no-disk-exchange-cache requires --no-disk-expert-exchange");
+    if (o.no_disk_exchange_cache_rows && (!o.no_disk_exchange_cache || !o.rows_vram ||
+                                         !o.gpu_experts || o.expert_swaps <= 0))
+        throw std::runtime_error("--no-disk-exchange-cache-rows requires --no-disk-exchange-cache, "
+                                 "--rows-vram, GPU experts and positive --expert-swaps");
     if (o.no_disk_expert_exchange && (o.exchange_max < 1 || o.exchange_max > 64 || o.exchange_cooldown < 0 ||
         !std::isfinite(o.exchange_budget_pct) || o.exchange_budget_pct <= 0 || o.exchange_budget_pct > 100))
         throw std::runtime_error("exchange: max must be 1..64, cooldown nonnegative, budget 0..100 percent");
@@ -1663,6 +1674,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     const Shards file(o.model, !o.no_disk);
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
+    if (o.no_disk_exchange_cache_rows && name != "mimo2")
+        throw std::runtime_error("--no-disk-exchange-cache-rows is currently supported only for MiMo");
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
     if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && name != "kolibri1" && name != "flint" && name != "lfm2moe")
@@ -1912,7 +1925,7 @@ void Engine::print_memory(const char* when) const {
             const size_t e = (size_t) owner % n_expert_;
             const auto h = host_expert(L, e);
             const size_t raw = resident_layout(L.gu_bytes, L.u_bytes, L.d_bytes).raw;
-            if (L.slot[e] != stage_ + j * slot_max_) throw std::logic_error("staging cache owner mismatch");
+            if (L.slot[e] != resident_cache_grid_.at(j)) throw std::logic_error("decode cache owner mismatch");
             for (size_t at = 0; at < slot_max_;) {
                 const size_t n = std::min(check.size(), (at < raw ? raw : slot_max_) - at);
                 ck(PA_COPY_SYNC(check.data(), L.slot[e] + at, n, cudaMemcpyDeviceToHost), "checking cache bytes");
@@ -1987,6 +2000,11 @@ void Engine::print_memory(const char* when) const {
                              "slots (%.2f MiB used inside existing staging); uploads=%lld\n", when, full_cached_,
                      resident_stage_used_, resident_stage_owners_.size(), mib(resident_stage_used_ * slot_max_),
                      (long long) stats_.swapped_experts);
+    if (resident_cache_grid_.row_slots)
+        std::fprintf(stderr, "strata-poly: memory[%s] read-row loan: %zu/%zu expert copies, "
+                             "uploads=%zu returned_copies=%zu card_rows_passes=%zu (no additional VRAM)\n",
+                     when, resident_rows_used_, resident_cache_grid_.row_slots, resident_rows_stats_.uploads,
+                     resident_rows_stats_.reclaims, resident_rows_stats_.read_passes);
     std::fprintf(stderr, "strata-poly: memory[%s] card=%d RAM weights+buffers total=%.2f MiB: "
                          "resident_weights=%.2f, pinned_buffers=%.2f (includes h_res_); "
                          "CUDA/HIP-registered window=%.2f MiB (part of resident_weights, peak=%.2f MiB); "
@@ -2387,15 +2405,29 @@ void Engine::start_swaps() {
                 std::fprintf(stderr, "strata-poly: exchange cache: NOT started (%s), staging stays the swap's scratch\n",
                              !expert_dma_ ? "no registered DMA window" : !stage_ ? "no staging buffer" :
                              !slot_max_ ? "no expert slot size" : "staging holds less than the swap scratch plus one copy slot");
+            if (opt_.no_disk_exchange_cache_rows)
+                std::fprintf(stderr, "strata-poly: read-row loan: inactive (exchange cache did not start)\n");
             return;
         }
-        // every slot keeps its address j*slot_max_ and an owner entry; in exchange mode slot 0's entry stays
+        // every staging slot keeps its address j*slot_max_ and owner entry; in exchange mode slot 0 stays
         // -1 forever - follow_resident() starts its scan one slot later (resident_exchange_scratch())
-        resident_stage_owners_.assign(stage_bytes_ / slot_max_, -1);
+        resident_cache_grid_ = {stage_, nullptr, slot_max_, stage_bytes_ / slot_max_, 0};
+        if (opt_.no_disk_exchange_cache_rows) {
+            const size_t bytes = v_res_ && rs_ ? dev_sizes_.at(v_res_) : 0;
+            resident_cache_grid_.rows = reinterpret_cast<uint8_t*>(v_res_);
+            resident_cache_grid_.row_slots = bytes / slot_max_;
+            if (resident_cache_grid_.row_slots)
+                std::fprintf(stderr, "strata-poly: read-row loan: %zu additional disposable expert slots "
+                                     "inside existing %zu MiB (--rows-vram); no extra GPU allocation\n",
+                             resident_cache_grid_.row_slots, bytes >> 20);
+            else
+                std::fprintf(stderr, "strata-poly: read-row loan: inactive (read rows cannot hold an expert slot)\n");
+        }
+        resident_stage_owners_.assign(resident_cache_grid_.size(), -1);
         if (opt_.no_disk_expert_exchange)
             std::fprintf(stderr, "strata-poly: exchange cache: %zu staging slots hold copies, the first stays the "
                                  "swap's scratch (slot=%zu bytes, staging=%zu MiB)\n",
-                         resident_stage_owners_.size() - 1, slot_max_, stage_bytes_ >> 20);
+                         resident_cache_grid_.staging_slots - 1, slot_max_, stage_bytes_ >> 20);
     }
     swap_ = std::make_unique<Swap[]>((size_t) opt_.expert_swaps);
     if (!swap_st_) {   // in exchange mode init_exchange() made the stream already: reuse it, do not leak it
@@ -2403,7 +2435,9 @@ void Engine::start_swaps() {
         ck(PA_CREATE_STREAM(&up, cudaStreamNonBlocking), "cudaStreamCreate");
         swap_st_ = up;
     }
-    const int count = opt_.no_disk ? std::min(opt_.expert_swaps, (int) resident_stage_owners_.size()) : opt_.expert_swaps;
+    // Row loans do not increase the original upload concurrency or event count.
+    const int count = opt_.no_disk ? (int) std::min((size_t) opt_.expert_swaps, resident_cache_grid_.staging_slots)
+                                  : opt_.expert_swaps;
     for (; n_swap_ < count; ++n_swap_)
         ck(cudaEventCreateWithFlags(&swap_[(size_t) n_swap_].done, cudaEventDisableTiming), "cudaEventCreate");
     // no-disk uploads by DMA straight from the resident staging bytes (follow_resident()): it runs no follower
@@ -2420,7 +2454,7 @@ void Engine::start_swaps() {
     if (!opt_.no_disk) follower_ = std::thread([this] { follow_loop(); });
     else std::fprintf(stderr, "strata-poly: no-disk decode cache borrows staging: %zu slots of %zu bytes, "
                               "%d uploads in flight; no additional weight allocation; permanent slots protected\n",
-                      resident_stage_owners_.size(), slot_max_, n_swap_);
+                      resident_cache_grid_.staging_slots, slot_max_, n_swap_);
 }
 
 // The cache gives up what it has and is filled again for another reserve.  The experts on their way into it
@@ -2781,6 +2815,7 @@ void Engine::follow_loop() {
 // no-disk has immutable RAM sources and a separate permanent GPU arena. Only disposable RAM copies in
 // staging compete here. The ranking and replacement threshold are the regular cache's recent/prior policy.
 void Engine::follow_resident(int available) {
+    const auto loan_operation = protect_resident_rows();
     std::vector<Pick> incoming;
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
@@ -2807,6 +2842,10 @@ void Engine::follow_resident(int available) {
             : !prior_.empty() && prior_[(size_t) x] < prior_[(size_t) y];
     });
     const size_t count = std::min({incoming.size(), slots.size(), (size_t) available});
+    if (resident_cache_grid_.row_slots &&
+        std::any_of(slots.begin(), slots.begin() + (ptrdiff_t) count,
+                    [&](size_t i) { return resident_cache_grid_.row_slot(i); }))
+        drain_resident_read_rows(); // before mutating any owner or scheduling a GPU write
     std::vector<DmaRange> sources;
     for (size_t j = 0; j < count; ++j) {
         const Pick& in = incoming[j];
@@ -2827,11 +2866,12 @@ void Engine::follow_resident(int available) {
             layers_[(size_t) old / n_expert_].slot[(size_t) old % n_expert_] = nullptr;
             --cached_;
             --resident_stage_used_;
+            if (resident_cache_grid_.row_slot(slot)) --resident_rows_used_;
         }
         s->il = in.il;
         s->e = in.e;
         s->stage_slot = slot;
-        s->slot = stage_ + slot * slot_max_;
+        s->slot = resident_cache_grid_.at(slot);
         resident_stage_owners_[slot] = -2;
         coming_[(size_t) in.il * n_expert_ + in.e] = 1;
         s->at.store(Swap::kAsked);
@@ -2842,6 +2882,15 @@ void Engine::follow_resident(int available) {
     resident_stage_active_ = true;
     staged_il_ = -1;
     const DmaCost before = expert_dma_->cost();
+#ifdef STRATA_POLY_RESIDENT_FAULT_PROBE
+    for (int j = 0; j < n_swap_; ++j) {
+        const Swap& pending = swap_[(size_t) j];
+        if (pending.at.load() == Swap::kAsked && resident_cache_grid_.row_slot(pending.stage_slot)) {
+            resident_rows_fault_point(ResidentRowsFault::after_claim);
+            break;
+        }
+    }
+#endif
     expert_dma_->prepare(std::move(sources));
     if (stage_trace_) add_cost(stage_stats_.reg_decode, expert_dma_->cost(), before);
     audit::GpuSpan audit_uploads(__FILE__, __LINE__, "cache-upload-interval", 0, cs(swap_st_));
@@ -2853,6 +2902,10 @@ void Engine::follow_resident(int available) {
         const auto h = host_expert(L, (size_t) s.e);
         const size_t raw = resident_layout(L.gu_bytes, L.u_bytes, L.d_bytes).raw;
         ck(PA_COPY(s.slot, h.gate, raw, cudaMemcpyHostToDevice, cs(swap_st_)), "no-disk: cache upload");
+#ifdef STRATA_POLY_RESIDENT_FAULT_PROBE
+        if (resident_cache_grid_.row_slot(s.stage_slot))
+            resident_rows_fault_point(ResidentRowsFault::after_copy);
+#endif
         ck(PA_ZERO(s.slot + raw, 0, slot_max_ - raw, cs(swap_st_)), "no-disk: cache tail");
         ck(cudaEventRecord(s.done, cs(swap_st_)), "no-disk: cache arrival");
         audit::count("cache-upload-sent", raw, audit::expert_id(s.il, s.e));
@@ -2865,7 +2918,11 @@ void Engine::follow_resident(int available) {
 // cache's pointers. RAM source ownership and the permanent GPU slots are never changed.
 void Engine::drop_resident_stage_cache() {
     if (!opt_.no_disk || !resident_stage_active_) return;
+    const auto loan_operation = protect_resident_rows();
     if (!swap_error_.empty()) throw std::runtime_error("expert upload: " + swap_error_);
+#ifdef STRATA_POLY_RESIDENT_FAULT_PROBE
+    if (resident_rows_used_) resident_rows_fault_point(ResidentRowsFault::early_drop);
+#endif
     ck(PA_WAIT_STREAM(cs(st_)), "no-disk: releasing decode cache readers");
     ck(PA_WAIT_STREAM(cs(swap_st_)), "no-disk: releasing decode cache uploads");
     const size_t discarded = resident_stage_used_;
@@ -2875,7 +2932,7 @@ void Engine::drop_resident_stage_cache() {
         audit::cache_evict(owner / n_expert_, owner % n_expert_, "cache-prefill-invalidation");
         Layer& L = layers_[(size_t) owner / n_expert_];
         const size_t e = (size_t) owner % n_expert_;
-        if (!L.resident_host[e].gate || L.slot[e] != stage_ + j * slot_max_)
+        if (!L.resident_host[e].gate || L.slot[e] != resident_cache_grid_.at(j))
             throw std::logic_error("no-disk: staging cache ownership mismatch");
         L.slot[e] = nullptr;
         --cached_;
@@ -2892,10 +2949,45 @@ void Engine::drop_resident_stage_cache() {
     }
     std::fill(resident_stage_owners_.begin(), resident_stage_owners_.end(), -1);
     resident_stage_used_ = 0;
+    if (resident_cache_grid_.row_slots) {
+        resident_rows_stats_.reclaims += resident_rows_used_;
+        if (resident_rows_used_)
+            std::fprintf(stderr, "strata-poly: read-row loan returned: %zu RAM copies discarded\n", resident_rows_used_);
+        resident_rows_used_ = 0;
+        h_slots_.clear(); // force refresh of any indirect device slot table before reuse
+    }
     resident_stage_active_ = false;
     staged_il_ = -1;
     std::fprintf(stderr, "strata-poly: no-disk staging returned to prefill: %zu cached RAM copies discarded; "
                          "permanent GPU experts and RAM weights retained\n", discarded);
+}
+
+#ifdef STRATA_POLY_RESIDENT_FAULT_PROBE
+void Engine::resident_rows_fault_point(ResidentRowsFault fault) {
+    if (resident_rows_fault_ == fault) {
+        resident_rows_fault_ = ResidentRowsFault::none;
+        throw std::runtime_error("injected read-row loan fault");
+    }
+}
+#endif
+
+void Engine::drain_resident_read_rows() {
+    resident_rows_fence_.drain([&] { wait_resident_read_rows(); });
+}
+
+void Engine::wait_resident_read_rows() {
+    ck(PA_WAIT_STREAM(cs(rs_)), "no-disk: releasing prefill residual transfers");
+    if (up_) ck(PA_WAIT_STREAM(cs(up_)), "no-disk: releasing prefill expert DMA");
+    ck(PA_WAIT_STREAM(cs(st_)), "no-disk: releasing prefill residual compute");
+}
+
+void Engine::begin_resident_read_rows(int n, int calls) {
+    resident_rows_fence_.begin_prefill([&] { wait_resident_read_rows(); }, [&] {
+        // Guard actual v_res_ writers independently of kStageRows, stage resizing and marks.
+        drop_resident_stage_cache();
+    });
+    ++resident_rows_stats_.read_passes;
+    std::fprintf(stderr, "strata-poly: read-row loan: card_rows prefill owns buffer (%d tokens, %d calls)\n", n, calls);
 }
 
 // The test hook's walk: every moe expert's weights stand in exactly one of the three places, and each place's
@@ -2919,25 +3011,35 @@ Engine::ResidentOwnership Engine::check_resident_ownership_for_test() const {
                 if (twin) fail("a permanent slot with a host twin", il, e);
                 ++r.hot; continue;
             }
-            if (stage_ && s >= stage_ && s < stage_ + stage_bytes_) {
-                if (!twin) fail("a staging copy without a host twin", il, e);
-                if (!slot_max_ || (size_t) (s - stage_) % slot_max_) fail("a copy off the staging slot grid", il, e);
-                const size_t j = (size_t) (s - stage_) / slot_max_;
+            const size_t j = resident_cache_grid_.index(s);
+            if (j < resident_stage_owners_.size()) {
+                if (!twin) fail("a disposable copy without a host twin", il, e);
                 if (opt_.no_disk_expert_exchange && j == 0) fail("a copy in the swap's scratch slot", il, e);
-                if (j >= resident_stage_owners_.size() || resident_stage_owners_[(size_t) j] != il * n_expert_ + e)
+                if (resident_stage_owners_[j] != il * n_expert_ + e)
                     fail("the owner entry does not name its copy", il, e);
-                ++r.staging; continue;
+                if (resident_cache_grid_.row_slot(j)) ++r.row_copies;
+                else ++r.staging;
+                continue;
             }
-            fail("a slot owned by neither the arena nor staging", il, e);
+            fail("a slot owned by neither the arena nor a disposable cache grid", il, e);
         }
     }
     for (size_t j = 0; j < resident_stage_owners_.size(); ++j) {
         const int owner = resident_stage_owners_[j];
-        if (owner < 0) { if (owner == -1) ++r.staging_free; continue; }
+        if (owner < 0) {
+            if (owner == -1) {
+                if (resident_cache_grid_.row_slot(j)) ++r.row_free;
+                else ++r.staging_free;
+            }
+            continue;
+        }
         const Layer& L = layers_[(size_t) owner / n_expert_];
-        if (L.slot[(size_t) owner % n_expert_] != stage_ + j * slot_max_)
+        if (L.slot[(size_t) owner % n_expert_] != resident_cache_grid_.at(j))
             throw std::runtime_error("resident ownership: an owner entry without its copy at slot " + std::to_string(j));
     }
+    if ((size_t) r.row_copies != resident_rows_used_ ||
+        (size_t) (r.row_copies + r.staging) != resident_stage_used_)
+        throw std::logic_error("resident ownership: disposable cache count mismatch");
     return r;
 }
 
@@ -2976,6 +3078,10 @@ void Engine::follow(int written) {
                 resident_stage_owners_.at(s.stage_slot) = s.il * n_expert_ + s.e;
                 ++cached_;
                 ++resident_stage_used_;
+                if (resident_cache_grid_.row_slot(s.stage_slot)) {
+                    ++resident_rows_used_;
+                    ++resident_rows_stats_.uploads;
+                }
             }
             coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
             if (s.from >= 0) {   // the card has it now: its pool_ slot is free for another
@@ -3015,8 +3121,13 @@ void Engine::follow(int written) {
     }
     if (n_free == 0) return;
     if (opt_.no_disk) {
-        try { follow_resident(n_free); }
-        catch (const std::exception& e) { swap_error_ = e.what(); throw; }
+        // With the row loan, follow_resident's scope has already latched any
+        // failure, even bad_alloc before it could record an error string.
+        if (resident_cache_grid_.row_slots) follow_resident(n_free);
+        else {
+            try { follow_resident(n_free); }
+            catch (const std::exception& e) { swap_error_ = e.what(); throw; }
+        }
         return;
     }
     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
@@ -5667,6 +5778,7 @@ void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+    const auto loan_operation = protect_resident_rows();
     if (opt_.no_disk_expert_exchange) exchange_available();
     cover(pos_ + n);
 
@@ -5909,6 +6021,7 @@ void Engine::run(const int32_t* tokens, int n) {
 // logits.
 void Engine::step(const int* seqs, const int32_t* tokens, int n) {
     if (n < 1 || n > std::min(rows_, sequences())) throw std::logic_error("step takes 1 to sequences() tokens");
+    const auto loan_operation = protect_resident_rows();
     OnCard here(device_, split_);
     end_read();
     const int home = bound_;
@@ -6091,6 +6204,7 @@ void Engine::hand_on(int64_t pos, int n, float* h) {
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     OnCard here(device_, split_);
     run(tokens, n);
+    const auto loan_operation = protect_resident_rows();
     if (next_) {
         hand_on(pos_, n, pass_rows(n));
         next_->eval(tokens, n, want_logits);
@@ -6179,6 +6293,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         k += ends;
     }
     const int n_calls = (int) calls_.size();
+    // Includes the early staging reclaim, initial uploads/fetches, all layer
+    // turns, and their events. A thrown error is not an ordinary STOP.
+    const auto loan_operation = protect_resident_rows();
     OnCard here(device_, split_);
     if (opt_.no_disk_expert_exchange) exchange_available();
     if (n >= kStageRows && mmq_) drop_resident_stage_cache(); // before all_cached() chooses the read path
@@ -6220,6 +6337,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
             if (turn && c + 1 < n_calls && !(*turn)(c + 1, n_calls)) {
                 behind.wait();
+                if (resident_cache_grid_.row_slots) wait_resident_read_rows();
                 return false;
             }
         }
@@ -6240,6 +6358,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const int64_t pos0 = pos_;
     const bool host = n_calls > 2;
     const bool card_rows = host && opt_.rows_vram;
+    const bool loaned_rows = card_rows && resident_cache_grid_.row_slots;
+    if (loaned_rows) begin_resident_read_rows(n, n_calls);
+    const auto wait_rows = [&] {
+        if (loaned_rows) drain_resident_read_rows();
+        else ck(PA_WAIT_STREAM(cs(rs_)), "read");
+    };
     if (host && !card_rows && h_res_rows_ < n) {   // for this read's tokens and some more, so that a longer one seldom asks again
         hfree(h_res_);
         h_res_ = nullptr;
@@ -6270,6 +6394,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         if (card_rows) {
             ck(PA_COPY(home(c), h_r_, (size_t) call.m * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "embed");
+#ifdef STRATA_POLY_RESIDENT_FAULT_PROBE
+            if (loaned_rows) resident_rows_fault_point(ResidentRowsFault::initial_rows);
+#endif
             ck(PA_WAIT_STREAM(cs(st_)), "embed");
         }
         if (host) continue;
@@ -6289,8 +6416,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             // Between two turns the caller may give the read up.  The layers so far have the read's tokens in
             // their state and the others have not: the sequence cannot go on from here, nor from where it was.
             if (turn && k > 0 && !(*turn)(k, turns)) {
-                if (host) ck(PA_WAIT_STREAM(cs(rs_)), "read");
-                ck(PA_WAIT_STREAM(cs(st_)), "read");
+                if (loaned_rows) wait_rows();
+                else if (resident_cache_grid_.row_slots) wait_resident_read_rows();
+                else {
+                    if (host) wait_rows();
+                    ck(PA_WAIT_STREAM(cs(st_)), "read");
+                }
                 shared_ahead_ = false;
                 r_ = r0;
                 pos_ = pos0;
@@ -6333,7 +6464,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 if (!last || c + 2 < n_calls) fetch(c + 2 < n_calls ? c + 2 : c % 2);
             }
         }
-        if (host) ck(PA_WAIT_STREAM(cs(rs_)), "read");
+        if (host) wait_rows();
         if (next_ && !host) {   // the rows are in r_, a call's in each half
             float* h = pass_rows(n);
             for (int c = 0; c < n_calls; ++c)
@@ -6343,7 +6474,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             ck(PA_WAIT_STREAM(cs(st_)), "the next card");
         }
     } catch (...) {
-        if (host) PA_WAIT_STREAM(cs(rs_));
+        // With the loan enabled, a failed stream may not have published its
+        // completion event. The scope poisons the worker; its destructor
+        // handles all streams, and a later request cannot touch these bytes.
+        if (!resident_cache_grid_.row_slots && host) PA_WAIT_STREAM(cs(rs_));
         shared_ahead_ = false;
         r_ = r0;
         pos_ = pos0;
@@ -6383,6 +6517,7 @@ void Engine::window(const int32_t* tokens, int t) {
     audit::Scope audit_window(nullptr, -2, -1, t, "verify");
     audit::begin_verify();
     if (t < 1 || t > opt_.window) throw std::logic_error("a window takes 1 to max_window() tokens");
+    const auto loan_operation = protect_resident_rows();
     OnCard here(device_, split_);
     end_read();
     // the two ways are a choice only with experts on the CPU; a call that records launches says nothing of them
@@ -6451,6 +6586,7 @@ void Engine::took_way(int t, double ms) {
 void Engine::keep(int n) {
     audit::resolve_verify(n);
     if (n < 1 || n > win_) throw std::logic_error("keep takes 1 to the window's tokens");
+    const auto loan_operation = protect_resident_rows();
     OnCard here(device_, split_);
     // The next card reads the window's rows again for the tokens it puts through its layers again: a right token's
     // row is the same, whatever came after it.
@@ -6600,6 +6736,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (!draft_ && !block_guess_) throw std::logic_error("draft: this model has no block that guesses ahead");
     if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
     if (i < 0 || pos_ + i >= opt_.max_context) throw std::logic_error("draft: the position is outside the context");
+    const auto loan_operation = protect_resident_rows();
     if (block_guess_) {
         if (i == 0) guess_block(token);
         *prob = i < block_n_ ? h_block_[i].prob : 0.f;

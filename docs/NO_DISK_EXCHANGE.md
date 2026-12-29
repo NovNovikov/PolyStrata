@@ -26,6 +26,38 @@ V2.6 Flash MOPD Q2_K on an RTX 4090 (`--stage-mib 2048`, warm agent repeats, two
 unchanged, none failed; the cache phase's first two requests wait 0.13-0.2 s once for copies
 already in flight.
 
+### Optional MiMo read-row loan
+
+`--no-disk-exchange-cache-rows` extends the existing staging reuse to the separate buffer already
+allocated by `--rows-vram`. It is off by default. It requires the existing exchange-cache options,
+GPU experts, positive `--expert-swaps`, and MiMo on one card. The normal stage-copy policy and
+swap scratch remain in place. The read buffer adds at most
+`floor(allocated row bytes / expert-slot bytes)` disposable cache slots. For example, 512 MiB and
+9,961,728 bytes per slot allow 53 slots; this is capacity, not a measured speed estimate.
+No additional VRAM or host weight buffer is allocated by the loan.
+
+Borrowed slots hold copies only; the locked RAM payload is authoritative. A prompt batch drops
+the copies, and the layer-major reader also checks the lease at the actual `card_rows` path
+(more than two calls in one native read). The residual-transfer and compute streams retire
+before the buffer can hold expert copies again. Invalidating copies never moves a permanent
+expert or the exchange scratch. Failed submissions and uncertain transfers terminate the
+opt-in worker rather than letting it reuse the affected slots. Ordinary cancellation drains the
+residual, prefill upload and compute streams and remains recoverable.
+As with the existing adaptive cache, CPU/GPU routing can change arithmetic order during decode;
+identical sampled text or a speed gain is not guaranteed.
+
+The startup and memory logs report the extra slots, copy counts and returns; an actual
+`card_rows` entry logs its token and call counts. With `--prompt-batch 4096 --read-chunk 32768`,
+use more than 8192 uncached tokens in one read to exercise this path without marks. A 5K
+benchmark can allocate the buffer without ever using it for residuals. The optional native
+`poly_exchange_cache_test MODEL.gguf 400 --rows-loan 4096 [DRAFT.gguf]` runs short decode, a
+three-call read with an existing loan, same-placement parity, cancellation/retry, and another
+decode loan in one worker. It intentionally uses smaller staging to reach the row slots.
+Appending `--fault=drop`, `--fault=claim`, `--fault=copy`, or `--fault=embed` instead checks
+a fatal failure at that real entry boundary and rejection of subsequent work. These probes are
+compiled into the manual test only. The standalone host test `poly_resident_cache_grid_test` tests the geometry and ordering,
+including a failed drain, without a model.
+
 Options (all opt-in through the main flag):
 
 | Option | Default | Meaning |

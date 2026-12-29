@@ -1386,6 +1386,9 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(bf16_bits_test src/kernels/bf16_bits_test.cpp)
   target_include_directories(bf16_bits_test PRIVATE include)
   add_test(NAME bf16_bits_test COMMAND bf16_bits_test)
+  # MiMo phase-loan ownership and stream order without loading a model or GPU.
+  add_executable(poly_resident_cache_grid_test src/poly/resident_cache_grid_test.cpp)
+  add_test(NAME poly_resident_cache_grid_test COMMAND poly_resident_cache_grid_test)
   # the batch window's row layout (a slot's group of proposed rows, the layer split's hand-off capacity; header-only, CPU)
   add_executable(batch_rows_test tests/core/batch_rows_test.cpp)
   target_include_directories(batch_rows_test PRIVATE include)
@@ -2214,6 +2217,7 @@ if(STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT S
                                           src/poly/mimo2.cpp src/poly/mimo2_attn.cu
                                           src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
                                           src/core/conversation_memory.cpp src/platform/memory.cpp)
+  target_compile_definitions(poly_exchange_cache_test PRIVATE STRATA_POLY_RESIDENT_FAULT_PROBE=1)
   target_include_directories(poly_exchange_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                              ${_strata_gpu_include_directories})
   target_link_libraries(poly_exchange_cache_test PRIVATE strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
