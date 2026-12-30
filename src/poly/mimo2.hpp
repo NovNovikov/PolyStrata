@@ -110,12 +110,14 @@ private:
         Dev norm, q, k, v, qnorm, knorm, sinks, out, fnorm, gate, up, down;
         uint16_t *keys = nullptr, *values = nullptr;
     };
-    void validate_dflash() const;
+    void validate_dflash();
     void inspect_dflash(bool preflight);
     void dflash_copy_state(int64_t end, uint8_t* dst, const uint8_t* src);
     void restore_kv(void* dst, const void* src, size_t bytes, const char* what);
     void dflash_store(const float* rows, uint16_t* cache, int64_t pos, int n);
     void dflash_inject(const float* features, int64_t pos, int n);
+    bool dflash_borrow_target_ = false;
+    std::array<float, mimo_dflash::kHidden> dflash_mask_embedding_{};
     int dflash_context_ = 0, dflash_mask_ = -1;
     float dflash_eps_ = 1.e-6f, dflash_rope_ = 0, dflash_value_scale_ = 0;
     Dev dflash_fc_, dflash_enc_norm_, dflash_out_norm_, dflash_head_;

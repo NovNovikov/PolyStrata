@@ -1,6 +1,7 @@
 // src/poly/mimo2.cpp - the layers of MiMo-V2.6-Flash.  The reference for the math is llama.cpp's mimo2 graph
 // (src/models/mimo2.cpp), and the geometry this file checks is the MOPD/RL Q2_K GGUF's own metadata.
 #include "mimo2.hpp"
+#include "mimo2_dflash_vocab.hpp"
 #include "mimo2_attn.hpp"
 #include "mimo2_scratch.hpp"
 
@@ -782,14 +783,32 @@ bool same_vocab(const Shards& a, const Shards& b) {
 }
 } // namespace
 
-void Mimo2::validate_dflash() const {
+void Mimo2::validate_dflash() {
     auto need = [](bool ok, const std::string& what) {
         if (!ok) throw std::runtime_error("MiMo DFlash: " + what);
     };
     need(dg_ && dg_->get("general.architecture") && dg_->get("general.architecture")->s == "dflash",
-         "expected the official MiMo DFlash GGUF (general.architecture=dflash), not an MTP or target GGUF");
+         "expected a MiMo DFlash GGUF (general.architecture=dflash), not an MTP or target GGUF");
     need(n_layer_ == df::kTaps.back() && n_embd_ == df::kHidden && n_vocab_ == df::kVocab,
          "target layers, hidden width or vocabulary do not match MiMo-V2.6-Flash");
+    const bool own_emb = dg_->find("token_embd.weight") != nullptr;
+    const bool own_out = dg_->find("output.weight") != nullptr;
+    const bool mask_tensor = dg_->find("mask_embd.weight") != nullptr;
+    const auto layout = df::table_layout(own_emb, own_out, mask_tensor);
+    need(layout != df::TableLayout::invalid,
+         "expected either complete private token/output tables or only a separate mask embedding, not a mixed/incomplete layout");
+    dflash_borrow_target_ = layout == df::TableLayout::borrowed_target;
+    if (dflash_borrow_target_) {
+        // Both tensors must really exist, not the generic tied-head fallback. They are uploaded/read
+        // only through the normal target load; the compact drafter holds no second allocation.
+        for (const char* name : {"token_embd.weight", "output.weight"}) {
+            const auto* t = gg_->find(name);
+            need(t && t->shape == std::vector<uint64_t>{df::kHidden, df::kVocab} &&
+                 (t->type == GGML_TYPE_Q8_0 || t->type == kTypeBF16 || t->type == kTypeF32),
+                 std::string("compact drafter requires target ") + name + " [4096,152576] in Q8_0/BF16/F32");
+            gg_->payload(*t);
+        }
+    }
     const auto integer = [&](const char* key, uint64_t expect) {
         const auto* v = meta_in(*dg_, key);
         need(v && v->is_num() && v->type != MetaType::F32 && v->type != MetaType::F64 &&
@@ -806,6 +825,7 @@ void Mimo2::validate_dflash() const {
     integer("rope.dimension_count", df::kRotate);
     integer("attention.sliding_window", df::kWindow);
     integer("block_size", df::kBlock);
+    if (dflash_borrow_target_) integer("vocab_size", df::kVocab);
     const auto float_val = [&](const char* key, double expect) {
         const auto* v = meta_in(*dg_, key);
         need(v && (v->type == MetaType::F32 || v->type == MetaType::F64) &&
@@ -817,7 +837,7 @@ void Mimo2::validate_dflash() const {
     const auto* causal = meta_in(*dg_, "attention.causal");
     need(causal && causal->type == MetaType::BOOL && !causal->u, "expected noncausal in-block attention");
     const auto* window = meta_in(*dg_, "attention.sliding_window_pattern");
-    need(window && window->type == MetaType::ARRAY && window->elem == MetaType::BOOL &&
+    need(window && window->type == MetaType::ARRAY && (window->elem == MetaType::BOOL || (dflash_borrow_target_ && window->elem == MetaType::U32)) &&
          window->items.size() == df::kLayers && window->count == df::kLayers &&
          std::all_of(window->items.begin(), window->items.end(), [](const auto& m) { return m.u == 1; }),
          "expected five sliding-window layers");
@@ -830,7 +850,23 @@ void Mimo2::validate_dflash() const {
     need(mask && (mask->type == MetaType::U32 || mask->type == MetaType::I32) && mask->u == 151675,
          "missing/wrong learned mask row");
     need(opt_.max_context <= int(meta_in(*dg_, "context_length")->u), "context exceeds its trained range");
-    need(same_vocab(*gg_, *dg_), "target and drafter token IDs differ");
+    if (!dflash_borrow_target_ || dg_->get("tokenizer.ggml.tokens")) {
+        need(same_vocab(*gg_, *dg_), "target and drafter token IDs differ");
+    }
+    if (dflash_borrow_target_) {
+        const auto* tokens = gg_->get("tokenizer.ggml.tokens");
+        need(tokens && tokens->type == MetaType::ARRAY && tokens->elem == MetaType::STRING &&
+             tokens->count == df::kVocab && tokens->encoded_size > 0 && tokens->encoded_size <= (8u << 20),
+             "compact drafter requires the known MiMo MOPD token list");
+        df::VocabSha256 sha;
+        std::array<uint8_t, 32768> buf{};
+        for (size_t off = 0; off < tokens->encoded_size;) {
+            const size_t n = std::min(buf.size(), tokens->encoded_size - off);
+            gg_->file(0).read_at(tokens->encoded_at + off, buf.data(), n);
+            sha.update(buf.data(), n); off += n;
+        }
+        need(sha.finish() == df::kMopdVocabSha, "compact drafter target token IDs differ from MiMo MOPD");
+    }
 
     // This backend implements the published MiMo schema, not arbitrary future DFlash variants.
     static constexpr std::string_view keys[] = {
@@ -842,7 +878,8 @@ void Mimo2::validate_dflash() const {
     for (const auto& [key, value] : dg_->file(0).metadata()) {
         const std::string_view k(key);
         if (k.starts_with("dflash."))
-            need(std::find(std::begin(keys), std::end(keys), k.substr(7)) != std::end(keys),
+            need(std::find(std::begin(keys), std::end(keys), k.substr(7)) != std::end(keys) ||
+                 (dflash_borrow_target_ && k == "dflash.vocab_size"),
                  "unsupported drafter setting " + key);
     }
     const auto* act = meta_in(*dg_, "hidden_act");
@@ -865,7 +902,7 @@ void Mimo2::inspect_dflash(bool preflight) {
             (!norm && t->shape[1] != uint64_t(out)) ||
             (norm ? t->type != kTypeF32 : (t->type != kTypeBF16 && t->type != GGML_TYPE_Q8_0)))
             throw std::runtime_error("MiMo DFlash: missing or unsupported tensor " + name +
-                                     " (expected official BF16/Q8_0 sidecar)");
+                                     " (expected supported BF16/Q8_0 sidecar)");
         dg_->payload(*t);
         seen.insert(name);
         return *t;
@@ -884,11 +921,12 @@ void Mimo2::inspect_dflash(bool preflight) {
         }
         return preflight ? Dev{} : upload(&t, name, n, 1, kF32);
     };
-    const auto& emb = require("token_embd.weight", df::kHidden, df::kVocab, false);
+    const TensorInfo* emb = dflash_borrow_target_ ? nullptr : &require("token_embd.weight", df::kHidden, df::kVocab, false);
+    const TensorInfo* separate_mask = dflash_borrow_target_ ? &require("mask_embd.weight", df::kHidden, 1, true) : nullptr;
     dflash_fc_ = mat("fc.weight", df::kFeatures, df::kHidden);
     dflash_enc_norm_ = norm("enc.output_norm.weight", df::kHidden);
     dflash_out_norm_ = norm("output_norm.weight", df::kHidden);
-    dflash_head_ = mat("output.weight", df::kHidden, df::kVocab);
+    dflash_head_ = dflash_borrow_target_ ? output_ : mat("output.weight", df::kHidden, df::kVocab);
     for (int i = 0; i < df::kLayers; ++i) {
         FlashBlock& b = dflash_blocks_[size_t(i)];
         auto w = [&](const char* name, int ni, int no) { return mat(blk(i, name), ni, no); };
@@ -910,20 +948,37 @@ void Mimo2::inspect_dflash(bool preflight) {
         if (!seen.count(t.name))
             throw std::runtime_error("MiMo DFlash: unsupported tensor " + t.name);
     });
-    const size_t bytes = dg_->payload(emb);
-    dflash_embedding_row_ = bytes / df::kVocab;
-    dflash_embedding_type_ = emb.type;
-    const size_t mask_off = size_t(dflash_mask_) * dflash_embedding_row_;
-    const auto test_mask = [&](const uint8_t* data) {
-        std::array<float, df::kHidden> probe{};
-        ggml_get_type_traits((ggml_type) dflash_embedding_type_)->to_float(data, probe.data(), df::kHidden);
+    const auto valid_mask = [](const auto& probe) {
         if (!std::all_of(probe.begin(), probe.end(), [](float x) { return std::isfinite(x); }) ||
             std::none_of(probe.begin(), probe.end(), [](float x) { return x != 0.f; }))
             throw std::runtime_error("MiMo DFlash: missing or non-finite learned mask embedding");
     };
+    if (separate_mask) {
+        if (preflight || dense_) {
+            dg_->read(*separate_mask, 0, dflash_mask_embedding_.data(), df::kHidden * sizeof(float));
+            valid_mask(dflash_mask_embedding_);
+        }
+        if (!preflight && dense_) {
+            if (!output_.p || !tok_embd_ || output_.n_in != df::kHidden || output_.n_out != df::kVocab)
+                throw std::logic_error("MiMo DFlash: target tables were not loaded");
+            std::fprintf(stderr, "strata-poly: MiMo DFlash: %s (%llu MiB; shared target embedding and head, separate F32 mask), "
+                                 "5 taps, 5 layers, SWA=1024, trained block=8\n",
+                         opt_.mimo_dflash.c_str(), (unsigned long long)(dg_->bytes() >> 20));
+        }
+        return;
+    }
+    const size_t bytes = dg_->payload(*emb);
+    dflash_embedding_row_ = bytes / df::kVocab;
+    dflash_embedding_type_ = emb->type;
+    const size_t mask_off = size_t(dflash_mask_) * dflash_embedding_row_;
+    const auto test_mask = [&](const uint8_t* data) {
+        std::array<float, df::kHidden> probe{};
+        ggml_get_type_traits((ggml_type) dflash_embedding_type_)->to_float(data, probe.data(), df::kHidden);
+        valid_mask(probe);
+    };
     if (preflight) {
         std::vector<uint8_t> mask(dflash_embedding_row_);
-        dg_->read(emb, mask_off, mask.data(), mask.size());
+        dg_->read(*emb, mask_off, mask.data(), mask.size());
         test_mask(mask.data());
         return;
     }
@@ -933,12 +988,12 @@ void Mimo2::inspect_dflash(bool preflight) {
         if (limit && (resident_->bytes() >= limit || bytes > limit - resident_->bytes()))
             throw std::runtime_error("MiMo DFlash: drafter embeddings exceed --ram-limit-mib");
         auto* mem = static_cast<uint8_t*>(resident_->allocate(bytes, "MiMo DFlash embeddings"));
-        dg_->read(emb, 0, mem, bytes);
-        dg_->bind(emb, mem);
+        dg_->read(*emb, 0, mem, bytes);
+        dg_->bind(*emb, mem);
         resident_host_bytes_ += bytes;
         dflash_embeddings_ = mem;
     } else {
-        dflash_embeddings_ = dg_->data(emb);
+        dflash_embeddings_ = dg_->data(*emb);
     }
     // The upstream converter installs the actual trained mask embedding in its own token table.
     test_mask(dflash_embeddings_ + mask_off);
@@ -1112,8 +1167,13 @@ int32_t Mimo2::propose_dflash(int32_t token, int i, float* prob) try {
             ggml_get_type_traits((ggml_type) dflash_embedding_type_)->to_float(
                 dflash_embeddings_ + size_t(id) * dflash_embedding_row_, out, df::kHidden);
         };
-        embed(token, dflash_tokens_);
-        embed(dflash_mask_, dflash_tokens_ + df::kHidden);
+        if (dflash_borrow_target_) {
+            Engine::embed(token, dflash_tokens_);
+            std::memcpy(dflash_tokens_ + df::kHidden, dflash_mask_embedding_.data(), df::kHidden * sizeof(float));
+        } else {
+            embed(token, dflash_tokens_);
+            embed(dflash_mask_, dflash_tokens_ + df::kHidden);
+        }
         for (int j = 2; j < n; ++j)
             std::memcpy(dflash_tokens_ + size_t(j) * df::kHidden, dflash_tokens_ + df::kHidden, df::kHidden * sizeof(float));
         ck(PA_COPY(dflash_in_, dflash_tokens_, size_t(n) * df::kHidden * sizeof(float),

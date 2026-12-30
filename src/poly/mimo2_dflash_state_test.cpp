@@ -1,4 +1,5 @@
 #include "mimo2_dflash_state.hpp"
+#include "mimo2_dflash_vocab.hpp"
 
 #include <cstdlib>
 #include <cstdio>
@@ -159,9 +160,33 @@ static void policy_stamp() {
     CHECK(stamp(exchange) != baseline);
 }
 
+static void vocabulary_hashes() {
+    for (int n=0; n<8; ++n) {
+        const auto v = df::table_layout(n&1, n&2, n&4);
+        CHECK(v == (n==3 ? df::TableLayout::private_tables : n==4 ? df::TableLayout::borrowed_target : df::TableLayout::invalid));
+    }
+    const auto hex = [](const auto& a) {
+        std::string h;
+        for (auto v : a) { static constexpr char digits[] = "0123456789abcdef"; h += digits[v >> 4]; h += digits[v & 15]; }
+        return h;
+    };
+    const auto sha = [&](std::string s) {
+        df::VocabSha256 state;
+        for (size_t i = 0; i < s.size(); i += 17)
+            state.update(reinterpret_cast<const uint8_t*>(s.data() + i), std::min<size_t>(17, s.size() - i));
+        return hex(state.finish());
+    };
+    CHECK(sha("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(sha("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(sha("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+          "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    CHECK(sha(std::string(1000000, 'a')) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
+
 int main() {
     const int a = plans(), b = lifecycle();
     policy_stamp();
+    vocabulary_hashes();
     CHECK(df::kStateBytes == 20 * (1u << 20));
-    std::printf("MiMo DFlash production state helpers: %d band/mark cases, %d wrap/reject/restore/edit cases and policy identity checks\n", a, b);
+    std::printf("MiMo DFlash production state helpers: %d band/mark cases, %d wrap/reject/restore/edit cases and policy/vocabulary/layout identity checks\n", a, b);
 }

@@ -68,7 +68,18 @@ This path accepts the official 65-tensor Q8_0 or BF16 sidecar with the MiMo-V2.6
 layers and trained mask row. Q8_0 is the first choice on a 24 GiB GPU: it adds roughly 2.1 GiB of fixed device
 weights plus bounded scratch and a 20 MiB device KV tail, and ~633 MiB of resident host embeddings with
 `--no-disk`. BF16 adds roughly 3.9 GiB of device weights plus larger conversion scratch, and ~1.16 GiB of host
-embeddings. Some configurations will no longer fit, or leave fewer routed experts in VRAM. This code keeps the
+embeddings. Alternatively use the [kernelpool compact Q8_0 sidecar](https://huggingface.co/kernelpool/MiMo-V2.6-Flash-MOPD-MXFP4-GGUF)
+(`MiMo-V2.6-Flash-MOPD-DFlash-Q8_0.gguf`). It has 64 tensors, a separate F32 learned mask, no private
+embedding or output matrix. The engine reuses the already-loaded target tables directly without another RAM
+or VRAM allocation for them. The compact layout requires separate target embedding and output tensors in
+Q8_0/BF16/F32 with the exact canonical MOPD token ID list (validated in full by SHA-256); the official
+Q2_K and Q2_K_S target descriptors meet these requirements. For the compact Q8_0 file this avoids about
+633 MiB of duplicate GPU output weights and 633 MiB of duplicate token-table RAM versus full Q8_0, and
+uses about 1.45 GiB of fixed drafter weights plus the same scratch and KV tail. The separately quantized
+weights and mask may produce different proposals; equal speed or acceptance is not established.
+Changing the sidecar (including switching private/shared layouts) invalidates its old checkpoints by file
+identity; the prior full sidecar path is unchanged.
+Some configurations will no longer fit, or leave fewer routed experts in VRAM. This code keeps the
 existing resident expert exchange and row loan paths; the drafter's fixed allocation is accounted for before
 the expert cache. The staging planner keeps only the last 1024 rows for each required mark and actual prefill
 end. If bounded host staging is unavailable, the target reads prompt batches sequentially and still emits the
