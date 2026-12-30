@@ -444,4 +444,17 @@ std::unique_ptr<VisionPrompt> VisionCache::prepare(const std::string& shard,cons
         return result;
     } catch(const std::exception& e){error=e.what();return nullptr;}
 }
+std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard,const std::string& file,
+        const std::vector<int32_t>& ids,std::string& error,VisionMode mode,std::size_t headroom,const VisionPoll& poll,bool retain,const std::string& context,const std::string& disk_dir,uint64_t disk_bytes,cp::Store* borrowed) {
+    static thread_local VisionCache cache;
+    std::unique_ptr<VisionCache> isolated;
+    if(!retain)isolated=std::make_unique<VisionCache>();
+    auto& chosen=isolated?*isolated:cache;
+    auto p=chosen.prepare(shard,file,ids,context.empty()?shard:context,error,mode,headroom,disk_dir,disk_bytes,disk_bytes?1:0,borrowed,poll,retain);
+    if(p)for(const auto& image:p->spans){
+        uint64_t hash=0;std::memcpy(&hash,image.digest.data(),sizeof(hash));
+        p->image_hashes.push_back({image.begin,image.end-image.begin,hash,image.digest});
+    }
+    return p;
+}
 } // namespace strata::hy4_flash

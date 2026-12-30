@@ -31,6 +31,13 @@ struct ImageRope {
     int delta = 0;
 };
 
+// Compatibility view for upstream three-tier session parking. Semantic mode
+// uses the full SHA-256 ImageSpans, not this legacy 64-bit key.
+struct ImageSpanHash {
+    int start=0,rows=0;uint64_t hash=0;
+    std::array<uint8_t,32> digest{};
+    bool operator==(const ImageSpanHash&) const = default;
+};
 struct ImageSpan {
     int begin=0,end=0;
     std::array<uint8_t,32> digest{};
@@ -63,6 +70,7 @@ struct VisionPrompt {
     ImageRope rope;
     std::vector<uint8_t> image_mask;
     ImageSpans spans;
+    std::vector<ImageSpanHash> image_hashes;
     // Counts from the actual bounded preparation, never pixel/digest contents.
     int prepared_encoded=-1,prepared_ram_hits=-1,prepared_disk_hits=-1,
         prepared_retained_spill=-1,prepared_duplicates=-1;
@@ -77,6 +85,8 @@ struct VisionPrompt {
 };
 
 bool probe_vision(const std::string& shard, std::string& error);
+std::unique_ptr<VisionPrompt> encode_pictures(const std::string&,const std::string&,const std::vector<int32_t>&,std::string&,VisionMode=VisionMode::Auto, std::size_t headroom=0, const VisionPoll& poll={}, bool retain=true, const std::string& context={}, const std::string& disk_dir={},uint64_t disk_bytes=0,strata::glimmer::checkpoint::Store* borrowed=nullptr);
+
 class VisionCache {
 public:
     explicit VisionCache(uint64_t ram_bytes=uint64_t{512}<<20);

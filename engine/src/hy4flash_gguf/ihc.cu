@@ -4,10 +4,10 @@
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/act_quant.cuh"
+#include "own/dense_packed_hc_v2.cuh"
 #include "strata/kernels/pdl.hpp"
 
 #include <cstdint>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -130,13 +130,15 @@ __global__ void post_streams(const float* y_, const float* residual_,
     }
 }
 
-
 constexpr int kHcSplits = 32;
 
 __global__ void __launch_bounds__(128, 8) hc_pre_partial_k(
     const float* __restrict__ x, const float* __restrict__ fn, float* __restrict__ partials,
     int hc_width, int n_out) {
     const int bid = blockIdx.x;
+    const int tok = blockIdx.y;
+    x += static_cast<long long>(tok) * hc_width;
+    partials += static_cast<long long>(tok) * kHcSplits * 9;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
@@ -186,10 +188,18 @@ __global__ void __launch_bounds__(512) hc_pre_finish_norm_q8_k(
     const float* __restrict__ norm_w,
     float* __restrict__ mixes_out, float* __restrict__ post_out,
     float* __restrict__ reduced_out, char* __restrict__ q8_out,
-    int hidden, int hc, int n_out, float rms_eps, float hc_eps, float magnitude, size_t dsz) {
+    int hidden, int hc, int n_out, float rms_eps, float hc_eps, float magnitude,
+    size_t row_bytes, size_t dsz) {
     __shared__ float s_mx[9];
     __shared__ float s_pre[4];
     __shared__ float s_wsum[16];
+    const int tok = blockIdx.x;
+    x += static_cast<long long>(tok) * hidden * hc;
+    partials += static_cast<long long>(tok) * kHcSplits * 9;
+    if (mixes_out) mixes_out += static_cast<long long>(tok) * n_out;
+    if (post_out) post_out += static_cast<long long>(tok) * hc;
+    reduced_out += static_cast<long long>(tok) * hidden;
+    q8_out += static_cast<size_t>(tok) * row_bytes;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -218,18 +228,15 @@ __global__ void __launch_bounds__(512) hc_pre_finish_norm_q8_k(
     const int nblk = hidden >> 5;
     float rv[12];
     float acc = 0.0f;
-#pragma unroll
-    for (int k = 0; k < 12; ++k) {
-        const int b = wid + k * 16;
-        if (b < nblk) {
-            const int c = (b << 5) + lane;
-            const float v = __fmaf_rn(__ldg(x + c), p0,
-                            __fmaf_rn(__ldg(x + hidden + c), p1,
-                            __fmaf_rn(__ldg(x + 2 * hidden + c), p2,
-                            __fmul_rn(__ldg(x + 3 * hidden + c), p3))));
-            rv[k] = v;
-            acc = __fmaf_rn(v, v, acc);
-        }
+    int k = 0;
+    for (int b = wid; b < nblk; b += 16) {
+        const int c = (b << 5) + lane;
+        const float v = __fmaf_rn(__ldg(x + c), p0,
+                        __fmaf_rn(__ldg(x + hidden + c), p1,
+                        __fmaf_rn(__ldg(x + 2 * hidden + c), p2,
+                        __fmul_rn(__ldg(x + 3 * hidden + c), p3))));
+        rv[k++] = v;
+        acc = __fmaf_rn(v, v, acc);
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
     acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
@@ -242,31 +249,28 @@ __global__ void __launch_bounds__(512) hc_pre_finish_norm_q8_k(
 #pragma unroll
     for (int i = 0; i < 16; ++i) tot = __fadd_rn(tot, s_wsum[i]);
     const float inv2 = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(tot, (float) hidden), rms_eps)));
+    k = 0;
+    for (int b = wid; b < nblk; b += 16) {
+        const int c = (b << 5) + lane;
+        float v = __fmul_rn(rv[k++], inv2);
+        if (norm_w) v = __fmul_rn(v, __ldg(norm_w + c));
+        reduced_out[c] = v;
+        float amax = fabsf(v);
 #pragma unroll
-    for (int k = 0; k < 12; ++k) {
-        const int b = wid + k * 16;
-        if (b < nblk) {
-            const int c = (b << 5) + lane;
-            float v = __fmul_rn(rv[k], inv2);
-            if (norm_w) v = __fmul_rn(v, __ldg(norm_w + c));
-            reduced_out[c] = v;
-            float amax = fabsf(v);
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const bool live = amax >= own::kActFlush;
+        const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+        float rf = own::round_half_away_dev(__fmul_rn(v, id));
+        rf = fminf(127.0f, fmaxf(-127.0f, rf));
+        const int qi = static_cast<int>(rf);
+        int sum_q = qi;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-            const bool live = amax >= own::kActFlush;
-            const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
-            float rf = own::round_half_away_dev(__fmul_rn(v, id));
-            rf = fminf(127.0f, fmaxf(-127.0f, rf));
-            const int qi = static_cast<int>(rf);
-            int sum_q = qi;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
-            q8_out[c] = static_cast<char>(qi);
-            if (lane == 0) {
-                const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
-                reinterpret_cast<float*>(q8_out + hidden)[b] = d;
-                reinterpret_cast<float*>(q8_out + hidden + dsz)[b] = __fmul_rn(d, static_cast<float>(sum_q));
-            }
+        for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+        q8_out[c] = static_cast<char>(qi);
+        if (lane == 0) {
+            const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+            reinterpret_cast<float*>(q8_out + hidden)[b] = d;
+            reinterpret_cast<float*>(q8_out + hidden + dsz)[b] = __fmul_rn(d, static_cast<float>(sum_q));
         }
     }
 }
@@ -353,30 +357,27 @@ __global__ void __launch_bounds__(512) hc_reduce_norm_q8_k(
     }
 }
 
-constexpr int kPostRmsMaxHidden = 4096;
-constexpr int kPostRmsRegs = kPostRmsMaxHidden / 512;
-static_assert(kPostRmsRegs == 8, "post_rms_streams_k expects 8 scalar registers per thread");
-
-/// Fused RMS norm + hc_post using scalar stride-512 order matching own::rms_norm_k (0-ULP bit-exact for 2048 < hidden <= 4096).
+/// Exact scalar stride-512 reduction matching own::rms_norm_k + post_streams (0-ULP bit-exact).
 __global__ void __launch_bounds__(512) post_rms_streams_k(
     const float* __restrict__ y, const float* __restrict__ norm_w,
     const float* __restrict__ residual, const float* __restrict__ post,
     float* __restrict__ out, int hidden, float eps) {
     __shared__ float s_wsum[16];
+    const int tok = blockIdx.x;
+    y += static_cast<long long>(tok) * hidden;
+    residual += static_cast<long long>(tok) * 4 * hidden;
+    post += static_cast<long long>(tok) * 4;
+    out += static_cast<long long>(tok) * 4 * hidden;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-    if (hidden > kPostRmsMaxHidden) return;
-    float rv[kPostRmsRegs];
+    float rv[8];
     float acc = 0.0f;
-#pragma unroll
-    for (int k = 0; k < kPostRmsRegs; ++k) {
-        const int c = tid + k * 512;
-        if (c < hidden) {
-            const float v = __ldg(y + c);
-            rv[k] = v;
-            acc = __fmaf_rn(v, v, acc);
-        }
+    int k = 0;
+    for (int c = tid; c < hidden; c += 512) {
+        const float v = __ldg(y + c);
+        rv[k++] = v;
+        acc = __fmaf_rn(v, v, acc);
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 16));
     acc = __fadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, 8));
@@ -398,20 +399,16 @@ __global__ void __launch_bounds__(512) post_rms_streams_k(
     float* o1 = out + hidden;
     float* o2 = out + 2 * hidden;
     float* o3 = out + 3 * hidden;
-#pragma unroll
-    for (int k = 0; k < kPostRmsRegs; ++k) {
-        const int c = tid + k * 512;
-        if (c < hidden) {
-            float v = __fmul_rn(rv[k], inv);
-            if (norm_w) v = __fmul_rn(v, __ldg(norm_w + c));
-            o0[c] = __ldg(r0 + c) + v * p0;
-            o1[c] = __ldg(r1 + c) + v * p1;
-            o2[c] = __ldg(r2 + c) + v * p2;
-            o3[c] = __ldg(r3 + c) + v * p3;
-        }
+    k = 0;
+    for (int c = tid; c < hidden; c += 512) {
+        float v = __fmul_rn(rv[k++], inv);
+        if (norm_w != nullptr) v = __fmul_rn(v, __ldg(norm_w + c));
+        o0[c] = __ldg(r0 + c) + v * p0;
+        o1[c] = __ldg(r1 + c) + v * p1;
+        o2[c] = __ldg(r2 + c) + v * p2;
+        o3[c] = __ldg(r3 + c) + v * p3;
     }
 }
-
 
 void launched(const char* what) {
     const auto e = cudaGetLastError();
@@ -502,7 +499,6 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     // came from the fused kernel above, so only the FP16 image is made here.
     const MatIn flat = mat_staged(mc, normed, q8, hc_width, n_tok, stream, kSiteMixes);
     mat_apply(flat, fn_type, fn, mixes, hc_width, n_out, n_tok, stream, kSiteMixes);
-    launched("hc_pre mixes projection");
     // The ORIGINAL x: `norm` exists only to produce the mixes.
     if (hc * n_tok <= kMaxGated) {
         launch_pdl(reduce_streams_gated, grid_for((long long) hidden * n_tok), kBlock, 0,
@@ -515,29 +511,50 @@ void hc_pre(const float* x, const void* fn, const float* scale, const float* bas
     }
 }
 
-
 void hc_pre_norm_q8(const float* x, const void* fn, const float* scale, const float* base,
                     const float* norm_w, int hidden, int hc, int n_tok, int n_out, float rms_eps,
                     float hc_eps, float magnitude, void* scratch, float* mixes, float* pre,
                     float* post, float* reduced, void* q8_out, void* stream, MatCtx* mc, int fn_type) {
-    // Opt-in only: 32-split float4 reduction shifts hc_pre slightly relative to the default scalar path.
-    static const bool fused_hc_pre_on = [] {
-        const char* e = std::getenv("STRATA_HY4_FLASH_FUSED_HC_PRE");
-        return e != nullptr && e[0] == '1';
-    }();
     const int hc_width = hidden * hc;
-    const bool ok_fused = fused_hc_pre_on && n_tok == 1 && fn_type == 0 && hc == 4 && n_out == 8 &&
+    // ARCH-5: Fused HC pre-norm + linear (BOTH F32 fn_type=0 AND BF16 fn_type=30!) + gates + reduce + norm + Q8!
+    if (n_tok >= 1 && n_tok <= 16 && (fn_type == 0 || fn_type == 30) && hc == 4 && n_out == 8 &&
+        own::hc_pre_norm_q8_v2(x, fn, fn_type, scale, base, norm_w, hidden, n_tok, n_out,
+                               rms_eps, hc_eps, magnitude, scratch, mixes, post, reduced, q8_out, stream)) {
+        return;
+    }
+    const bool ok_fused = n_tok >= 1 && n_tok <= 16 && fn_type == 0 && hc == 4 && n_out == 8 &&
                           (hidden & 31) == 0 && hidden <= 6144 && (hc_width & 3) == 0 &&
                           (((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(fn)) & 15u) == 0);
     if (ok_fused) {
         const auto st = static_cast<cudaStream_t>(stream);
         float* partials = static_cast<float*>(scratch);
-        hc_pre_partial_k<<<kHcSplits, 128, 0, st>>>(x, static_cast<const float*>(fn), partials, hc_width, n_out);
-        hc_pre_finish_norm_q8_k<<<1, 512, 0, st>>>(
+        hc_pre_partial_k<<<dim3(kHcSplits, static_cast<unsigned>(n_tok)), 128, 0, st>>>(
+            x, static_cast<const float*>(fn), partials, hc_width, n_out);
+        hc_pre_finish_norm_q8_k<<<static_cast<unsigned>(n_tok), 512, 0, st>>>(
             x, partials, scale, base, norm_w, mixes, post, reduced, static_cast<char*>(q8_out),
-            hidden, hc, n_out, rms_eps, hc_eps, magnitude, own::row_dsz(hidden));
+            hidden, hc, n_out, rms_eps, hc_eps, magnitude, own::act_row_size(hidden), own::row_dsz(hidden));
         launched("hc_pre_norm_q8");
         return;
+    }
+    if (n_tok > 16 && hc == 4 && n_out == 8 && (hidden & 31) == 0) {
+        // ARCH-5: Prefill fused gates + 4-stream reduce + weighted RMS norm + Rule-E Q8_1 quant in ONE float4 pass!
+        float* norm = static_cast<float*>(scratch);
+        void* q8 = static_cast<void*>(norm + (std::size_t) hc_width * n_tok);
+        if (fn_type == 0 || fn_type == 30) {
+            hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
+            q8 = nullptr;
+        } else if (own::fused_norm_quant_enabled()) {
+            own::rms_norm_quantize_act(x, nullptr, norm, q8, n_tok, hc_width, rms_eps, stream);
+        } else {
+            hc_flat_rms(x, norm, hc_width, n_tok, rms_eps, stream);
+            own::quantize_act(norm, q8, hc_width, n_tok, stream);
+        }
+        const MatIn flat = mat_staged(mc, norm, q8, hc_width, n_tok, stream, kSiteMixes);
+        mat_apply(flat, fn_type, fn, mixes, hc_width, n_out, n_tok, stream, kSiteMixes);
+        if (own::hc_reduce_norm_prefill_v2(x, mixes, scale, base, norm_w, hidden, n_tok, n_out,
+                                           rms_eps, hc_eps, magnitude, post, reduced, q8_out, stream)) {
+            return;
+        }
     }
     if (n_tok == 1 && hc == 4 && n_out == 8 && (hidden & 31) == 0 &&
         hidden > 2048 && hidden <= kHcReduceMaxHidden) {
@@ -562,22 +579,25 @@ void hc_pre_norm_q8(const float* x, const void* fn, const float* scale, const fl
     }
     hc_pre(x, fn, scale, base, hidden, hc, n_tok, n_out, rms_eps, hc_eps, magnitude, scratch,
            mixes, pre, post, reduced, stream, mc, fn_type);
-    own::rms_norm_quant_block(reduced, norm_w, reduced, q8_out, n_tok, hidden, rms_eps, stream);
+    own::rms_norm_quantize_act(reduced, norm_w, reduced, q8_out, n_tok, hidden, rms_eps, stream);
 }
 
 void hc_post_rms(const float* y, const float* norm_w, const float* residual, const float* post,
                  int hidden, int hc, int n_tok, float rms_eps, float* out, void* stream) {
-    const bool ok_fused = n_tok == 1 && hc == 4 && hidden > 2048 && hidden <= kPostRmsMaxHidden;
+    // Keep 0-ULP stride-512 fused post_rms_streams_k for decode/verify windows (n_tok <= 16);
+    // use ARCH-5 vectorized float4 hc_post_rms_v2 for prefill (n_tok > 16) & other hidden widths!
+    const bool ok_fused = n_tok >= 1 && n_tok <= 16 && hc == 4 && hidden > 2048 && hidden <= 4096;
     if (ok_fused) {
-        post_rms_streams_k<<<1, 512, 0, static_cast<cudaStream_t>(stream)>>>(
+        post_rms_streams_k<<<static_cast<unsigned>(n_tok), 512, 0, static_cast<cudaStream_t>(stream)>>>(
             y, norm_w, residual, post, out, hidden, rms_eps);
         launched("hc_post_rms");
+        return;
+    }
+    if (hc == 4 && n_tok >= 1 && own::hc_post_rms_v2(y, norm_w, residual, post, hidden, n_tok, rms_eps, out, stream)) {
         return;
     }
     own::rms_norm_block(y, norm_w, const_cast<float*>(y), n_tok, hidden, rms_eps, stream);
     hc_post(y, residual, post, hidden, hc, n_tok, out, stream);
 }
-
-
 
 }  // namespace strata::hy4_flash

@@ -144,14 +144,8 @@ public:
         std::function<bool(const void* ptr, std::size_t bytes)> is_pinned;
         std::function<int(void* dst, const void* src, std::size_t bytes, void* stream)> copy_pinned_async;
         PeerReadFn pread_at;
-
-        // Borrowed-layer uploads and restoration use the existing bounded
-        // pinned staging path. Drop every mmap/zero-copy callback so that a
-        // positioned read failure cannot fault a second copy into the WS.
         void use_positioned_reads_only() {
-            map_at = {};
-            is_pinned = {};
-            copy_pinned_async = {};
+            map_at={};is_pinned={};copy_pinned_async={};
         }
     };
 

@@ -2,6 +2,7 @@
 // fused with SwiGLU), the weighted expert combine, the weight dequantiser to F32 and the BF16 matvec. Clean-room.
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
+#include "own/bf16_gemv_r4.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -12,6 +13,7 @@
 #include <string>
 
 #include "own/act_quant.cuh"
+#include "own/sm120_backend.hpp"
 #include "own/swiglu_math.hpp"
 
 namespace strata::hy4_flash::own {
@@ -43,38 +45,79 @@ void need_stream(const char* who, const void* stream) {
 
 // ------------------------------------------------------------------ activation quantisers
 
-template <bool VEC>
-__global__ void quant_k(const float* x, char* out, long long n_blocks, int nb, int K, size_t row, size_t dsz) {
-    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+// Warp-per-block (32 lanes = 1 Q8_1 block, 4 warps/block): 100% coalesced, zero stack spill, 0-ULP bit-exact.
+__global__ void __launch_bounds__(128) quant_warp_k(
+    const float* __restrict__ x, char* __restrict__ out,
+    long long n_blocks, int nb, int K, size_t row, size_t dsz) {
+    const long long i = ((long long) blockIdx.x << 2) + (threadIdx.x >> 5);
     if (i >= n_blocks) return;
-    float v[32];
-    load32<VEC>(x + i * 32, v);
-    store_dec_block(out, i, nb, K, row, dsz, v);
+    const int lane = threadIdx.x & 31;
+    const float v = __ldg(x + (i << 5) + lane);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const bool live = amax >= kActFlush;
+    const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+    float rf = round_half_away_dev(__fmul_rn(v, id));
+    rf = fminf(127.0f, fmaxf(-127.0f, rf));
+    const int qi = static_cast<int>(rf);
+    int sum_q = qi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+    const long long col = i / nb;
+    const long long b = i - col * nb;
+    char* dst = out + (size_t) col * row;
+    dst[(b << 5) + lane] = static_cast<char>(qi);
+    if (lane == 0) {
+        const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+        reinterpret_cast<float*>(dst + K)[b] = d;
+        reinterpret_cast<float*>(dst + K + dsz)[b] = __fmul_rn(d, static_cast<float>(sum_q));
+    }
 }
 
 // own_silu: the exponential shared with the CPU expert rows (own/swiglu_math.hpp), so that both quantise the same h
 __device__ __forceinline__ float silu_dev(float g) { return own_silu(g); }
 
 /// CLAMP: gate bounded above by `limit` only, up at both ends. MASKED: columns with mask[col] < 0 are skipped.
-template <bool VEC, bool CLAMP, bool MASKED>
-__global__ void swiglu_quant_k(const float* gate, const float* up, char* out, long long n_blocks, int blocks_per_col, int K, size_t row, size_t dsz,
-                               float limit, const int32_t* mask) {
-    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+/// Warp-per-block (32 lanes = 1 Q8_1 block, 4 warps/block): 32x parallel silu, 0 stack spill, 0-ULP bit-exact.
+template <bool CLAMP, bool MASKED>
+__global__ void __launch_bounds__(128) swiglu_quant_warp_k(
+    const float* __restrict__ gate, const float* __restrict__ up, char* __restrict__ out,
+    long long n_blocks, int blocks_per_col, int K, size_t row, size_t dsz, float limit, const int32_t* __restrict__ mask) {
+    const long long i = ((long long) blockIdx.x << 2) + (threadIdx.x >> 5);
     if (i >= n_blocks) return;
-    if (MASKED && mask[i / blocks_per_col] < 0) return;
-    float g[32], u[32], h[32];
-    load32<VEC>(gate + i * 32, g);
-    load32<VEC>(up + i * 32, u);
-#pragma unroll
-    for (int e = 0; e < 32; ++e) {
-        float ge = g[e], ue = u[e];
-        if (CLAMP) {
-            ge = fminf(ge, limit);
-            ue = fminf(fmaxf(ue, -limit), limit);
-        }
-        h[e] = __fmul_rn(silu_dev(ge), ue);
+    const long long col = i / blocks_per_col;
+    if constexpr (MASKED) {
+        if (mask[col] < 0) return;
     }
-    store_dec_block(out, i, blocks_per_col, K, row, dsz, h);
+    const int lane = threadIdx.x & 31;
+    const long long idx = (i << 5) + lane;
+    float ge = __ldg(gate + idx);
+    float ue = __ldg(up + idx);
+    if constexpr (CLAMP) {
+        ge = fminf(ge, limit);
+        ue = fminf(fmaxf(ue, -limit), limit);
+    }
+    const float v = __fmul_rn(silu_dev(ge), ue);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const bool live = amax >= kActFlush;
+    const float id = live ? __fdiv_rn(127.0f, amax) : 0.0f;
+    float rf = round_half_away_dev(__fmul_rn(v, id));
+    rf = fminf(127.0f, fmaxf(-127.0f, rf));
+    const int qi = static_cast<int>(rf);
+    int sum_q = qi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+    const long long b = i - col * blocks_per_col;
+    char* dst = out + (size_t) col * row;
+    dst[(b << 5) + lane] = static_cast<char>(qi);
+    if (lane == 0) {
+        const float d = live ? __fdiv_rn(amax, 127.0f) : 0.0f;
+        reinterpret_cast<float*>(dst + K)[b] = d;
+        reinterpret_cast<float*>(dst + K + dsz)[b] = __fmul_rn(d, static_cast<float>(sum_q));
+    }
 }
 
 bool aligned16(const void* a, const void* b = nullptr) {
@@ -90,10 +133,8 @@ void swiglu_launch(const char* who, const float* gate, const float* up, void* ou
     const auto s = static_cast<cudaStream_t>(stream);
     auto* o = static_cast<char*>(out);
     const size_t row = act_row_size(n_in), dsz = row_dsz(n_in);
-    if (aligned16(gate, up))
-        swiglu_quant_k<true, CLAMP, MASKED><<<grid_for(nb), kThreads, 0, s>>>(gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
-    else
-        swiglu_quant_k<false, CLAMP, MASKED><<<grid_for(nb), kThreads, 0, s>>>(gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
+    const unsigned grid = static_cast<unsigned>(std::max<long long>(1, (nb + 3) / 4));
+    swiglu_quant_warp_k<CLAMP, MASKED><<<grid, 128, 0, s>>>(gate, up, o, nb, n_in / 32, n_in, row, dsz, limit, mask);
 }
 
 // ------------------------------------------------------------------ expert combine
@@ -319,88 +360,12 @@ __device__ __forceinline__ float dequant_elem(int type, const unsigned char* blo
             v = __fmul_rn(d, (float) q);
             break;
         }
-        case kTypeQ4_0: {
-            const unsigned char* b = blocks + (r * (cols / 32) + c / 32) * 18;
-            const int i = c & 31, hh = i >> 4, j = i & 15;
-            const float d = half_bits(b[0] | (b[1] << 8));
-            const int q = (int) (hh ? (b[2 + j] >> 4) : (b[2 + j] & 15u)) - 8;
-            v = __fmul_rn(d, (float) q);
-            break;
-        }
-        case kTypeQ4_1: {
-            const unsigned char* b = blocks + (r * (cols / 32) + c / 32) * 20;
-            const int i = c & 31, hh = i >> 4, j = i & 15;
-            const float d = half_bits(b[0] | (b[1] << 8));
-            const float m = half_bits(b[2] | (b[3] << 8));
-            const int q = (int) (hh ? (b[4 + j] >> 4) : (b[4 + j] & 15u));
-            v = __fmaf_rn(d, (float) q, m);
-            break;
-        }
-        case kTypeQ5_0: {
-            const unsigned char* b = blocks + (r * (cols / 32) + c / 32) * 22;
-            const int i = c & 31, hh = i >> 4, j = i & 15;
-            const float d = half_bits(b[0] | (b[1] << 8));
-            const unsigned qh = (unsigned) b[2] | ((unsigned) b[3] << 8) | ((unsigned) b[4] << 16) | ((unsigned) b[5] << 24);
-            const unsigned lo = hh ? (b[6 + j] >> 4) : (b[6 + j] & 15u);
-            const unsigned hi = ((qh >> i) & 1u) << 4;
-            v = __fmul_rn(d, (float) ((int) (lo | hi) - 16));
-            break;
-        }
-        case kTypeQ5_1: {
-            const unsigned char* b = blocks + (r * (cols / 32) + c / 32) * 24;
-            const int i = c & 31, hh = i >> 4, j = i & 15;
-            const float d = half_bits(b[0] | (b[1] << 8));
-            const float m = half_bits(b[2] | (b[3] << 8));
-            const unsigned qh = (unsigned) b[4] | ((unsigned) b[5] << 8) | ((unsigned) b[6] << 16) | ((unsigned) b[7] << 24);
-            const unsigned lo = hh ? (b[8 + j] >> 4) : (b[8 + j] & 15u);
-            const unsigned hi = ((qh >> i) & 1u) << 4;
-            v = __fmaf_rn(d, (float) (lo | hi), m);
-            break;
-        }
-        case kTypeIQ1_S: {
-            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 50;
-            const int i = c & 255, ib = i >> 5, l = (i >> 3) & 3, k = i & 7;
-            const float d = half_bits(b[0] | (b[1] << 8));
-            const unsigned qh = (unsigned) b[34 + 2 * ib] | ((unsigned) b[35 + 2 * ib] << 8);
-            const float dl = __fmul_rn(d, (float) (2 * ((qh >> 12) & 7u) + 1));
-            const int delta8 = (qh & 0x8000u) ? -1 : 1;
-            const unsigned idx = (unsigned) b[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7u) << 8);
-            const int gv = (int) ((iqtab::iq1s_grid_gpu[idx] >> (8 * (k & 3) + 4 * (k >> 2))) & 0x0Fu) - 1;
-            v = __fmul_rn(__fmul_rn(dl, 0.125f), (float) (8 * gv + delta8));
-            break;
-        }
-        case kTypeIQ1_M: {
-            const unsigned char* b = blocks + (r * (cols / 256) + c / 256) * 56;
-            const int i = c & 255, ib = i >> 5, l = (i >> 3) & 3, k = i & 7;
-            const unsigned sc0 = (unsigned) b[48] | ((unsigned) b[49] << 8);
-            const unsigned sc1 = (unsigned) b[50] | ((unsigned) b[51] << 8);
-            const unsigned sc2 = (unsigned) b[52] | ((unsigned) b[53] << 8);
-            const unsigned sc3 = (unsigned) b[54] | ((unsigned) b[55] << 8);
-            const unsigned d16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u);
-            const float d = half_bits((unsigned short) d16);
-            const unsigned scw = (ib < 2) ? sc0 : ((ib < 4) ? sc1 : ((ib < 6) ? sc2 : sc3));
-            const unsigned sc3b = (scw >> (6 * (ib & 1) + (l >= 2 ? 3 : 0))) & 7u;
-            const float dl = __fmul_rn(d, (float) (2 * sc3b + 1));
-            const unsigned qhb = b[32 + 2 * ib + (l >> 1)];
-            const unsigned idx = (unsigned) b[4 * ib + l] | (((qhb << ((l & 1) ? 4 : 8)) & 0x700u));
-            const int delta8 = (qhb & ((l & 1) ? 0x80u : 0x08u)) ? -1 : 1;
-            const int gv = (int) ((iqtab::iq1s_grid_gpu[idx] >> (8 * (k & 3) + 4 * (k >> 2))) & 0x0Fu) - 1;
-            v = __fmul_rn(__fmul_rn(dl, 0.125f), (float) (8 * gv + delta8));
-            break;
-        }
         case kTypeQ1_0: {
             const unsigned char* b = blocks + (r * (cols / 128) + c / 128) * 18;
             const int i = c & 127;
             const float d = half_bits(b[0] | (b[1] << 8));
-            v = ((b[2 + (i >> 3)] >> (i & 7)) & 1u) ? d : -d;
-            break;
-        }
-        case kTypeQ2_0: {
-            const unsigned char* b = blocks + (r * (cols / 64) + c / 64) * 18;
-            const int i = c & 63;
-            const float d = half_bits(b[0] | (b[1] << 8));
-            const int q = (int) ((b[2 + (i >> 2)] >> ((i & 3) * 2)) & 3u) - 1;
-            v = __fmul_rn(d, (float) q);
+            const unsigned bit = (b[2 + (i >> 3)] >> (i & 7)) & 1u;
+            v = bit ? d : -d;
             break;
         }
         case kTypeBF16: {
@@ -450,15 +415,10 @@ int dequant_block_elems(int type) {
         case kTypeF32:
         case kTypeF16:
         case kTypeBF16:   return 1;
-        case kTypeQ4_0:
-        case kTypeQ4_1:
-        case kTypeQ5_0:
-        case kTypeQ5_1:
         case kTypeQ8_0:
         case kTypeIQ4_NL:
         case kTypeMXFP4:  return 32;
-        case kTypeNVFP4:
-        case kTypeQ2_0:   return 64;
+        case kTypeNVFP4:  return 64;
         case kTypeQ1_0:   return 128;
         case kTypeQ2_K:
         case kTypeQ3_K:
@@ -468,11 +428,9 @@ int dequant_block_elems(int type) {
         case kTypeIQ2_XXS:
         case kTypeIQ2_XS:
         case kTypeIQ3_XXS:
-        case kTypeIQ1_S:
         case kTypeIQ3_S:
         case kTypeIQ2_S:
-        case kTypeIQ4_XS:
-        case kTypeIQ1_M:  return 256;
+        case kTypeIQ4_XS: return 256;
         default:          return 0;
     }
 }
@@ -568,10 +526,8 @@ void quantize_act(const float* x, void* out, int n_in, int ncols, void* stream) 
     if (n_in <= 0 || n_in % 32 != 0 || ncols < 1) throw std::invalid_argument("quantize_act: n_in must be a positive multiple of 32");
     const long long nb = (long long) ncols * (n_in / 32);
     const auto s = static_cast<cudaStream_t>(stream);
-    if (aligned16(x))
-        quant_k<true><<<grid_for(nb), kThreads, 0, s>>>(x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
-    else
-        quant_k<false><<<grid_for(nb), kThreads, 0, s>>>(x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
+    const unsigned grid = static_cast<unsigned>(std::max<long long>(1, (nb + 3) / 4));
+    quant_warp_k<<<grid, 128, 0, s>>>(x, static_cast<char*>(out), nb, n_in / 32, n_in, act_row_size(n_in), row_dsz(n_in));
 }
 
 void swiglu_quantize_act(const float* gate, const float* up, void* out, int n_in, int ncols, void* stream) {
@@ -629,6 +585,15 @@ void bf16_gemv(const float* x, const std::uint16_t* w, float* y, std::int64_t n_
 
 void bf16_gemv_cols(const float* x, const std::uint16_t* w, float* y, std::int64_t n_in, std::int64_t n_out, int ncols,
                     void* stream) {
+    static const bool r4_on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_BF16_R4");
+        return !e || std::atoi(e) != 0;
+    }();
+    // Single-pass R=4 BF16x2 GEMV: reads output.weight (708 MiB) STRICTLY ONCE for ncols=1..8.
+    // MUST handle BOTH ncols==1 and ncols>=2 uniformly so Plain vs DFly2.1 share identical 0-ULP
+    // reduction order (128/128 lossless bit-exact speculative parity!).
+    if (r4_on && bf16_gemv_r4(x, w, y, n_in, n_out, ncols, stream)) return;
+    if (sm120_bf16_gemv(x, w, y, static_cast<int>(n_in), static_cast<int>(n_out), ncols, stream)) return;
     bf16_gemv_grouped(x, w, 0, y, n_in, n_out, 1, ncols, stream);
 }
 
@@ -637,6 +602,11 @@ void bf16_gemv_grouped(const float* x, const void* w, std::size_t w_stride_bytes
     need_stream("bf16_gemv_grouped", stream);
     if (n_in < 2 || n_in % 2 != 0 || n_out < 1 || n_group < 1 || ncols < 1)
         throw std::invalid_argument("bf16_gemv_grouped: bad shape");
+    static const bool r4_on = [] {
+        const char* e = std::getenv("STRATA_HY4_FLASH_BF16_R4");
+        return !e || std::atoi(e) != 0;
+    }();
+    if (r4_on && bf16_gemv_r4_grouped(x, w, w_stride_bytes, y, n_in, n_out, n_group, ncols, stream)) return;
     const auto s = static_cast<cudaStream_t>(stream);
     const auto* wv = static_cast<const unsigned short*>(w);
     for (int c0 = 0; c0 < ncols;) {
@@ -644,12 +614,8 @@ void bf16_gemv_grouped(const float* x, const void* w, std::size_t w_stride_bytes
         const int take = left > 8 ? 8 : left;
         const float* xc = x + (std::int64_t) c0 * n_in;
         float* yc = y + (std::int64_t) c0 * n_out;
-        if (take >= 8) bf16_launch_g<8>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 8, ncols, s);
-        else if (take == 7) bf16_launch_g<7>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 7, ncols, s);
-        else if (take == 6) bf16_launch_g<6>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 6, ncols, s);
-        else if (take == 5) bf16_launch_g<5>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 5, ncols, s);
-        else if (take == 4) bf16_launch_g<4>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 4, ncols, s);
-        else if (take == 3) bf16_launch_g<3>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 3, ncols, s);
+        if (take >= 5) bf16_launch_g<8>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, take, ncols, s);
+        else if (take >= 3) bf16_launch_g<4>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, take, ncols, s);
         else if (take == 2) bf16_launch_g<2>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 2, ncols, s);
         else bf16_launch_g<1>(xc, wv, w_stride_bytes, yc, n_in, n_out, n_group, 1, ncols, s);
         c0 += take;

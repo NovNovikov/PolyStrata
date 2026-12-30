@@ -1,13 +1,12 @@
+#include "strata/artifact/gguf_reader.hpp"
+#include <string>
+#include <vector>
+#include <optional>
 // Shared GGUF v3 contract for Hy4.1-Flash DFly drafters (Schema v1 / DFly2.0 and Schema v2 / DFly2.1).
 // Matches tools/hy4_flash/convert_dfly21.py and Hy4.1-flash-DFly2.1-Q8_0.gguf verbatim.
 #pragma once
 
-#include "strata/artifact/gguf_reader.hpp"
-
 #include <cstdint>
-#include <optional>
-#include <string>
-#include <vector>
 
 namespace strata::hy4_flash::dfly_schema {
 
@@ -67,6 +66,7 @@ inline constexpr const char* kKnownArchKeys[] = {
     "source_mrope_sections",
 };
 
+// DFly2.1 Schema v2 global tensor names (16 tensors; layers blk.0..4 have 16 tensors each -> 96 total)
 // The DFly2.1 converter shipped with PolyStrata 0.2.41 used these
 // five spellings. Only schema v2 accepts them, and all are interpreted or
 // checked below; they are not an exemption from architecture validation.
@@ -138,7 +138,6 @@ inline V2Correction read_v2_correction(const strata::GgufFile& f, uint64_t embed
     return out;
 }
 
-// DFly2.1 Schema v2 global tensor names (16 tensors; layers blk.0..4 have 16 tensors each -> 96 total)
 inline constexpr const char* kV2OutputNorm = "output_norm.weight";
 inline constexpr const char* kV2FusionEnorm = "dfly_fusion_enorm.weight";
 inline constexpr const char* kV2FusionHnorm = "dfly_fusion_hnorm.weight";

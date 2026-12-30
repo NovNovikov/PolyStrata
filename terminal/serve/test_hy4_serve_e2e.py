@@ -636,8 +636,11 @@ class Hy4Serve(unittest.TestCase):
         old=self.cfg_path.read_text(encoding="utf-8")
         self.addCleanup(self.cfg_path.write_text,old,encoding="utf-8")
         cfg=json.loads(old)
+        model=self.dir/"semantic-native.gguf";model.write_bytes(b"x")
+        cfg["arch"]="hy4-flash";cfg["backend"]="cuda"
+        cfg["args"]=["--native",str(model),"--context","8192","--script",str(self.script),"--record",str(self.record),"--vision-shard",str(self.dir/"vision.gguf")]
         self.cfg_path.write_text(json.dumps({**cfg,"hy4_checkpoints":{"directory": str(self.dir/"disk"),"max_mib":2048,"max_files":8}}))
-        self.start([self.ids_of("Hi." + END)] * 4,caps="checkpoint=1 images=1")
+        self.start([self.ids_of("Hi." + END)] * 4,caps="checkpoint=1 images=1 native=1 vision=1")
         self.assertIn("--hy4-checkpoint-mib 2048",self.started_line())
         msgs=[{"role":"system","content":"The stable instructions"},
               {"role":"user","content":"First user turn"},
@@ -666,7 +669,10 @@ class Hy4Serve(unittest.TestCase):
         self.assertIsNone(call(msgs,cache_prompt=False)[0])
         self.assertIn("cache_prompt=0",self.gens()[-1])
         import base64
-        photo={"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(PNG).decode()}}
+        from PIL import Image
+        encoded=io.BytesIO()
+        Image.new("RGB",(64,64),"white").save(encoded,"PNG")
+        photo={"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(encoded.getvalue()).decode()}}
         image_msgs=[*msgs[:-1],{"role":"user","content":[{"type":"text","text":"Describe"},photo]}]
         self.assertIsNone(call(image_msgs)[0])
 

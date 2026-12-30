@@ -21,7 +21,7 @@ struct PcieModel {
         sample_cpu(n_c, n_p, p);
         sample_gpu(n_p, gpu);
     }
-    void sample_cpu(int n_c, double n_p, double p, double weight = 1.0) {
+    void sample_cpu(int n_c, int n_p, double p, double weight = 1.0) {
         constexpr double lam = 0.995;   // ~200 layers' memory: a few windows
         if (n_c == 0) mean(p0, np0, p);
         else {

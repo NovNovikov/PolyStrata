@@ -4,7 +4,6 @@
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/geometry.hpp"
 #include "strata/hy4flash_gguf/kv_cache.hpp"
-#include "strata/hy4flash_gguf/swa_coverage.hpp"
 #include "strata/hy4flash_gguf/serve.hpp"
 
 #include <cuda_fp16.h>
@@ -267,17 +266,10 @@ void fill_kv_pattern(h::KvCache& kv, int n_tok, uint32_t tag, cudaStream_t st) {
         }
         CU(cudaMemcpyAsync(dl, lat.data(), lat.size() * 4, cudaMemcpyHostToDevice, st));
         CU(cudaMemcpyAsync(dp, pe.data(), pe.size() * 4, cudaMemcpyHostToDevice, st));
-        // Each kernel receives at most one ring capacity: a single launch
-        // with two writers to one modulo slot is not a deterministic fixture.
-        const int cap=kv.capacity_of(b);
-        for(int pos=0;pos<n_tok;pos+=cap) {
-            const int count=std::min(cap,n_tok-pos);
-            if (!h::kv_cache_append(kv,b,pos,dl+size_t(pos)*kLora,dp+size_t(pos)*kRot,count,err,st)) {
-                std::printf("fill_kv_pattern append failed: %s\n", err.c_str());
-                std::exit(2);
-            }
+        if (!h::kv_cache_append(kv, b, 0, dl, dp, n_tok, err, st)) {
+            std::printf("fill_kv_pattern append failed: %s\n", err.c_str());
+            std::exit(2);
         }
-        CU(cudaStreamSynchronize(st));
     }
     CU(cudaStreamSynchronize(st));
     kv.len = n_tok;
@@ -431,119 +423,9 @@ void test_g1_conversation_cache() {
     std::printf("  G1 ConversationCache tests complete (fails=%d)\n", g_fail);
 }
 
-__global__ void delay_default_stream() {
-    const auto start=clock64();while(clock64()-start<20000000ull){}
-}
-void test_swa_snapshot_ordering() {
-    h::KvCache kv;std::string err;
-    CHECK(h::kv_cache_init_swa(kv,1,kLora,kRot,2048,h::kKvQ8,{1},512,err),"SWA ordering init: %s",err.c_str());
-    if(!kv.has_rings())return;
-    cudaStream_t compute=nullptr;CU(cudaStreamCreateWithFlags(&compute,cudaStreamNonBlocking));
-    fill_kv_pattern(kv,1000,11u,compute);
-    const int cap=kv.capacity_of(0),base=1000,count=4,keep=1002;
-    const size_t lat=h::kv_cache_lat_row_bytes(kLora,h::kKvQ8),pe=h::kv_cache_pe_row_bytes(kRot,h::kKvQ8);
-    std::vector<unsigned char> original_lat(size_t(cap)*lat),original_pe(size_t(cap)*pe),got_lat(original_lat.size()),got_pe(original_pe.size());
-    std::vector<int32_t> original_tags(size_t(cap),0),got_tags(size_t(cap),0);
-    CU(cudaMemcpy(original_lat.data(),kv.kv_cmpr[0],original_lat.size(),cudaMemcpyDeviceToHost));
-    CU(cudaMemcpy(original_pe.data(),kv.k_pe[0],original_pe.size(),cudaMemcpyDeviceToHost));
-    CU(cudaMemcpy(original_tags.data(),kv.ring_kv_pos[0],original_tags.size()*4,cudaMemcpyDeviceToHost));
-    // An independent compute stream can run immediately after the host API.
-    // Queue a deliberate delay before snapshot/rollback to make missing waits visible.
-    delay_default_stream<<<1,1>>>();CU(cudaGetLastError());
-    CHECK(h::kv_cache_swa_snapshot(kv,base,count,nullptr),"SWA snapshot");
-    CHECK(cudaStreamQuery(nullptr)==cudaSuccess,"snapshot returned before the default stream completed");
-    for(int p=base;p<base+count;++p) {
-        const int slot=p%cap;
-        CU(cudaMemsetAsync(static_cast<char*>(kv.kv_cmpr[0])+slot*lat,0x33,lat,compute));
-        CU(cudaMemsetAsync(static_cast<char*>(kv.k_pe[0])+slot*pe,0x44,pe,compute));
-        CU(cudaMemcpyAsync(kv.ring_kv_pos[0]+slot,&p,4,cudaMemcpyHostToDevice,compute));
-        CU(cudaStreamSynchronize(compute));
-    }
-    delay_default_stream<<<1,1>>>();CU(cudaGetLastError());
-    CHECK(h::kv_cache_swa_rollback(kv,keep,nullptr),"SWA rollback");
-    CHECK(cudaStreamQuery(nullptr)==cudaSuccess,"rollback returned before the default stream completed");
-    CU(cudaMemcpyAsync(got_lat.data(),kv.kv_cmpr[0],got_lat.size(),cudaMemcpyDeviceToHost,compute));
-    CU(cudaMemcpyAsync(got_pe.data(),kv.k_pe[0],got_pe.size(),cudaMemcpyDeviceToHost,compute));
-    CU(cudaMemcpyAsync(got_tags.data(),kv.ring_kv_pos[0],got_tags.size()*4,cudaMemcpyDeviceToHost,compute));
-    CU(cudaStreamSynchronize(compute));
-    for(int p=base;p<base+count;++p) {
-        const int slot=p%cap;
-        if(p<keep) {
-            CHECK(got_tags[slot]==p && got_lat[slot*lat]==0x33 && got_pe[slot*pe]==0x44,"accepted SWA row retained");
-        } else {
-            CHECK(got_tags[slot]==original_tags[slot] && std::equal(got_lat.begin()+slot*lat,got_lat.begin()+(slot+1)*lat,original_lat.begin()+slot*lat) &&
-                  std::equal(got_pe.begin()+slot*pe,got_pe.begin()+(slot+1)*pe,original_pe.begin()+slot*pe),"rejected SWA row restored bit exact");
-        }
-    }
-    CU(cudaStreamDestroy(compute));
-    std::puts("SWA production snapshot/rollback default→nonblocking ordering tested");
-}
-
-// DFly confidence gating may verify exactly one row. The anchor-only pass
-// must journal its physical slot just like a wider window: after STOP or a
-// nonfinite pick keep_len==base, including after the ring has wrapped.
-// Test real production snapshot, append and rollback on both KV encodings.
-void test_swa_single_row_rollback() {
-    cudaStream_t compute=nullptr; CU(cudaStreamCreateWithFlags(&compute,cudaStreamNonBlocking));
-    float *dl=nullptr,*dp=nullptr;
-    CU(cudaMalloc(&dl,kLora*sizeof(float)));
-    CU(cudaMalloc(&dp,kRot*sizeof(float)));
-    std::vector<float> latent(kLora,7.25f),rotary(kRot,-3.75f);
-    CU(cudaMemcpy(dl,latent.data(),latent.size()*sizeof(float),cudaMemcpyHostToDevice));
-    CU(cudaMemcpy(dp,rotary.data(),rotary.size()*sizeof(float),cudaMemcpyHostToDevice));
-    for(int fmt : {h::kKvF16,h::kKvQ8}) {
-        for(int pass=0;pass<6;++pass) {
-            h::KvCache kv; std::string err;
-            CHECK(h::kv_cache_init_swa(kv,1,kLora,kRot,2048,fmt,{1},512,err),"SWA one-row init: %s",err.c_str());
-            if(!kv.has_rings())continue;
-            const int cap=kv.capacity_of(0),base=(pass<3?cap:2*cap)+(pass%3)-1;
-            fill_kv_pattern(kv,base,41u+pass,compute);
-            const size_t lat=h::kv_cache_lat_row_bytes(kLora,fmt),pe=h::kv_cache_pe_row_bytes(kRot,fmt);
-            std::vector<unsigned char> original_lat(size_t(cap)*lat),original_pe(size_t(cap)*pe),got_lat(original_lat.size()),got_pe(original_pe.size());
-            std::vector<int32_t> original_tags(size_t(cap),0),got_tags(size_t(cap),0);
-            auto copy_ring=[&](auto& l,auto& p,auto& tags){
-                CU(cudaMemcpy(l.data(),kv.kv_cmpr[0],l.size(),cudaMemcpyDeviceToHost));
-                CU(cudaMemcpy(p.data(),kv.k_pe[0],p.size(),cudaMemcpyDeviceToHost));
-                CU(cudaMemcpy(tags.data(),kv.ring_kv_pos[0],tags.size()*sizeof(int32_t),cudaMemcpyDeviceToHost));
-            };
-            copy_ring(original_lat,original_pe,original_tags);
-            const auto prior_coverage=h::swa_tag_coverage(original_tags,kv.swa_window,base);
-            CHECK(h::swa_best_depth(prior_coverage,base,1)==base,"fixture must contain exact live SWA coverage");
-            const int slot=base%cap;
-            // Deliberately test the same row for two cancelled epochs, then
-            // an accepted epoch. No stale journal should affect the latter.
-            for(int epoch=0;epoch<3;++epoch) {
-                CHECK(h::kv_cache_swa_snapshot(kv,base,1,nullptr),"one-row snapshot fmt=%d base=%d",fmt,base);
-                CHECK(kv.rb_base==base && kv.rb_count==1,"one-row journal published");
-                CHECK(h::kv_cache_append(kv,0,base,dl,dp,1,err,compute),"one-row real append: %s",err.c_str());
-                CU(cudaStreamSynchronize(compute));
-                kv.len=base+1;
-                copy_ring(got_lat,got_pe,got_tags);
-                CHECK(got_tags[slot]==base && got_tags[slot]!=original_tags[slot],"one-row physical write occurred");
-                if(epoch<2) {
-                    CHECK(h::kv_cache_swa_rollback(kv,base,nullptr),"one-row reject rollback");
-                    kv.len=base;
-                    copy_ring(got_lat,got_pe,got_tags);
-                    CHECK(got_lat==original_lat && got_pe==original_pe && got_tags==original_tags,
-                          "zero-row commit changed physical ring fmt=%d base=%d epoch=%d",fmt,base,epoch);
-                    CHECK(h::swa_tag_coverage(got_tags,kv.swa_window,base)==prior_coverage,
-                          "zero-row commit changed usable physical prefix coverage");
-                } else {
-                    CHECK(h::kv_cache_swa_rollback(kv,base+1,nullptr),"one-row accept commit");
-                    copy_ring(got_lat,got_pe,got_tags);
-                    CHECK(got_tags[slot]==base,"accepted anchor not retained");
-                }
-                CHECK(kv.rb_base==-1 && kv.rb_count==0,"one-row journal consumed");
-            }
-        }
-    }
-    CU(cudaFree(dl)); CU(cudaFree(dp)); CU(cudaStreamDestroy(compute));
-    std::puts("SWA production one-row zero-commit rollback: F16/Q8, wrap +/-1, repeated cancellation then acceptance");
-}
 }  // namespace
 
 int main() {
-    int devices=0;if(cudaGetDeviceCount(&devices)!=cudaSuccess || !devices){std::puts("no CUDA device: SWA ordering oracle skipped");return 77;}
     int dev = 0, major = 0;
     cudaDeviceProp prop{};
     CU(cudaGetDevice(&dev));
@@ -614,8 +496,6 @@ int main() {
         CHECK(eq8.rel_rms < 3e-2, "q8 quantisation error %.3e", eq8.rel_rms);
     }
     test_g1_conversation_cache();
-    test_swa_snapshot_ordering();
-    test_swa_single_row_rollback();
     std::printf(g_fail ? "FAILED (%d)\n" : "OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

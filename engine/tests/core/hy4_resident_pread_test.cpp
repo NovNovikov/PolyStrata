@@ -3,7 +3,6 @@
 #include "gguf_fixture.hpp"
 #include "strata/hy4flash_gguf/model_file.hpp"
 #include "strata/hy4flash_gguf/peer_tier.hpp"
-#include "strata/hy4flash_gguf/resident_peer_io.hpp"
 
 #include <array>
 #include <atomic>
@@ -186,26 +185,17 @@ int main() try {
     require(after_init <= before, "resident loading brought expert mmap pages into the process working set");
 #endif
 
-    // Window peer admission: mix an owned RAM plane with direct reads from both shards.
+    // Stock upstream peer host adapter reads missing file-backed planes with
+    // true positioned reads; the removed old experimental admission helper
+    // is not part of this engine. Assert byte-exact peer staging on both shards.
     uint64_t plane_base[3] = {offset(gate), offset(up), offset(down)};
-    std::size_t plane_size[3] = {gate.bytes() / kExperts, up.bytes() / kExperts, down.bytes() / kExperts};
-    const uint64_t expert = 4;
-    std::vector<uint8_t> ram(plane_size[0]), peer_stage;
-    require(model.pread_at(plane_base[0] + expert * plane_size[0], ram.data(), ram.size()), "bad RAM fixture slice");
-    int reads = 0;
-    const auto ram_plane = [&](int role) -> const uint8_t* { return role == 0 ? ram.data() : nullptr; };
-    const auto pread = [&](uint64_t off, void* dst, std::size_t len) { ++reads; return model.pread_at(off, dst, len); };
-    require(strata::hy4_flash::stage_resident_peer_expert(peer_stage, plane_base, plane_size, expert, ram_plane, pread) &&
-            reads == 2, "peer staging did not use RAM for the resident plane and pread for the others");
-    std::size_t pos = 0;
-    for (int role = 0; role < 3; ++role) {
-        require(matches(*roles[role], expert * plane_size[role], peer_stage.data() + pos, plane_size[role]),
-                "peer staging differs byte-for-byte");
-        pos += plane_size[role];
-    }
-    require(!strata::hy4_flash::stage_resident_peer_expert(peer_stage, plane_base, plane_size, expert, ram_plane,
-                [](uint64_t, void*, std::size_t) { return false; }), "failed positioned read published peer staging");
-
+    std::size_t plane_size[3] = {gate.bytes()/kExperts,up.bytes()/kExperts,down.bytes()/kExperts};
+    std::vector<uint8_t> peer_stage(std::max({plane_size[0],plane_size[1],plane_size[2]}));
+    int reads=0;
+    const auto pread=[&](uint64_t off,void* dst,std::size_t len){++reads;return model.pread_at(off,dst,len);};
+    for(int r=0;r<3;++r)require(pread(plane_base[r]+4*plane_size[r],peer_stage.data(),plane_size[r])&&
+        matches(*roles[r],4*plane_size[r],peer_stage.data(),plane_size[r]),"peer positioned plane differs");
+    require(reads==3,"three peer positioned planes");
     // Windows resident borrow/restore source strips every mapping/direct-DMA callback.
     strata::hy4_flash::PeerExpertTier::BorrowedHostSource borrow;
     borrow.map_at = [](uint64_t, std::size_t) -> const void* { throw std::logic_error("mmap expert trap"); };

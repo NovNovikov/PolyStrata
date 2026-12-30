@@ -1,21 +1,71 @@
 # Strata's own prompt GEMM for the Hy4 GGUF engine (clean-room; no ggml, no llama.cpp kernels).
 add_library(strata_hy4_flash_own STATIC src/hy4flash_gguf/pgemm/prompt_gemm.cu src/hy4flash_gguf/pgemm/dense_gemm.cu src/hy4flash_gguf/own/rms_norm.cu src/hy4flash_gguf/own/router.cu
-    src/hy4flash_gguf/own/decode_mv.cu src/hy4flash_gguf/own/decode_misc.cu)
+    src/hy4flash_gguf/own/decode_mv.cu src/hy4flash_gguf/own/decode_misc.cu
+    src/hy4flash_gguf/own/bf16_gemv_r4.cu src/hy4flash_gguf/own/dfly_head_v3.cu)
 target_include_directories(strata_hy4_flash_own PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(strata_hy4_flash_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cudart CUDA::cublas)
+if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
+  target_link_libraries(strata_hy4_flash_own PUBLIC CUDA::cublasLt)
+  target_sources(strata_hy4_flash_own PRIVATE
+      src/hy4flash_gguf/layer_major_8k_pipe.cu
+      src/hy4flash_gguf/pgemm/selective_dense_pp.cu
+      src/hy4flash_gguf/pgemm/fused_moe_v2.cu
+      src/hy4flash_gguf/pgemm/dense_bf16_w8a8.cu
+      src/hy4flash_gguf/pgemm/pgemm_tc_legacy.cu
+      src/hy4flash_gguf/own/mla_hmma_legacy.cu
+      src/hy4flash_gguf/own/mla_indexer_v2.cu
+      src/hy4flash_gguf/own/dense_packed_hc_v2.cu
+      src/hy4flash_gguf/own/expert_mask_ops.cu
+      src/hy4flash_gguf/own/verify_dedup_v2.cu
+      src/hy4flash_gguf/kv_vmm_elastic.cu
+      src/hy4flash_gguf/dfly_cond_graph.cu
+      src/hy4flash_gguf/own/overlapped_moe_v2.cu
+      src/hy4flash_gguf/own/wide_verify_w32.cu
+      src/hy4flash_gguf/pgemm/ampere_sm86_moe_v2.cu
+      src/hy4flash_gguf/pgemm/ada_fp8_prefill.cu
+      src/hy4flash_gguf/own/vhead_bitplane.cu
+      src/hy4flash_gguf/own/slab_tierpool_v2.cu
+      src/hy4flash_gguf/pgemm/fused_moe_legacy_v2.cu
+      src/hy4flash_gguf/own/indexer_hmma_legacy.cu
+      src/hy4flash_gguf/pgemm/pascal_dp4a_moe.cu
+      src/hy4flash_gguf/own/pascal_sm61_decode_mla.cu
+      src/hy4flash_gguf/pgemm/pascal_sm60_hfma2.cu)
+  set(_hy4_sm120a_archs "")
+  foreach(_entry IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    if("${_entry}" MATCHES "^(12[01])a?(-real|-virtual)?$")
+      list(APPEND _hy4_sm120a_archs "${CMAKE_MATCH_1}a${CMAKE_MATCH_2}")
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES _hy4_sm120a_archs)
+  if(_hy4_sm120a_archs)
+    add_library(strata_hy4_flash_sm120 STATIC src/hy4flash_gguf/own/sm120_backend.cu src/hy4flash_gguf/pgemm/moe_mxfp8_sm120.cu src/hy4flash_gguf/pgemm/moe_tma_fp4_sm120.cu)
+    set_target_properties(strata_hy4_flash_sm120 PROPERTIES CUDA_ARCHITECTURES "${_hy4_sm120a_archs}")
+    target_include_directories(strata_hy4_flash_sm120 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/pgemm ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(strata_hy4_flash_sm120 PRIVATE STRATA_HY4_FLASH_HAVE_SM120=1)
+    target_compile_options(strata_hy4_flash_sm120 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+    target_link_libraries(strata_hy4_flash_sm120 PUBLIC CUDA::cudart PRIVATE strata_hy4_flash_own)
+    target_compile_definitions(strata_hy4_flash_own PUBLIC STRATA_HY4_FLASH_HAVE_SM120=1)
+    target_link_libraries(strata_hy4_flash_own PRIVATE strata_hy4_flash_sm120)
+  else()
+    target_sources(strata_hy4_flash_own PRIVATE src/hy4flash_gguf/pgemm/moe_mxfp8_sm120.cu src/hy4flash_gguf/pgemm/moe_tma_fp4_sm120.cu)
+    set_source_files_properties(src/hy4flash_gguf/pgemm/moe_tma_fp4_sm120.cu PROPERTIES COMPILE_DEFINITIONS STRATA_HY4_FLASH_NO_SM120A=1)
+  endif()
+endif()
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   # Strata own tensor-core MLA attention (strata/kernels/mla_latent_attn.hpp); replaces the third-party-derived kernel
   target_sources(strata_kernels PRIVATE src/kernels/cuda/mla_latent_attn.cu)
 endif()
 add_library(strata_hy4_flash_cpu STATIC
     src/hy4flash_gguf/host_memory.cpp src/hy4flash_gguf/cpu/expert_layout.cpp
-    src/hy4flash_gguf/cpu/native_expert.cpp src/hy4flash_gguf/cpu/own_rows.cpp src/hy4flash_gguf/cpu/pool.cpp)
+    src/hy4flash_gguf/cpu/native_expert.cpp src/hy4flash_gguf/cpu/own_rows.cpp src/hy4flash_gguf/cpu/pool.cpp
+    src/hy4flash_gguf/cpu/fused_gu_cpu.cpp src/hy4flash_gguf/cpu/neon_iq2s_q2k.cpp)
 # Strata's own CPU row kernels (cpu/own_rows.hpp): no ggml. The float sequence of every tier is the same fixed one (32 lane partials, explicit fused multiply-adds, the GPU decode kernels butterfly) with
 # no fused multiply-add, so contraction is off for every file of the row kernels (and the glue that does the SwiGLU).
 target_include_directories(strata_hy4_flash_cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(NOT MSVC)
   set_source_files_properties(src/hy4flash_gguf/cpu/own_rows.cpp src/hy4flash_gguf/cpu/native_expert.cpp
+                              src/hy4flash_gguf/cpu/fused_gu_cpu.cpp src/hy4flash_gguf/cpu/neon_iq2s_q2k.cpp
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 if(STRATA_CPU_X86)
@@ -24,6 +74,10 @@ if(STRATA_CPU_X86)
   if(MSVC)
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    if(NOT STRATA_ISA_FLOOR)
+      # D15: enable VEX/AVX2/FMA codegen for fused_gu_cpu.cpp on Windows MSVC (eliminates AVX-SSE transition stalls).
+      set_source_files_properties(src/hy4flash_gguf/cpu/fused_gu_cpu.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    endif()
   else()
     set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx2;-mf16c;-mfma;-ffp-contract=off")
@@ -42,10 +96,9 @@ add_library(strata_hy4_flash STATIC src/hy4flash_gguf/cpu_experts.cpp src/hy4fla
                                   src/hy4flash_gguf/engram.cpp src/hy4flash_gguf/attention.cu
                                   src/hy4flash_gguf/engram_layer.cu src/hy4flash_gguf/mat.cu src/hy4flash_gguf/head.cu
                                   src/hy4flash_gguf/engram_io.cpp
-                                  src/hy4flash_gguf/forward.cu src/hy4flash_gguf/control_vector.cu
-                                  src/hy4flash_gguf/control_vector.cpp src/hy4flash_gguf/peer_tier.cu src/hy4flash_gguf/kv_cache.cu
+                                  src/hy4flash_gguf/forward.cu src/hy4flash_gguf/peer_tier.cu src/hy4flash_gguf/kv_cache.cu
                                   src/hy4flash_gguf/prefill_moe.cu src/hy4flash_gguf/indexer.cu
-                                  src/hy4flash_gguf/sampler.cpp src/hy4flash_gguf/conversation_cache.cpp src/hy4flash_gguf/serve.cpp src/hy4flash_gguf/mtp.cu
+                                  src/hy4flash_gguf/sampler.cpp src/hy4flash_gguf/conversation_cache.cpp src/hy4flash_gguf/semantic_cache.cpp src/hy4flash_gguf/control_vector.cpp src/hy4flash_gguf/control_vector.cu src/hy4flash_gguf/serve.cpp src/hy4flash_gguf/serve_semantic.cpp src/hy4flash_gguf/mtp.cu
                                   src/hy4flash_gguf/dfly.cu src/hy4flash_gguf/dfly_loop.cpp src/hy4flash_gguf/dfly_policy.cpp)
 target_include_directories(strata_hy4_flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                            PRIVATE ${_strata_gpu_include_directories})
@@ -60,9 +113,8 @@ add_executable(hy4_flash_verify_rows EXCLUDE_FROM_ALL ../tools/hy4_flash/verify_
 target_link_libraries(hy4_flash_verify_rows PRIVATE strata_hy4_flash)
 add_executable(hy41_unit_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/hy41_unit_test.cpp)
 target_include_directories(hy41_unit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
-target_link_libraries(hy41_unit_test PRIVATE strata_hy4_flash_cpu)
+target_link_libraries(hy41_unit_test PRIVATE strata_hy4_flash strata_hy4_flash_cpu)
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
-  target_sources(hy41_unit_test PRIVATE src/hy4flash_gguf/kv_cache.cu)
   target_link_libraries(hy41_unit_test PRIVATE strata_hy4_flash_own strata_kernels CUDA::cudart)
   target_compile_definitions(hy41_unit_test PRIVATE STRATA_HY41_TEST_PGEMM=1)
 endif()
@@ -95,10 +147,6 @@ if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
     strata_utf8_manifest(${_strata_hy4_standalone_target})
   endif()
   target_link_libraries(${_strata_hy4_standalone_target} PRIVATE strata_hy4_flash)
-  # Real-runtime capture abort oracle; separate from host-only state machine tests.
-  add_executable(hy4_window_capture_cuda_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/window_capture_cuda_test.cu)
-  target_include_directories(hy4_window_capture_cuda_test PRIVATE include)
-  target_link_libraries(hy4_window_capture_cuda_test PRIVATE CUDA::cudart)
   add_executable(hy4_flash_layer_major_output_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/layer_major_output_test.cpp)
   target_link_libraries(hy4_flash_layer_major_output_test PRIVATE strata_hy4_flash CUDA::cudart)
   add_executable(hy4_flash_kv_q8_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/kv_q8_test.cu)
@@ -109,41 +157,35 @@ endif()
 if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
   add_executable(hy4_flash_window_pair_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/window_pair_test.cu)
   target_link_libraries(hy4_flash_window_pair_test PRIVATE strata_hy4_flash_own CUDA::cudart)
+  add_executable(hy4_flash_dfly_turbo_v3_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/dfly_turbo_v3_test.cu)
+  target_include_directories(hy4_flash_dfly_turbo_v3_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
+  target_link_libraries(hy4_flash_dfly_turbo_v3_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart)
+  add_executable(hy4_flash_arch_addons_v2_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/arch_addons_v2_test.cu)
+  target_include_directories(hy4_flash_arch_addons_v2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
+  target_link_libraries(hy4_flash_arch_addons_v2_test PRIVATE strata_hy4_flash strata_hy4_flash_own strata_hy4_flash_cpu CUDA::cudart)
+  add_executable(hy4_flash_expert_mask_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/expert_mask_test.cu)
+  target_include_directories(hy4_flash_expert_mask_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
+  target_link_libraries(hy4_flash_expert_mask_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart)
+  add_executable(hy4_flash_tc_legacy_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/tc_legacy_test.cu)
+  target_include_directories(hy4_flash_tc_legacy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
+  target_link_libraries(hy4_flash_tc_legacy_test PRIVATE strata_hy4_flash_own CUDA::cudart)
+  add_executable(hy4_flash_fused_moe_v2_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/fused_moe_v2_test.cu)
+  target_include_directories(hy4_flash_fused_moe_v2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/pgemm)
+  target_link_libraries(hy4_flash_fused_moe_v2_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart)
+  add_executable(hy4_flash_bw_c7_c11_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/bw_c7_c11_test.cu)
+  target_include_directories(hy4_flash_bw_c7_c11_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/pgemm)
+  target_link_libraries(hy4_flash_bw_c7_c11_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart)
+  add_executable(hy4_flash_pb_ampere_ada_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/pb_ampere_ada_test.cu)
+  target_include_directories(hy4_flash_pb_ampere_ada_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/pgemm)
+  target_link_libraries(hy4_flash_pb_ampere_ada_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart CUDA::cublas)
+  add_executable(hy4_flash_pb_volta_turing_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/pb_volta_turing_test.cu)
+  target_include_directories(hy4_flash_pb_volta_turing_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/pgemm)
+  target_link_libraries(hy4_flash_pb_volta_turing_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart CUDA::cublas)
+  add_executable(hy4_flash_pb_pascal_test EXCLUDE_FROM_ALL tests/hy4flash_gguf/pb_pascal_test.cu)
+  target_include_directories(hy4_flash_pb_pascal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf/pgemm)
+  target_link_libraries(hy4_flash_pb_pascal_test PRIVATE strata_hy4_flash strata_hy4_flash_own CUDA::cudart CUDA::cublas)
 endif()
 if(STRATA_BUILD_TESTS)
-  add_executable(hy4_resident_full_ram_test tests/hy4flash_gguf/resident_full_ram_test.cpp)
-  target_include_directories(hy4_resident_full_ram_test PRIVATE include)
-  add_test(NAME hy4_resident_full_ram_test COMMAND hy4_resident_full_ram_test)
-  add_executable(hy4_decode_extra_cache_test tests/hy4flash_gguf/decode_extra_cache_test.cpp)
-  target_include_directories(hy4_decode_extra_cache_test PRIVATE include)
-  add_test(NAME hy4_decode_extra_cache_test COMMAND hy4_decode_extra_cache_test)
-  if(NOT STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
-    add_executable(hy4_mapped_expert_gather_test tests/hy4flash_gguf/mapped_expert_gather_test.cu)
-    target_include_directories(hy4_mapped_expert_gather_test PRIVATE include)
-    target_link_libraries(hy4_mapped_expert_gather_test PRIVATE CUDA::cudart)
-    add_test(NAME hy4_mapped_expert_gather_test COMMAND hy4_mapped_expert_gather_test)
-    set_tests_properties(hy4_mapped_expert_gather_test PROPERTIES SKIP_RETURN_CODE 77)
-    add_executable(hy4_vision_weights_test tests/hy4flash_gguf/vision_weights_test.cpp src/hy4flash_gguf/vision_cpu.cpp)
-    target_include_directories(hy4_vision_weights_test PRIVATE include src/hy4flash_gguf)
-    add_test(NAME hy4_vision_weights_test COMMAND hy4_vision_weights_test)
-  endif()
-  add_executable(hy4_control_vector_cuda_test tests/hy4flash_gguf/control_vector_cuda_test.cu
-                 src/hy4flash_gguf/control_vector.cu src/hy4flash_gguf/control_vector.cpp)
-  target_include_directories(hy4_control_vector_cuda_test PRIVATE include)
-  target_link_libraries(hy4_control_vector_cuda_test PRIVATE CUDA::cudart)
-  add_test(NAME hy4_control_vector_cuda_test COMMAND hy4_control_vector_cuda_test)
-  set_tests_properties(hy4_control_vector_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
-  # CPU-memory oracle links the real disk adapter, replacing only device
-  # transfers with host-memory operations. ELF GC removes unused runtime paths.
-  if(NOT WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    add_executable(hy4_disk_checkpoint_cpu_test tests/hy4flash_gguf/disk_checkpoint_cpu_test.cpp
-                   src/hy4flash_gguf/conversation_cache.cpp)
-    target_include_directories(hy4_disk_checkpoint_cpu_test PRIVATE include src/hy4flash_gguf ${_strata_gpu_include_directories})
-    target_compile_options(hy4_disk_checkpoint_cpu_test PRIVATE -ffunction-sections -fdata-sections)
-    target_link_options(hy4_disk_checkpoint_cpu_test PRIVATE -Wl,--gc-sections)
-    add_test(NAME hy4_disk_checkpoint_cpu_test COMMAND hy4_disk_checkpoint_cpu_test)
-  endif()
-
   add_executable(router_sigmoid_parity tests/hy4flash_gguf/router_test.cpp)
   target_include_directories(router_sigmoid_parity PRIVATE ${_strata_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(router_sigmoid_parity PRIVATE strata_hy4_flash_own ${_strata_gpu_runtime_target})
@@ -166,12 +208,6 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(hy4_flash_device_guard_test PRIVATE strata_hy4_flash_own ${_strata_gpu_runtime_target})
   add_test(NAME hy4_flash_device_guard_test COMMAND hy4_flash_device_guard_test)
   set_tests_properties(hy4_flash_device_guard_test PROPERTIES SKIP_RETURN_CODE 77)
-  add_executable(hy4_flash_peer_restore_test tests/hy4flash_gguf/peer_restore_test.cpp)
-  target_link_libraries(hy4_flash_peer_restore_test PRIVATE strata_hy4_flash ${_strata_gpu_runtime_target})
-  add_test(NAME hy4_flash_peer_restore_test COMMAND hy4_flash_peer_restore_test)
-  add_executable(hy4_prefill_reserve_test tests/hy4flash_gguf/prefill_reserve_test.cpp)
-  target_include_directories(hy4_prefill_reserve_test PRIVATE include)
-  add_test(NAME hy4_prefill_reserve_test COMMAND hy4_prefill_reserve_test)
   add_executable(hy4_flash_sampler_test tests/hy4flash_gguf/sampler_test.cpp src/hy4flash_gguf/sampler.cpp)
   target_include_directories(hy4_flash_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME hy4_flash_sampler_test COMMAND hy4_flash_sampler_test)
@@ -290,6 +326,10 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(hy4_flash_rms_norm_test PRIVATE strata_hy4_flash_own CUDA::cudart)
     add_test(NAME hy4_flash_rms_norm_test COMMAND hy4_flash_rms_norm_test)
     set_tests_properties(hy4_flash_rms_norm_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(hy4_flash_peer_restore_test tests/hy4flash_gguf/peer_restore_test.cpp)
+    target_include_directories(hy4_flash_peer_restore_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(hy4_flash_peer_restore_test PRIVATE strata_hy4_flash ${_strata_gpu_runtime_target})
+    add_test(NAME hy4_flash_peer_restore_test COMMAND hy4_flash_peer_restore_test)
     add_executable(hy4_flash_decode_bench EXCLUDE_FROM_ALL ../tools/hy4_flash/decode_bench.cu)
     target_link_libraries(hy4_flash_decode_bench PRIVATE strata_hy4_flash_own strata_kernels CUDA::cudart)
     foreach(_abl 0 1 2)

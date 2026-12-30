@@ -70,7 +70,7 @@ bool prepare(cp::ProjectionCache& cache,std::ifstream& in,const std::vector<Pict
              cp::ProjectionPreparation& stats,std::string& error) {
     const auto reader=[&](size_t index,std::vector<uint8_t>& bytes,std::string& err){return source(in,images[index],bytes,err);};
     if(!cp::prepare_projection_sources(cache,context,dim,std::filesystem::u8path(dir),disk_bytes,disk_count,
-       images.size(),reader,out,stats,error,poll,std::forward<Encoder>(encode),ram,scratch,write_disk,retain,borrowed,true))return false;
+       images.size(),reader,out,stats,error,poll,std::forward<Encoder>(encode),ram,scratch,write_disk,retain,borrowed,true,true))return false;
     for(size_t p=0;p<images.size();++p) {
         const auto& src=images[p];auto& image=out[p];
         if(image.span.end-image.span.begin!=src.rows()||image.grid_x!=src.width/32+1||image.grid_y!=src.height/32) {

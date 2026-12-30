@@ -1,5 +1,6 @@
 // CPU memory oracle for the production DiskCheckpoints adapter. No model or GPU;
-// the test links the same conversation_cache.cpp and uses host buffers in place of device memory.
+// the test links the same semantic_cache.cpp and uses host buffers in place of device memory.
+#include "strata/hy4flash_gguf/semantic_cache.hpp"
 #include "strata/hy4flash_gguf/conversation_cache.hpp"
 #include "strata/hy4flash_gguf/checkpoint_env.hpp"
 #include "strata/hy4flash_gguf/prefill_checkpoint.hpp"
@@ -42,12 +43,16 @@ KvCache::~KvCache()=default;
 IndexerCache::~IndexerCache()=default;
 DenseResidency::~DenseResidency()=default;
 IndexerCache* forward_indexer(DenseResidency&) { return fake_idx; }
+IndexerCache* forward_ensure_indexer(DenseResidency&,const Geometry&,int,int){return fake_idx;}
+void forward_export_heat(const DenseResidency&,std::vector<uint16_t>& out){out.clear();}
+void forward_import_heat(DenseResidency&,const std::vector<uint16_t>&){}
 bool forward_checkpoint_indexer(DenseResidency&,const Geometry&,KvCache&,std::string&) { return true; }
 bool indexer_cache_rewind(IndexerCache& c,int n) {
     if(n>c.valid_pos)return false;
     c.valid_pos=n;c.n_pool=n/c.kpool;c.carry=n%c.kpool;
     const int pair[]={c.carry,c.n_pool};std::memcpy(c.counters,pair,sizeof(pair));return true;
 }
+bool kv_cache_ensure_mapped(KvCache&,int,std::string&){return true;}
 bool kv_cache_reset(KvCache& c,void*) {
     c.len=0;c.rb_base=-1;c.rb_count=0;
     for(int b=0;b<c.n_blocks;++b)if(c.block_is_ring(b))
@@ -206,6 +211,21 @@ struct OnePassOracle {
     }
 };
 
+// Same boundary traversal and publication hooks as native semantic serve.
+void semantic_pass(OnePassOracle& o,DiskCheckpoints& disk,const std::vector<int32_t>& ids,int begin,int limit,
+                   const std::vector<int>& marks,const std::function<bool()>& poll,CacheDiagnostics* d=nullptr) {
+    disk.begin_prompt();
+    for(int done=begin;done<limit;) {
+        PrefillCheckpointCapture c;
+        const int natural=std::min(limit,done+16384);
+        const int end=disk.plan_prefill(o.s,ids,done,natural,marks,c,d);
+        require(done<end&&end<=natural,"valid split boundary");
+        o.pass(done,end,c);
+        if(end<int(ids.size()))disk.save_available(o.s,ids,end,marks,poll,d);
+        disk.save_prefill(o.s,ids,end,marks,c,poll,d);
+        done=end;
+    }
+}
 void one_pass_case(const std::filesystem::path& root, const std::string& model, bool dfly,
                    int prior, int n, const std::vector<int>& marks, int expect_legacy_heavy) {
     std::vector<int32_t> ids(n);
@@ -216,23 +236,7 @@ void one_pass_case(const std::filesystem::path& root, const std::string& model, 
         DiskCheckpoints disk(o.s);
         require(disk.enabled(),"enable one-pass disk cache");
         o.initial(prior);
-        int passes=0,heavy=0,old_heavy=0;
-        for(int old_done=prior;old_done<n;) {
-            int end=std::min(n,old_done+16384);
-            for(int mark:marks)if(old_done<mark && mark<end)end=mark;
-            old_heavy+=end-old_done>512; old_done=end;
-        }
-        for(int done=prior;done<n;) {
-            PrefillCheckpointCapture c;
-            const int natural=std::min(n,done+16384);
-            const int end=disk.plan_prefill(o.s,ids,done,natural,marks,c);
-            require(end==natural,"semantic mark did not cut normal traversal");
-            o.pass(done,end,c);
-            disk.save_prefill(o.s,ids,end,marks,c,[&]{return keep;});
-            ++passes; heavy+=end-done>512; done=end;
-        }
-        require(passes==(n-prior+16383)/16384,"ordinary traversal count");
-        if(expect_legacy_heavy)require(old_heavy==expect_legacy_heavy && heavy==1,"whole-bank pass count regression");
+        semantic_pass(o,disk,ids,prior,n,marks,[&]{return keep;});
         PrefillCheckpointCapture duplicates;
         require(disk.plan_prefill(o.s,ids,prior,std::min(n,prior+16384),marks,duplicates)==std::min(n,prior+16384) &&
                 !duplicates.active(),"already saved marks do not allocate or cut a pass");
@@ -249,19 +253,38 @@ void one_pass_case(const std::filesystem::path& root, const std::string& model, 
                 std::string(diag.source)=="disk","DFly/non-DFly exact diagnostic");
         o.check(m);
     }
-    std::printf("one-pass oracle: prior=%d N=%d draft_identity=%d marks=%zu legacy_weight_sweeps=%d\n",
+    std::printf("split-boundary oracle: prior=%d N=%d draft_identity=%d marks=%zu legacy_weight_sweeps=%d\n",
                 prior,n,int(dfly),marks.size(),expect_legacy_heavy);
 }
 
+void cancelled_text_transaction(const std::filesystem::path& root,const std::string& model) {
+    OnePassOracle o(root,model,false);o.s.checkpoint_count=1;
+    auto poll=[] {return true;};
+    std::vector<int32_t> old_ids(113,1),new_ids(145,2);
+    {
+        DiskCheckpoints disk(o.s);o.initial(112);
+        disk.save(o.s,old_ids,112,{112},poll);
+        o.cold();require(disk.restore(o.s,old_ids,0,poll)==112,"initial one-slot text P");
+        o.cold();CacheDiagnostics d;d.set_marks({144});
+        semantic_pass(o,disk,new_ids,0,144,{144},poll,&d);
+        require(d.mark_text(true).find("saved")!=std::string::npos,"staged new text mark");
+        disk.abort_prompt(&d);
+        require(d.mark_text(true).find("commit_rolled_back")!=std::string::npos,"diagnostic reports rollback before DONE");
+        disk.describe(d);require(d.disk_files==1,"old text slot restored before reporting");
+    }
+    DiskCheckpoints disk(o.s);o.cold();
+    require(disk.restore(o.s,new_ids,0,poll)==0,"cancelled text new P never visible after restart");
+    require(disk.restore(o.s,old_ids,0,poll)==112,"cancelled text old P preserved after restart");
+    std::puts("Hy4 partial text STOP rolls back staged mark before diagnostics");
+}
 void cancelled_capture(const std::filesystem::path& root,const std::string& model) {
     OnePassOracle o(root,model,false);
     std::vector<int32_t> ids(13013,1);
     const std::vector<int> marks{13012,11932,8332};
     DiskCheckpoints disk(o.s);
     PrefillCheckpointCapture c;
-    require(disk.plan_prefill(o.s,ids,0,int(ids.size()),marks,c)==int(ids.size()),"cancel oracle plan");
-    o.pass(0,int(ids.size()),c);
-    disk.save_prefill(o.s,ids,int(ids.size()),marks,c,[]{return false;});
+    semantic_pass(o,disk,ids,0,int(ids.size()),marks,[]{return false;});
+    disk.set_picture(nullptr);
     o.cold();
     require(disk.restore(o.s,ids,0,[]{return true;})==0,"cancel before publish leaves no snapshot");
 
@@ -405,9 +428,7 @@ void vision_case(const std::filesystem::path& root,const std::string& model,int 
             PrefillCheckpointCapture capture;
             const int begin=disk.restore(o.s,ids,0,[] {return true;},&diag);
             require(begin>=0&&begin<depth,"disk lookup remains exact before new append");
-            require(disk.plan_prefill(o.s,ids,begin,n,marks,capture,&diag)==n,"inline vision capture plan");
-            o.pass(begin,n,capture);
-            disk.save_prefill(o.s,ids,n,marks,capture,[] {return true;},&diag);
+            semantic_pass(o,disk,ids,begin,n,marks,[] {return true;},&diag);
             disk.describe(diag);
             require(diag.projection_files>0 && diag.projection_bytes>0,"projection occupancy is accounted separately");
             require(diag.projection_persisted_depth==depth && diag.vision_commit_ms>=0 &&
@@ -424,7 +445,7 @@ void vision_case(const std::filesystem::path& root,const std::string& model,int 
         }
         // Live and parked state must discriminate geometry/content/order;
         // the most recent unchanged prefix can resume exactly after appending.
-        o.initial(final_depth);ConversationCache ram(2,2);
+        o.initial(final_depth);SemanticConversationCache ram(2,2);
         auto append=final_ids;append.insert(append.end(),12,17);
         CacheDiagnostics same;
         require(ram.resume(o.s,nullptr,final_ids,append,true,stable,stable,&same)==final_depth,"live append retains all valid image rows");
@@ -448,7 +469,7 @@ void vision_case(const std::filesystem::path& root,const std::string& model,int 
         const int interrupted=boundary+1;
         o.initial(interrupted);
         std::vector<int32_t> partial_ids(final_ids.begin(),final_ids.begin()+interrupted);
-        ConversationCache partial_cache(0,0);CacheDiagnostics partial;
+        SemanticConversationCache partial_cache(0,0);CacheDiagnostics partial;
         require(partial_cache.resume(o.s,nullptr,partial_ids,append,true,stable,stable,&partial)<=boundary,
                 "cancelled mid-image prefix is clipped");
         require(partial.live_lcp==interrupted&&partial.image_common==boundary&&
@@ -547,8 +568,7 @@ void vision_cancel_case(const std::filesystem::path& root,const std::string& mod
         require(old&&st.encoded==42,"old P projection fixture");old_spans=old->spans;
         disk.set_picture(old.get());disk.prepare_vision(o.s,old_ids,marks,[] {return true;});
         o.image_state(old_spans,n);PrefillCheckpointCapture c;
-        require(disk.plan_prefill(o.s,old_ids,0,n,marks,c)==n,"old P plan");
-        o.pass(0,n,c);disk.save_prefill(o.s,old_ids,n,marks,c,[] {return true;});
+        semantic_pass(o,disk,old_ids,0,n,marks,[] {return true;});
         o.cold();require(disk.restore(o.s,old_ids,0,[] {return true;})==depth,"old P saved");
         o.check(depth);
         for(bool cancel_at_final:{false,true}) {
@@ -565,9 +585,7 @@ void vision_cancel_case(const std::filesystem::path& root,const std::string& mod
                     "read-only image plan cannot claim published rows");
             const int end=cancel_at_final?n:depth;
             PrefillCheckpointCapture pending;
-            require(disk.plan_prefill(o.s,new_ids,0,end,marks,pending,&diag)==end,"capture new P without disk mutation");
-            o.pass(0,end,pending);
-            disk.save_prefill(o.s,new_ids,end,marks,pending,[&]{return !cancel_at_final;},&diag);
+            semantic_pass(o,disk,new_ids,0,end,marks,[&]{return !cancel_at_final;},&diag);
             if(!cancel_at_final) {
                 require(diag.mark_text(true).find(":captured_pending")!=std::string::npos,"completed interior capture not yet published");
                 // The native serving cancellation path closes outstanding diagnostics.
@@ -651,6 +669,16 @@ int main() try {
     std::filesystem::create_directories(root);
     const auto model=(root/"model.gguf").string();
     {std::ofstream f(model,std::ios::binary);f<<"synthetic model";}
+    {
+        const auto packdir=(root/"sample-pack").string();
+        std::filesystem::create_directories(packdir);
+        const auto tokenmap=std::filesystem::path(packdir)/"engram_token_map.bin";
+        {std::ofstream f(tokenmap,std::ios::binary);f<<"abcd";}
+        const auto first=checkpoint_models_fingerprint(model,empty,empty,empty,packdir);
+        {std::ofstream f(tokenmap,std::ios::binary);f<<"efgh";}
+        const auto next=checkpoint_models_fingerprint(model,empty,empty,empty,packdir);
+        require(!first.empty()&&!next.empty()&&first!=next,"same-path pack token map replacement changes numerical identity");
+    }
     const auto model_identity=checkpoint_models_fingerprint(model,empty,empty);
     require(!model_identity.empty(),"initial model identity");
     ServeState s;s.g=&g;s.cache=&kv;s.fo=&fo;s.gguf=&model;s.pack=&empty;s.max_context=64;
@@ -775,7 +803,7 @@ int main() try {
     {DiskCheckpoints disk(other);CacheDiagnostics mismatch;clear();require(disk.restore(other,ids,0,poll,&mismatch)==0,"identity mismatch");
      require(std::string(mismatch.disk_status)=="identity_or_prefix_mismatch" && mismatch.disk_eligible==4 &&
              mismatch.disk_key_matches==0 && mismatch.disk_attempted==0,"name mismatch is not verified payload");}
-    for(const auto& item:std::filesystem::directory_iterator(root/"strata-hy4-v1")) {
+    for(const auto& item:std::filesystem::directory_iterator(root/"strata-hy4-v2")) {
         if(item.path().filename().string().starts_with("mkv1-24-")) {
             std::fstream f(item.path(),std::ios::binary|std::ios::in|std::ios::out);
             f.seekg(-1,std::ios::end);char x;f.get(x);f.seekp(-1,std::ios::end);f.put(char(x^1));
@@ -828,7 +856,7 @@ int main() try {
         tags1[988%cap]=tags2[988%cap]=988;
     };
     for(bool parked:{false,true}) {
-        reset_live();ConversationCache ram(parked?2:0,parked?2:0);
+        reset_live();SemanticConversationCache ram(parked?2:0,parked?2:0);
         if(parked) {
             require(ram.resume(ls,nullptr,original,{999999,999998},true)==0 && ram.parked_count()==1,"park actual SWA image");
             li.valid_pos=0;
@@ -849,12 +877,35 @@ int main() try {
         require(livekv.len==0,"invalid SWA is reset before next request");
     }
     reset_live();tags2[480%cap]=KvCache::kInvalidPos;
-    {ConversationCache ram(0,0);require(ram.resume(ls,nullptr,original,next,true)==0,"hole in any ring rejects prefix");}
+    {SemanticConversationCache ram(0,0);require(ram.resume(ls,nullptr,original,next,true)==0,"hole in any ring rejects prefix");}
     reset_live();{
-        ConversationCache ram(0,0);const int before=sync_count;fail_sync=true;
+        SemanticConversationCache ram(0,0);const int before=sync_count;fail_sync=true;
         bool failed=false;try{(void)ram.resume(ls,nullptr,original,next,true);}catch(const std::runtime_error&){failed=true;}
         fail_sync=false;require(failed && sync_count>before,"checked truncate drain before returning usable prefix");
     }
+    for(bool parked:{false,true}) {
+        reset_live();ConversationCache stock(parked?2:0,parked?2:0);
+        if(parked) {
+            require(stock.resume(ls,nullptr,original,{999999,999998},true)==0,"stock park actual SWA image");
+            li.valid_pos=0;
+            require(stock.resume(ls,nullptr,{},next,true)==988,"stock parked exact first edit");
+        } else {
+            require(stock.resume(ls,nullptr,original,next,true)==988,"stock live exact first edit");
+        }
+        append_one();
+        auto short_live=std::vector<int32_t>(next.begin(),next.begin()+989);
+        require(stock.resume(ls,nullptr,short_live,second,true)==0,"stock second edit rejects missing 469–471 physical rows");
+    }
+    reset_live();tags2[480%cap]=KvCache::kInvalidPos;
+    {ConversationCache stock(0,0);require(stock.resume(ls,nullptr,original,next,true)==0,"stock per-layer hole rejects prefix");}
+    reset_live();{
+        ConversationCache stock(0,0);
+        ImageSpanHash a{900,40,1},b{900,40,1};a.digest[0]=1;b.digest[0]=2;
+        require(stock.checkpoint_prompt_rings(ls,1000,original,{a}),"stock retains valid image prompt ring checkpoint");
+        auto request=original;request.push_back(1);
+        require(stock.resume(ls,nullptr,original,request,true,{b},{a})==0,"stock rejects A rings mixed with B sparse state despite same truncated hash");
+    }
+    std::puts("Hy4 stock live/RAM parking repeated edit physical SWA and mixed-image ring oracle passed");
     std::puts("Hy4 production RAM adapter: repeated edits/live/parked/holes/per-block tags/checked stream completion passed");
     std::puts("Hy4 production disk adapter: append/edit/truncate/restart/ring/indexer/lock/identity/cancel/corruption/live carry/file replacement passed");
     one_pass_case(root/"one-pass-13k",model,false,0,13013,{13012,12984,11932,8332},3);
@@ -862,11 +913,12 @@ int main() try {
     one_pass_case(root/"one-pass-76k",model,true,0,75901,{75900,75824,61616},0);
     one_pass_case(root/"one-pass-180k",model,false,160000,180017,{180016,180000,176384,174008,160532},0);
     one_pass_case(root/"one-pass-262k",model,true,180000,262129,{262128,260128,247296,220532,180012},0);
+    cancelled_text_transaction(root/"text-transaction-cancel",model);
     cancelled_capture(root/"one-pass-cancel",model);
     vision_case(root/"vision-wide",model,96);
     vision_case(root/"vision-tight",model,1);
     vision_cancel_case(root/"vision-cancel",model);
     vision_nonfinite_case(root/"vision-nonfinite");
-    std::puts("Hy4 production disk adapter: append/edit/truncate/restart/ring/indexer/lock/identity/cancel/corruption/live carry/file replacement and one-pass marks passed");
+    std::puts("Hy4 production disk adapter: append/edit/truncate/restart/ring/indexer/lock/identity/cancel/corruption/live carry/file replacement and split-boundary marks passed");
     return 0;
 } catch(const std::exception& e) {std::fprintf(stderr,"%s\n",e.what());return 1;}

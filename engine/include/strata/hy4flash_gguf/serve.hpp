@@ -22,10 +22,12 @@ struct ServeState {
     const std::string* pack = nullptr;
     const Geometry* g = nullptr;
     KvCache* cache = nullptr;
-    std::string control_vector_layers;  ///< actual ranges of the immutable profile; empty if not configured
-    float control_vector_scale = 1.f;
     ForwardOptions* fo = nullptr;          ///< the loop sets `history`, `want_logits` and `logits_last_only`
-    std::string vision_shard, vision_identity;
+    std::string vision_shard,vision_identity;
+    std::string engram_source;
+    bool engram_auto=false;
+    std::string control_vector_layers;
+    float control_vector_scale=1.f;
     VisionMode vision_mode = VisionMode::Auto;
     int max_context = 0;                   ///< the cache's reserved positions; a request past it gets ERR
     std::int64_t vocab = 0;
@@ -42,13 +44,21 @@ struct ServeState {
     const std::string* dfly_model = nullptr;
     int dfly_k_max = 3;
     DflyWindow dfly_window = DflyWindow::fixed;   ///< `--draft-window`: how much of the window a round uses
-    std::string checkpoint_dir, checkpoint_identity, checkpoint_model_identity;
-    int checkpoint_mib = 32768, checkpoint_count = 32;
+    std::string checkpoint_dir,checkpoint_identity,checkpoint_model_identity;
+    int checkpoint_mib=32768,checkpoint_count=32;
     int conversation_cache_mib = 0;
     int conversation_cache_slots = 4;
+    /// Plan 2 G5 + ARCH-15: 3-tier session cache SSD spill settings (KV + SWA rings + indexer + 42 KB heat + vision spans).
+    std::string session_cache_dir;
+    double session_cache_max_gib = 32.0;   ///< --session-cache-max-gib (default 32 GiB, auto-capped by 4 GiB disk floor)
+    int session_cache_slots = 64;          ///< --session-cache-slots (default 64 parked SSD sessions)
+    /// Plan 2 E2-E4: enable zero-VRAM suffix lookup drafter (standalone or chained after DFly2.1).
+    bool enable_suffix = false;
+    bool draft_disabled = false;
 };
 
 /// Read requests until QUIT or end of input. Returns the process's exit code.
 int serve_loop(const ServeState& s);
+int serve_semantic_loop(const ServeState& s);
 
 }  // namespace strata::hy4_flash

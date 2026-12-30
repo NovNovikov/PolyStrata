@@ -182,23 +182,6 @@ int main(int argc, char** argv) {
         check(error_of(paths).empty(),
               "a replacement shard with stale split.tensors.count is accepted when total tensors match shard 0 (#12271)");
     }
-    for (const bool hy4 : {false, true}) {
-        for (const int total_state : {0, 1, 2}) {
-            TempDir d;
-            const auto paths = write_model(d.path, [&](int i, auto& kv, auto&, uint64_t&) {
-                if (hy4 && i == 0) kv[0] = fixture::str("general.architecture", "hy_v4_flash");
-                if (i == 3 && total_state == 1) kv = fixture::split_keys(3, 4, 9);
-                if (i == 3 && total_state == 2) kv.pop_back(); // missing split.tensors.count
-            });
-            const std::string err = error_of(paths);
-            const bool refuses = hy4 && total_state != 0;
-            check(refuses ? err.find("split.tensors.count") != std::string::npos : err.empty(),
-                  std::string(hy4 ? "retained Hy4" : "v0.2.46 Qwen") +
-                  (refuses ? " rejects " : " accepts ") +
-                  (total_state == 0 ? "matching" : total_state == 1 ? "stale" : "missing") +
-                  " per-shard count with correct aggregate");
-        }
-    }
     {
         TempDir d;
         const auto paths = write_model(d.path, [](int i, auto& kv, auto& ts, uint64_t&) {

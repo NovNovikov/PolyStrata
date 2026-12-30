@@ -148,7 +148,6 @@ def reference(shape: str) -> str:
 #: through the signed feed, named by the run config's exe "component:strata-hy4" / "component:strata-inkling") but not a compile of the Qwen Strata engine: each has its own
 #: program (`strata-hy4`, `strata-inkling`) and no Qwen geometry, so it identifies itself with `--version` / `--info`.
 HY4_SHAPE = "hy4"
-HY4_FROZEN_NOTE = ("Hy4.1 engine is not updated by this branch; keep the existing PolyStrata executable or build it locally.")
 INKLING_SHAPE = "inkling2"
 #: inclusionAI Ling-3.2-Air is the third one (`strata-ling32`, component id strata-ling32 by the general rule): own program, no Qwen geometry, `--version` names it.
 LING32_SHAPE = "ling32"
@@ -253,28 +252,18 @@ def _version_for_package(shape: str, components: Path, package) -> str | None:
     return newest_version(shape, components, backend=package.backend, variant=variant)
 
 
-def find(shape: str, components: Path | None = None, *, backend: str | None = None, full: bool = False, title: str | None = None,
-         require_gguf: bool = False) -> ec.EngineComponent:
+def find(shape: str, components: Path | None = None, *, backend: str | None = None, full: bool = False, title: str | None = None, require_gguf: bool = False) -> ec.EngineComponent:
     """The engine of `shape` for this PC (`ShapeEngineMissing` / `EngineIntegrityError` when there is none that can start)."""
-    options = {}
-    if shape == HY4_SHAPE:
-        from strata_control import hy4_flash
-        options["eligible"] = lambda item: hy4_flash.retained_package(item, require_gguf=require_gguf)
     try:
-        return ec.resolve(root(shape, components), backend=backend, full=full, component_id=component_id(shape), **options)
+        options={}
+        if shape==HY4_SHAPE and require_gguf:
+            from strata_control import hy4_flash
+            options["eligible"]=lambda item: hy4_flash.retained_package(item)
+        return ec.resolve(root(shape, components), backend=backend, full=full, component_id=component_id(shape),**options)
     except ec.EngineIntegrityError:
         raise
     except ec.EngineMissing as exc:
         raise ShapeEngineMissing(shape, exc.reason, root(shape, components), problems=exc.problems, title=title) from None
-
-
-def _local_for_update(shape: str, components: Path, backend: str) -> str | None:
-    if shape != HY4_SHAPE:
-        return newest_version(shape, components, backend=backend)
-    try:
-        return find(shape, components, backend=backend).version
-    except (ec.EngineMissing, ec.EngineIntegrityError):
-        return None
 
 
 class ShapeEngineMissing(ec.EngineMissing):
@@ -434,8 +423,6 @@ def blackwell_card(hardware: dict) -> bool:
 def choose(feed, shape: str, hardware: dict, title: str | None = None):
     """The feed's engine of `shape` that fits this PC: (package, reasons) as ``feed.select_engine``; package None when the feed has none for it."""
     from strata_control import feed as feedmod
-    if shape == HY4_SHAPE:
-        return None, [HY4_FROZEN_NOTE]
     mine = [p for p in feed.shape_engines if p.shape == shape]
     if not mine:
         return None, [f"the feed lists no engine for {shown(shape, title)}"]
@@ -470,6 +457,7 @@ def choose(feed, shape: str, hardware: dict, title: str | None = None):
 #: real answer to a prompt longer than `2 * prefill_chunk` tokens (e.g., > 8,192 tokens at 4,096 chunk).
 UNPROVEN_PROMOTION_SHAPES = frozenset({
     "q4_lite",
+    HY4_SHAPE,
     INKLING_SHAPE,
     LING32_SHAPE,
     NEMOCHONK_SHAPE,
@@ -658,11 +646,8 @@ def decide_one(feed, ctx, shape: str, title: str | None = None) -> dict:
     installed and the offered version, the title a person reads and the download size. The same choice ``update_one`` makes."""
     from strata_control import feed as feedmod
     name = shown(shape, title or title_from_feed(feed, shape))
-    have = _local_for_update(shape, ctx.components, ctx.hardware.get("backend") or "cpu")
+    have = newest_version(shape, ctx.components, backend=ctx.hardware.get("backend") or "cpu")
     row = {"shape": shape, "component": component_id(shape), "title": name, "installed": have, "offered": None, "status": "none-for-this-pc", "download_bytes": 0}
-    if shape == HY4_SHAPE:
-        row.update(status="current" if have else "none-installed", note=HY4_FROZEN_NOTE)
-        return row
     pkg, reasons = choose(feed, shape, ctx.hardware, title=name if name != shape else None)
     if pkg is None:
         row.update(note=WORDS["not_in_feed"].format(model=name), reasons=reasons)
@@ -792,13 +777,8 @@ def update_one(ctx, feed, shape: str, *, install_missing: bool = True, title: st
     from strata_control import feed as feedmod, longpath, updater
     comp = component_id(shape)
     name = shown(shape, title or title_from_feed(feed, shape))                   # what a person reads; `shape` and `comp` stay the keys
-    have = _local_for_update(shape, ctx.components, ctx.hardware.get("backend") or "cpu")
+    have = newest_version(shape, ctx.components, backend=ctx.hardware.get("backend") or "cpu")
     result = {"component": comp, "shape": shape, "title": name, "status": "current" if have else "none-installed", "changed": False, "installed_before": have}
-    if shape == HY4_SHAPE:
-        # This branch retains PolyStrata's existing Hy4 engine. Upstream
-        # packages cannot be substituted for it by an all-model update.
-        result["note"] = HY4_FROZEN_NOTE
-        return result
     if not have and not install_missing:
         return result
     pkg, reasons = choose(feed, shape, ctx.hardware, title=name if name != shape else None)
@@ -935,10 +915,6 @@ def refresh(shape: str, source: str, *, components: Path | None = None, hardware
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
     hw = hardware or updater.detect_hardware()
-    if shape == HY4_SHAPE:
-        have = _local_for_update(shape, components, hw.get("backend") or "cpu")
-        return {"ok": bool(have), "changed": False, "status": "current" if have else "none-installed",
-                "version": have, "note": HY4_FROZEN_NOTE}
     have = newest_version(shape, components)
     name = shown(shape, title)
 
@@ -977,12 +953,6 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     components = Path(components) if components else ec.components_dir()
     hw = hardware or updater.detect_hardware()
     backend = hw.get("backend") or "cpu"
-    if shape == HY4_SHAPE:
-        try:
-            return find(shape, components, backend=backend, full=False, title=title).exe
-        except (ec.EngineMissing, ec.EngineIntegrityError):
-            emit(HY4_FROZEN_NOTE)
-            return None
     have = newest_version(shape, components, backend=backend)
     name = shown(shape, title)
     no_auto_raw = os.environ.get("STRATA_NO_AUTO_UPDATE")

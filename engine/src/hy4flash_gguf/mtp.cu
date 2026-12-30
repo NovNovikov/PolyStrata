@@ -293,8 +293,7 @@ struct Mtp::Impl {
     void invalidate_graphs(){for(auto& row:draft_graph)for(auto& e:row)if(e){cudaGraphExecDestroy(e);e=nullptr;}draft_warm[0]=draft_warm[1]=false;
         for(auto& c:continuation)if(c.exec){cudaGraphExecDestroy(c.exec);c.exec=nullptr;}}
 
-    Impl(const std::string& path, const Geometry& geometry, int context, [[maybe_unused]] bool resident_experts)
-        : g(geometry) {
+    Impl(const std::string& path, const Geometry& geometry, int context) : g(geometry) {
         if (g.n_mtp_blocks != 1) throw std::runtime_error("hy4-flash MTP requires exactly one nextn layer");
         prefix = "blk." + std::to_string(g.trunk_blocks) + ".";
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create MTP stream");
@@ -315,7 +314,7 @@ struct Mtp::Impl {
                 if (tensor.type != 0 && tensor.type != 30 && tensor.type != 8)
                     throw std::runtime_error("hy4-flash MTP expects Q8_0/BF16/F32 draft weights: " + tensor.name);
                 const auto* t = source.info(tensor.name);
-                const std::size_t bytes = tensor_payload_bytes(*t);
+                const std::size_t bytes = hy4_tensor_payload_bytes(*t);
                 const auto name = tensor.name.substr(prefix.size());
                 auto& buffer = weights[name];
                 types[name] = tensor.type;
@@ -357,14 +356,7 @@ struct Mtp::Impl {
                 buffer.reserve(bytes);
                 for (std::size_t off = 0; off < bytes;) {
                     const auto n = std::min(staging.size(), bytes - off);
-                    const uint64_t from = source.data_start()+t->offset+off;
-                    const bool loaded =
-#ifdef _WIN32
-                        // Keep optional MTP expert uploads off the mapping in resident mode too.
-                        (resident_experts && role >= 0) ? source.pread_at(from, staging.data(), n) :
-#endif
-                        source.read_at(from, staging.data(), n);
-                    if (!loaded)
+                    if (!source.read_at(source.data_start()+t->offset+off, staging.data(), n))
                         throw std::runtime_error("MTP weight read failed");
                     check(cudaMemcpy(static_cast<char*>(buffer.p)+off, staging.data(), n, cudaMemcpyHostToDevice), tensor.name.c_str());
                     off += n;
@@ -402,7 +394,8 @@ struct Mtp::Impl {
             return;
         }
         const char* workers = std::getenv("STRATA_HY4_FLASH_CPU_WORKERS");
-        c->pool = std::make_unique<CpuExperts>(workers ? std::atoi(workers) : 8);
+        const int parsed_w = workers ? std::atoi(workers) : 0;
+        c->pool = std::make_unique<CpuExperts>(parsed_w > 0 ? parsed_w : 8);
         check(cudaHostAlloc((void**)&c->host, sizeof(DraftMailbox), strata::hy4_flash::own::host_alloc_flags(cudaHostAllocMapped)));
         new (c->host) DraftMailbox{};
         check(cudaHostGetDevicePointer((void**)&c->device.mailbox, c->host, 0));
@@ -760,8 +753,7 @@ struct Mtp::Impl {
     }
 };
 
-Mtp::Mtp(const std::string& path,const Geometry& g,int context,bool resident_experts)
-    :impl_(new Impl(path,g,context,resident_experts)){}
+Mtp::Mtp(const std::string& path,const Geometry& g,int context):impl_(new Impl(path,g,context)){}
 Mtp::~Mtp()=default;
 void Mtp::bind(DenseResidency& target) {
     impl_->embedding=forward_weight(target,"token_embd.weight",impl_->embedding_type);

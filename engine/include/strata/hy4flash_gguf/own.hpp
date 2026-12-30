@@ -45,9 +45,6 @@ void rms_norm_block(const float* x, const float* w, float* out, std::int64_t row
 /// In place, weighted: `rms_norm_block(x, w, x, ...)`. (Kept as the name the call sites already use.)
 void rms_norm_weighted_wide(float* x, const float* w, std::int64_t rows, std::int64_t cols, float eps, void* stream);
 
-/// Fused RMS norm + rule-E Q8_1 activation quantisation in one launch (`out_f32` may equal `x` or be nullptr).
-void rms_norm_quant_block(const float* x, const float* w, float* out_f32, void* out_q8, std::int64_t rows, std::int64_t cols, float eps, void* stream);
-
 /// Opt-in gate for fused rms_norm + quantize_act and skipping dead quantize_act on F32/BF16 weights
 /// (STRATA_HY4_FLASH_FUSED_NORM_QUANT=1, default 0).
 bool fused_norm_quant_enabled() noexcept;
@@ -61,6 +58,10 @@ bool fused_launch_enabled() noexcept;
 /// `cols` must be a positive multiple of 32.
 void rms_norm_quantize_act(const float* x, const float* w, float* out_f32, void* out_q8,
                            std::int64_t rows, std::int64_t cols, float eps, void* stream);
+
+/// Alias for PeerDenseTP / Wave 8 callers (`rms_norm_quant_block` == `rms_norm_quantize_act`, 0-ULP identical).
+void rms_norm_quant_block(const float* x, const float* w, float* out_f32, void* out_q8,
+                          std::int64_t rows, std::int64_t cols, float eps, void* stream);
 
 /// Strided RMS norm over `rows` rows of `cols` floats arranged in contiguous groups of `group_rows` rows, where
 /// consecutive groups are separated by `src_group_stride_elems` (input) and `dst_group_stride_elems` (output) floats.
@@ -82,6 +83,20 @@ bool router_sigmoid_supported(int n_expert, int k);
 void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, float* weights, int n_expert, int k,
                     int n_tok, float scale, void* stream);
 
+/// Strictly opt-in residency-aware routing prior (`--route-prior <lambda>`, default 0.0 = OFF).
+/// When `lambda <= 0.0f || res_slots == nullptr`, dispatches directly to `router_sigmoid` (0-ULP identical).
+/// Otherwise adds `+lambda` to finite selection rank for experts with `res_slots[e] >= 0`, picks top-16 by
+/// biased rank, and computes normalized output weights strictly from UNBIASED `sigmoid(logits)`.
+void router_sigmoid_prior(const float* logits, const float* bias, const std::int32_t* res_slots, float lambda,
+                          std::int32_t* ids, float* weights, int n_expert, int k, int n_tok, float scale,
+                          void* stream);
+
+/// Plan 3 Y1 + Y2: rank top-32 experts by `sigmoid(logit_e) + bias_e` (exact tie -> lower index).
+/// Outputs `ids32` [n_tok, 32] and `scores32` [n_tok, 32] (ranking scores) for forecast scoring and
+/// Y2 near-miss heat updates (ranks 17..32). Leaves top-16 `router_sigmoid` untouched & 0-ULP identical.
+void router_sigmoid_top32(const float* logits, const float* bias, std::int32_t* ids32, float* scores32,
+                          int n_expert, int n_tok, void* stream);
+
 }  // namespace strata::hy4_flash::own
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -90,11 +105,10 @@ void router_sigmoid(const float* logits, const float* bias, std::int32_t* ids, f
 #else
 #include <cuda_runtime.h>
 #endif
-#include <cstddef>
 #include <cstdlib>
-#include <functional>
 #include <mutex>
-#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace strata::hy4_flash::own {
 
@@ -124,34 +138,21 @@ inline bool own_pdl_launch_ok(const void* kernel, cudaStream_t stream) {
     }();
     if (mode == 0) return false;
     {
-        struct PdlCacheKey {
-            const void* kernel;
-            int dev;
-            bool operator==(const PdlCacheKey& o) const noexcept { return kernel == o.kernel && dev == o.dev; }
-        };
-        struct PdlCacheKeyHash {
-            std::size_t operator()(const PdlCacheKey& k) const noexcept {
-                return std::hash<const void*>{}(k.kernel) ^ (static_cast<std::size_t>(k.dev) * 0x9e3779b97f4a7c15ull);
-            }
-        };
         static std::mutex mu;
-        static std::unordered_map<PdlCacheKey, bool, PdlCacheKeyHash> seen;
-        constexpr std::size_t kMaxPdlCache = 4096;
+        static std::vector<std::pair<std::pair<const void*, int>, bool>> seen;
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
-        const PdlCacheKey key{kernel, dev};
         std::lock_guard<std::mutex> lock(mu);
-        bool ok = false;
-        auto it = seen.find(key);
-        if (it != seen.end()) {
-            ok = it->second;
-        } else {
+        bool found = false, ok = false;
+        for (const auto& e : seen)
+            if (e.first.first == kernel && e.first.second == dev) { found = true; ok = e.second; break; }
+        if (!found) {
             int major = 0;
             cudaFuncAttributes fa{};
             ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 9 &&
                  cudaFuncGetAttributes(&fa, kernel) == cudaSuccess && fa.ptxVersion >= 90 && fa.binaryVersion >= 90;
             cudaGetLastError();
-            if (seen.size() < kMaxPdlCache) seen.emplace(key, ok);
+            seen.push_back({{kernel, dev}, ok});
         }
         if (!ok) return false;
     }

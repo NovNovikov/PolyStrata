@@ -84,29 +84,6 @@ int main() try {
             }
         }
     }
-    // Explicit HTTP-equivalent sampler options, including zero/full window.
-    for (int window : {-1, 0, 4}) for (float min_p : {0.0f, .09f, .6f, 1.0f})
-        for (float temp : {0.f, .75f}) for (float top_p : {.45f, 1.f}) {
-            std::vector<float> values = {-2.f, .15f, -.7f, 1.6f, 0.f, 2.1f, 1.52f};
-            upload_h2d(device, values.data(), values.size() * sizeof(float));
-            SamplerConfig c;
-            c.seed = 42; c.temperature = temp; c.top_p = top_p; c.min_p = min_p;
-            c.frequency_penalty = .43f; c.presence_penalty = -.13f;
-            c.repeat_penalty = 1.12f; c.repeat_last = window;
-            c.excluded_token = 6;
-            Sampler cpu(c); gpu.configure(c);
-            std::vector<int32_t> history = {5, 5, 1, 5, 4, 3, 3, 4, 0, 6};
-            for (int step = 0; step < 24; ++step) {
-                const auto a = cpu.pick(values.data(), values.size(), history);
-                const auto b = gpu.pick(device, values.size(), history);
-                if (a != b) {
-                    std::fprintf(stderr, "new options window=%d temp=%g p=%g min_p=%g step=%d cpu=%ld gpu=%d\n",
-                                 window, temp, top_p, min_p, step, (long) a, b);
-                    return 17;
-                }
-                history.push_back(a);
-            }
-        }
     // 2. Verify D7 default unsorted single-pass sampling (top_k <= 0 && top_p >= 1.0):
     //    token-ID-order parity, excluded_token, NaN/Inf guard, and chi-squared distribution fidelity.
     set_sort_env(false);

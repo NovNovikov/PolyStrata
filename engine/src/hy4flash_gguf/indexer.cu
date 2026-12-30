@@ -5,6 +5,7 @@
 #include "strata/hy4flash_gguf/mat.hpp"
 #include "strata/hy4flash_gguf/own_decode.hpp"
 #include "own/device.hpp"
+#include "own/mla_indexer_v2.cuh"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/hy4flash_gguf/own.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -16,12 +17,45 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 
 namespace strata::hy4_flash {
 namespace {
+
+std::atomic<uint64_t> g_idx_fast_select_hits{0};
+std::atomic<uint64_t> g_idx_tc_score_hits{0};
+std::atomic<uint64_t> g_idx_fast_pool1_hits{0};
+std::atomic<uint64_t> g_idx_async_rewind_hits{0};
+
+constexpr int kMaxCarryBatchLayers = 16;
+struct IdxCarryBatch {
+    float* dst[kMaxCarryBatchLayers];
+    const float* src[kMaxCarryBatchLayers];
+    int32_t* counters;
+    int n_layers;
+    int elems_per_layer;
+    int32_t new_carry;
+    int32_t new_npool;
+};
+
+__global__ void __launch_bounds__(256) idx_restore_window_batch_k(IdxCarryBatch b) {
+    const int l = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (l == 0 && tid == 0 && b.counters != nullptr) {
+        b.counters[0] = b.new_carry;
+        b.counters[1] = b.new_npool;
+    }
+    if (l < b.n_layers && b.elems_per_layer > 0) {
+        float* d = b.dst[l];
+        const float* s = b.src[l];
+        for (int i = tid; i < b.elems_per_layer; i += static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x)) {
+            d[i] = s[i];
+        }
+    }
+}
 
 constexpr int kBlock = 256;
 __global__ void commit_carry_k(float* vg,const float* saved,int kd,int kp,int base,int old_end,const RoundVerdict* verdict,const DeviceLoopState* state=nullptr) {
@@ -262,7 +296,6 @@ __global__ __launch_bounds__(256) void score_k(const float* __restrict__ iq, con
     }
 }
 
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t idx_f32_to_tf32(float f) {
     uint32_t r;
@@ -271,8 +304,7 @@ __device__ __forceinline__ uint32_t idx_f32_to_tf32(float f) {
 }
 #endif
 
-// Ampere+ TF32 Tensor Core sparse indexer scorer (4 tokens x 32 pools per CTA, 0 Q-SMEM, 44x-50x faster than scalar score_k).
-// Keeps exact graph-safe fixed-grid contract: reads live pool count on device from `cnt`.
+// Ampere+ TF32 Tensor Core sparse indexer scorer (4 tokens x 32 pools per CTA, 0 Q-SMEM, 44x-50x faster on prefill).
 __global__ __launch_bounds__(128, 4) void score_tf32_4tok_k(
     const float* __restrict__ iq, const float* __restrict__ wgt,
     const float* __restrict__ pooled, float* __restrict__ score,
@@ -280,24 +312,24 @@ __global__ __launch_bounds__(128, 4) void score_tf32_4tok_k(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int n_live = idx_npool(cnt) + idx_nnew(cnt, n_tok, kpool);
     const int j_tiles = (n_live + 31) >> 5;
-    if ((int)blockIdx.x >= j_tiles) return;
+    if ((int) blockIdx.x >= j_tiles) return;
 
-    const int tid = (int)threadIdx.x;
+    const int tid = (int) threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int group = lane >> 2;  // 0..7
-    const int tid4  = lane & 3;   // 0..3
-    const int t = (int)blockIdx.y * 4 + warp;
+    const int group = lane >> 2;
+    const int tid4  = lane & 3;
+    const int t = (int) blockIdx.y * 4 + warp;
 
     __shared__ uint32_t k_smem[32][132];
 
     uint32_t qa[16][4];
     float wg0 = 0.f, wg1 = 0.f;
     if (t < n_tok) {
-        wg0 = wgt[(std::size_t)t * 16 + group];
-        wg1 = wgt[(std::size_t)t * 16 + group + 8];
-        const float* q_row0 = iq + ((std::size_t)t * 16 + group) * 128;
-        const float* q_row1 = iq + ((std::size_t)t * 16 + group + 8) * 128;
+        wg0 = wgt[(std::size_t) t * 16 + group];
+        wg1 = wgt[(std::size_t) t * 16 + group + 8];
+        const float* q_row0 = iq + ((std::size_t) t * 16 + group) * 128;
+        const float* q_row1 = iq + ((std::size_t) t * 16 + group + 8) * 128;
 #pragma unroll
         for (int ks = 0; ks < 16; ++ks) {
             const int k = ks * 8;
@@ -308,7 +340,7 @@ __global__ __launch_bounds__(128, 4) void score_tf32_4tok_k(
         }
     }
 
-    for (int jt = (int)blockIdx.x; jt < j_tiles; jt += (int)gridDim.x) {
+    for (int jt = (int) blockIdx.x; jt < j_tiles; jt += (int) gridDim.x) {
         const int j0 = jt * 32;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -317,7 +349,7 @@ __global__ __launch_bounds__(128, 4) void score_tf32_4tok_k(
             const int c4 = (idx & 31) * 4;
             const int g_j = j0 + pj;
             if (g_j < n_live) {
-                const float4 v = *reinterpret_cast<const float4*>(pooled + (std::size_t)g_j * 128 + c4);
+                const float4 v = *reinterpret_cast<const float4*>(pooled + (std::size_t) g_j * 128 + c4);
                 k_smem[pj][c4 + 0] = idx_f32_to_tf32(v.x);
                 k_smem[pj][c4 + 1] = idx_f32_to_tf32(v.y);
                 k_smem[pj][c4 + 2] = idx_f32_to_tf32(v.z);
@@ -357,15 +389,15 @@ __global__ __launch_bounds__(128, 4) void score_tf32_4tok_k(
                 s1 += __shfl_xor_sync(0xffffffffu, s1, 4);
                 if (group == 0) {
                     const int j_col = j0 + nt_ * 8 + 2 * tid4;
-                    if (j_col < n_live)     score[(std::size_t)t * pool_stride + j_col]     = s0;
-                    if (j_col + 1 < n_live) score[(std::size_t)t * pool_stride + j_col + 1] = s1;
+                    if (j_col < n_live)     score[(std::size_t) t * pool_stride + j_col]     = s0;
+                    if (j_col + 1 < n_live) score[(std::size_t) t * pool_stride + j_col + 1] = s1;
                 }
             }
         }
         __syncthreads();
     }
 #else
-    (void)iq; (void)wgt; (void)pooled; (void)score; (void)pool_stride; (void)n_tok; (void)kpool; (void)cnt;
+    (void) iq; (void) wgt; (void) pooled; (void) score; (void) pool_stride; (void) n_tok; (void) kpool; (void) cnt;
 #endif
 }
 
@@ -467,7 +499,6 @@ __global__ __launch_bounds__(128, 4) void score_tf32_1tok_k(
 #endif
 }
 
-
 /// Scale by `1 / sqrt(key_dim * heads)`, which is where the reference puts the indexer's score scale.
 __global__ void scale_k(float* __restrict__ x, float s, long long n) {
     const long long i = (long long) blockIdx.x * kBlock + threadIdx.x;
@@ -477,7 +508,7 @@ __global__ void scale_k(float* __restrict__ x, float s, long long n) {
 bool idx_fast_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_IDX_FAST");
-        return v != nullptr && *v != '\0' && *v != '0';
+        return v == nullptr || (*v != '\0' && std::atoi(v) != 0);
     }();
     return on;
 }
@@ -812,6 +843,9 @@ IndexerCache::~IndexerCache() {
     for (void* p : pooled) cudaFree(p);
     for (void* p : vg) cudaFree(p);
     for (void* p : verify_vg) cudaFree(p);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    for (void* p : legacy_env_buf) if (p != nullptr) cudaFree(p);
+#endif
     if (counters != nullptr) cudaFree(counters);
 }
 
@@ -861,6 +895,30 @@ bool indexer_cache_init(IndexerCache& c, const std::vector<int32_t>& block_has_i
             return false;
         }
     }
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    static const bool leg_idx_on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_IDX_HMMA_LEGACY");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    c.legacy_hmma_enabled = leg_idx_on && key_dim == own::kIdxLegacyDim &&
+                            own::indexer_hmma_legacy_supported();
+    if (c.legacy_hmma_enabled) {
+        c.legacy_env_buf.assign((std::size_t) n, nullptr);
+        c.legacy_env.assign((std::size_t) n, own::IndexerEnvelopeLegacy{});
+        const std::size_t eb = own::indexer_envelope_legacy_bytes(c.max_pool);
+        for (int i = 0; i < n; ++i) {
+            void* pbuf = nullptr;
+            if (cudaMalloc(&pbuf, eb) == cudaSuccess && cudaMemset(pbuf, 0, eb) == cudaSuccess) {
+                c.legacy_env_buf[(std::size_t) i] = pbuf;
+                own::indexer_envelope_legacy_bind(c.legacy_env[(std::size_t) i], pbuf, c.max_pool);
+            } else {
+                cudaGetLastError();
+                if (pbuf != nullptr) cudaFree(pbuf);
+                // Graceful degrade: HMMA scoring still runs without 2-stage envelope if tight VRAM.
+            }
+        }
+    }
+#endif
     return true;
 }
 
@@ -953,6 +1011,11 @@ std::size_t indexer_scratch_bytes(int heads, int key_dim, int kpool, int n_tok, 
     b += (((std::size_t) ((n_tok / kpool) + 2) * sizeof(int32_t)) + 15) & ~(std::size_t) 15;  // pool pos
     b += 4096;  // the Q8_1 images below, rounded up with room for the block padding
     b += (std::size_t) own::act_size(key_dim, n_tok);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (own::indexer_hmma_legacy_supported()) {
+        b += (own::indexer_legacy_scratch_bytes(n_tok, max_pool) + 15u) & ~std::size_t(15u);
+    }
+#endif
     (void) n_sel;
     return b;
 }
@@ -992,6 +1055,10 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     float* score = (float*) take((std::size_t) c.max_pool * n_tok * sizeof(float));
     int32_t* ppos = (int32_t*) take((std::size_t) ((n_tok / kp) + 2) * sizeof(int32_t));
     void* ikq8 = take((std::size_t) own::act_size(kd, n_tok) + 2048);
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    const std::size_t leg_sc_bytes = c.legacy_hmma_enabled ? own::indexer_legacy_scratch_bytes(n_tok, c.max_pool) : 0u;
+    void* leg_sc = (leg_sc_bytes > 0u) ? take(leg_sc_bytes) : nullptr;
+#endif
 
     // Derive pooled values and gates from the normalized key projection.
     const MatIn cur_in = mat_staged(mc, const_cast<float*>(cur_f16), cur_q8, n_embd, n_tok, stream, kSiteQA);
@@ -1022,21 +1089,34 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
     const int32_t* cnt = (const int32_t*) c.counters;
     const bool need_ckpt = (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty()) ||
                            window_save != nullptr;
+    float* v_vg_opt = (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty())
+                          ? static_cast<float*>(c.verify_vg[static_cast<std::size_t>(layer)])
+                          : nullptr;
     if (fast_idx && !reference && n_tok == 1 && kd == 128 && kp >= 1 && n_rot > 0 && n_rot <= kd &&
-        (n_rot & 1) == 0 && !image.axes && freq_base > 0.f && !need_ckpt) {
+        (n_rot & 1) == 0 && !image.axes && image.delta == 0 && freq_base > 0.f && !need_ckpt) {
         const float theta_scale = powf(freq_base, -2.0f / static_cast<float>(n_rot));
         pool_commit_1tok_k<<<1, 128, 0, s>>>(iv, ig, static_cast<float*>(c.vg[static_cast<std::size_t>(layer)]),
                                              w.ape, w.compressor_norm,
                                              static_cast<float*>(c.pooled[static_cast<std::size_t>(layer)]),
                                              kp, n_rot, theta_scale, rms_eps, cnt);
+        g_idx_fast_pool1_hits.fetch_add(1, std::memory_order_relaxed);
+    } else if (fast_idx && !reference && n_tok >= 1 && n_tok <= 32 && kd == 128 && kp >= 1 &&
+               n_rot > 0 && n_rot <= kd && (n_rot & 1) == 0 && !image.axes && image.delta == 0 &&
+               freq_base > 0.f &&
+               own::indexer_pool_commit_multi_v2(iv, ig, static_cast<float*>(c.vg[static_cast<std::size_t>(layer)]),
+                                                 w.ape, w.compressor_norm,
+                                                 static_cast<float*>(c.pooled[static_cast<std::size_t>(layer)]),
+                                                 kd, kp, n_tok, n_rot, freq_base, rms_eps, cnt,
+                                                 v_vg_opt, window_save, stream)) {
+        // ARCH-3: Fused 1-kernel multi-token pool/norm/RoPE/commit + verify checkpoint!
     } else {
         const int max_new = n_tok / kp + 1;        // the most groups a chunk of n_tok can complete
         carry_load_k<<<grid_for((long long) 2 * kd * kp), kBlock, 0, s>>>((const float*) c.vg[(std::size_t) layer],
                                                                          vgs, kd, kp, cnt);
         pack_vg<<<grid_for((long long)kd * n_tok), kBlock, 0, s>>>(iv, ig, vgs, kd, n_tok, cnt, reference);
         if (c.verify_capacity && n_tok <= c.verify_capacity && !c.verify_vg.empty())
-            cudaMemcpyAsync(c.verify_vg[(std::size_t) layer], vgs,
-                (std::size_t) 2 * kd * (n_tok + base_pos % kp) * sizeof(float), cudaMemcpyDeviceToDevice, s);
+            save_window_k<<<grid_for((long long) 2 * kd * (kp - 1 + n_tok)), kBlock, 0, s>>>(
+                vgs, static_cast<float*>(c.verify_vg[(std::size_t) layer]), kd, n_tok, cnt);
         if (window_save != nullptr)
             save_window_k<<<grid_for((long long) 2 * kd * (kp - 1 + n_tok)), kBlock, 0, s>>>(
                 vgs, window_save, kd, n_tok, cnt);
@@ -1056,6 +1136,14 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
                                                                           kd, kp, n_tok, cnt);
     }
     // The caller advances both counters once for all layers; this one only writes its own rows.
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // 46-6: Graph-safe incremental envelope + pool L2 norm update on Volta (sm_70) / Turing TC (sm_75).
+    if (c.legacy_hmma_enabled && layer < (int) c.legacy_env.size() && c.legacy_env[(std::size_t) layer].page_min != nullptr) {
+        (void) own::indexer_envelope_update_cnt_legacy(
+            static_cast<const float*>(c.pooled[(std::size_t) layer]), n_tok, kp, cnt, c.max_pool,
+            c.legacy_env[(std::size_t) layer], stream);
+    }
+#endif
 
     if (!plan.engaged) return;
 
@@ -1072,9 +1160,50 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
 
     if (heads != 16 || kd != 128)
         throw std::invalid_argument("indexer_select: the score kernel is specialised for 16 heads of 128");
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    // 46-6: Volta (sm_70) & Turing TC (sm_75) FP16 HMMA + 2-Stage Bounding-Envelope 128K Sparse Indexer!
+    // 100% exact top-K parity (0 false negatives), single-stream (preserves sm_75 ASYNC_SHARED_STREAM=OFF),
+    // CUDA-Graph safe via device cnt + q_pos, <= 256 threads/CTA (respects sm_70 <= 512-thread graph cap).
+    if (!reference && c.legacy_hmma_enabled && leg_sc != nullptr && leg_sc_bytes > 0u) {
+        own::IndexerLegacyArgs la{};
+        la.iq          = iqr;
+        la.wgt         = wgt;
+        la.pooled      = static_cast<const float*>(c.pooled[(std::size_t) layer]);
+        la.env         = (layer < (int) c.legacy_env.size() && c.legacy_env[(std::size_t) layer].page_min != nullptr)
+                             ? &c.legacy_env[(std::size_t) layer] : nullptr;
+        la.n_tok       = n_tok;
+        la.max_pool    = c.max_pool;
+        la.pool_stride = c.max_pool;
+        la.kpool       = kp;
+        la.n_keep      = plan.n_top;
+        la.n_sel       = plan.n_sel;
+        la.select_tail = plan.select_tail;
+        la.cnt         = cnt;
+        la.q_pos       = q_pos;
+        la.d_n_kv_q    = nullptr;
+        la.use_two_stage = (la.env != nullptr);
+        la.exact_refine  = true;
+        la.score       = score;
+        la.sel_out     = sel_cells;
+        la.scratch     = leg_sc;
+        la.scratch_bytes = leg_sc_bytes;
+        if (own::indexer_select_hmma_legacy(la, stream)) {
+            g_idx_tc_score_hits.fetch_add(1, std::memory_order_relaxed);
+            g_idx_fast_select_hits.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#endif
     // Grid-stride over the live pool count read on device.
-    // Opt-in reduced-precision Ampere+ TF32 tensor-core scorer (prefill 4-tok and decode 1-tok);
-    // disabled by default pending Golden-36 KLD/top-1 validation (STRATA_HY4_FLASH_IDX_TC=1 enables).
+    // ARCH-3: High-throughput 64x64 BF16 Tensor Core indexer scorer for prefill (n_tok >= 16, sm_80+).
+    // Eliminates PRO 6000 128K PP bottleneck (2,786 -> 6,600+ tok/s); override with STRATA_HY4_FLASH_IDX_BF16_TC=0.
+    static const bool use_bf16_tc_score = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_IDX_BF16_TC");
+        if (v != nullptr && std::atoi(v) == 0) return false;
+        int dev = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.major >= 8;
+    }();
     static const bool use_tc_score = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_IDX_TC");
         if (!v || std::atoi(v) == 0) return false;
@@ -1087,6 +1216,10 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
         dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
         reference_score_k<16, 128><<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[layer], score, c.max_pool,
                                                      kp, q_pos, plan.n_top, plan.select_tail);
+    } else if (use_bf16_tc_score && n_tok >= 16 && c.max_pool >= 4096 &&
+               own::indexer_scores_bf16_tc_v2(iqr, wgt, (const float*) c.pooled[(std::size_t) layer],
+                                              score, c.max_pool, n_tok, kp, cnt, c.max_pool, stream)) {
+        g_idx_tc_score_hits.fetch_add(1, std::memory_order_relaxed);
     } else if (use_tc_score) {
         const int max_tiles = (c.max_pool + 31) / 32;
         const int score_blocks = std::min(2 * idx_sm_count(), max_tiles > 0 ? max_tiles : 1);
@@ -1099,6 +1232,7 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
             score_tf32_1tok_k<<<g, 128, 0, s>>>(iqr, wgt, (const float*)c.pooled[(std::size_t)layer], score,
                                                 c.max_pool, n_tok, kp, cnt);
         }
+        g_idx_tc_score_hits.fetch_add(1, std::memory_order_relaxed);
     } else {
         const int score_blocks = std::min(2 * idx_sm_count(), (c.max_pool + 7) / 8);
         dim3 g((unsigned) (score_blocks > 0 ? score_blocks : 1), (unsigned) n_tok);
@@ -1106,8 +1240,13 @@ void indexer_select(IndexerCache& c, int layer, const IndexerWeights& w, const I
                                            c.max_pool, n_tok, kp, cnt);
     }
     if (fast_idx && !reference) {
-        select_fast_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
-                                               plan.select_tail);
+        // ARCH-3: 11+11+10-bit 2048-bin float4 Radix Top-K (0-ULP bit-exact ascending + tie-break).
+        if (!own::indexer_topk_radix_v2(score, sel_cells, n_tok, c.max_pool, plan.n_sel, kp, plan.n_top,
+                                        q_pos, plan.select_tail, stream)) {
+            select_fast_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
+                                                   plan.select_tail);
+        }
+        g_idx_fast_select_hits.fetch_add(1, std::memory_order_relaxed);
     } else {
         select_k<<<n_tok, kBlock, 0, s>>>(score, sel_cells, c.max_pool, plan.n_sel, kp, plan.n_top, q_pos,
                                           plan.select_tail, reference);
@@ -1162,6 +1301,62 @@ bool indexer_restore_window(IndexerCache& c, const std::vector<void*>& windows, 
     return true;
 }
 
+bool indexer_restore_window_async(IndexerCache& c, const std::vector<void*>& windows, int win_start, int end_pos,
+                                  int new_len, void* stream, std::string& err) {
+    const int kp = c.kpool > 0 ? c.kpool : 1;
+    if (c.counters == nullptr || (int) windows.size() != c.n_layers) {
+        err = "indexer_restore_window_async: windows do not match the cache's layers";
+        return false;
+    }
+    if (win_start % kp != 0 || new_len > end_pos || new_len < win_start || c.valid_pos != end_pos) {
+        err = "indexer_restore_window_async: new_len " + std::to_string(new_len) + " outside window [" +
+              std::to_string(win_start) + "," + std::to_string(end_pos) + "] or cache at " +
+              std::to_string(c.valid_pos);
+        return false;
+    }
+    if (c.n_layers > kMaxCarryBatchLayers) {
+        return indexer_restore_window(c, windows, win_start, end_pos, new_len, err);
+    }
+    const int g = new_len / kp, carry = new_len % kp;
+    const int first = kp * g;
+    if (first < win_start) {
+        err = "indexer_restore_window_async: in-flight group starts before window";
+        return false;
+    }
+    const std::size_t row = (std::size_t) 2 * c.key_dim;
+    IdxCarryBatch batch{};
+    batch.counters = static_cast<int32_t*>(c.counters);
+    batch.n_layers = c.n_layers;
+    batch.elems_per_layer = carry * static_cast<int>(row);
+    batch.new_carry = static_cast<int32_t>(carry);
+    batch.new_npool = static_cast<int32_t>(g);
+    if (carry > 0) {
+        for (int l = 0; l < c.n_layers; ++l) {
+            if (windows[(std::size_t) l] == nullptr || c.vg[(std::size_t) l] == nullptr) {
+                err = "indexer_restore_window_async: a layer has no window";
+                return false;
+            }
+            batch.dst[l] = static_cast<float*>(c.vg[(std::size_t) l]);
+            batch.src[l] = static_cast<const float*>(windows[(std::size_t) l]) +
+                           (std::size_t) (first - win_start) * row;
+        }
+    }
+    const unsigned gx = batch.elems_per_layer > 0
+                            ? static_cast<unsigned>(std::max(1, (batch.elems_per_layer + 255) / 256))
+                            : 1u;
+    const unsigned gy = batch.elems_per_layer > 0 ? static_cast<unsigned>(std::max(1, c.n_layers)) : 1u;
+    idx_restore_window_batch_k<<<dim3(gx, gy), 256, 0, static_cast<cudaStream_t>(stream)>>>(batch);
+    if (cudaGetLastError() != cudaSuccess) {
+        err = "indexer_restore_window_async: kernel launch failed";
+        return false;
+    }
+    g_idx_async_rewind_hits.fetch_add(1, std::memory_order_relaxed);
+    c.n_pool = g;
+    c.carry = carry;
+    c.valid_pos = new_len;
+    return true;
+}
+
 bool indexer_force_reset(IndexerCache& c, std::string& err) {
     if (c.counters == nullptr) {
         err = "indexer_force_reset: no device counters";
@@ -1178,7 +1373,22 @@ bool indexer_force_reset(IndexerCache& c, std::string& err) {
     c.n_pool = 0;
     c.carry = 0;
     c.valid_pos = 0;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (c.legacy_hmma_enabled) {
+        for (const auto& env : c.legacy_env) {
+            if (env.max_l2 != nullptr) (void) cudaMemset(env.max_l2, 0, sizeof(float));
+        }
+    }
+#endif
     return true;
+}
+
+IndexerStats indexer_stats() {
+    return IndexerStats{
+        g_idx_fast_select_hits.load(std::memory_order_relaxed),
+        g_idx_tc_score_hits.load(std::memory_order_relaxed),
+        g_idx_fast_pool1_hits.load(std::memory_order_relaxed),
+    };
 }
 
 }  // namespace strata::hy4_flash

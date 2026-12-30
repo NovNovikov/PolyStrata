@@ -41,7 +41,7 @@ public:
     Value resolve(const ProjectionKey& key, const std::vector<uint8_t>& source, int dim,
                   const fs::path& dir, uint64_t disk_bytes, size_t kv_count,
                   ProjectionOrigin& origin, std::string& err, const Poll& poll, Encode&& encode, bool write_disk = true,
-                  const ProjectionProtection& protect = {}, Store* borrowed = nullptr,bool finite_only=false) {
+                  const ProjectionProtection& protect = {}, Store* borrowed = nullptr,bool finite_only=false,bool preserve_transient=false) {
         err.clear();
         bool cancelled = false;
         const auto alive = [&] {
@@ -58,7 +58,7 @@ public:
                 std::unique_ptr<Store> owned;
                 if(!borrowed) owned=std::make_unique<Store>(dir,disk_bytes,kv_count);
                 Store& store=borrowed?*borrowed:*owned;
-                if (auto value = store.read_projection(key,source,dim,alive,finite_only)) return {std::move(value), true};
+                if (auto value = store.read_projection(key,source,dim,alive,finite_only,preserve_transient)) return {std::move(value), true};
                 const bool saved = write_disk && write_if_missing && alive() &&
                     store.save_projection(key, *write_if_missing, alive, protect);
                 return {{}, saved};
@@ -151,7 +151,7 @@ public:
                            const fs::path& dir, uint64_t disk_bytes, size_t kv_count,
                            const ProjectionProtection& protect, bool write_disk,
                            PreparedImageProjection& out, ProjectionOrigin& origin, const Poll& poll,
-                           Store* borrowed = nullptr,bool finite_only=false) {
+                           Store* borrowed = nullptr,bool finite_only=false,bool preserve_transient=false) {
         const auto it = std::find_if(active_.begin(), active_.end(), [&](const auto& item) {
             return item.projection_key == key && item.elements ==
                 static_cast<uint64_t>(item.span.end) * dim;
@@ -168,7 +168,7 @@ public:
             std::unique_ptr<Store> owned;
             if(!borrowed)owned=std::make_unique<Store>(dir,disk_bytes,kv_count);
             Store& store=borrowed?*borrowed:*owned;
-            if (store.read_projection(key,source,dim,poll,finite_only)) return true;
+            if (store.read_projection(key,source,dim,poll,finite_only,preserve_transient)) return true;
             if (store.can_admit_projection(out.elements * sizeof(float), protect) &&
                 !(poll && !poll())) {
                 ImageProjection image;
@@ -372,7 +372,7 @@ bool prepare_projection_sources(ProjectionCache& cache, const std::string& conte
                          ProjectionPreparation& stats, std::string& err, const Poll& poll, Encode&& encode,
                          uint64_t ram_limit = kMaxProjectedRowsBytes,
                          uint64_t scratch_limit = uint64_t{1} << 30, bool write_disk = true,
-                         bool retain = true, Store* borrowed = nullptr,bool finite_only=false) {
+                         bool retain = true, Store* borrowed = nullptr,bool finite_only=false,bool preserve_transient=false) {
     out.clear();
     err.clear();
     stats = {};
@@ -450,9 +450,9 @@ bool prepare_projection_sources(ProjectionCache& cache, const std::string& conte
         ProjectionOrigin where{};
         PreparedImageProjection result;
         if (!cache.active_projection(src.key, bytes, dim, dir, disk_bytes, kv_count, protect,
-                                     write_disk,result,where,poll,borrowed,finite_only)) {
+                                     write_disk,result,where,poll,borrowed,finite_only,preserve_transient)) {
             auto image = cache.resolve(src.key, bytes, dim, dir, disk_bytes, kv_count, where, err, poll,
-                                       encode,write_disk,protect,borrowed,finite_only);
+                                       encode,write_disk,protect,borrowed,finite_only,preserve_transient);
             if (!image) return false;
             result = prepared_projection(src.key, image);
         }

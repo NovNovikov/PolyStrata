@@ -11,13 +11,12 @@ from strata_cli.launch import settings as S
 from strata_control import engine_component as ec, hy4_flash
 
 GGUF_MARK = b"HY4_FLASH_EXPERT_HOST mode="
-RETAINED_MARK = b"HY4_FLASH_RESIDENT storage=full-ram"
 EXE_NAME = "strata.exe" if os.name == "nt" else "strata"
 
 
-def make_exe(path, gguf: bool, *, retained: bool = True) -> object:
+def make_exe(path, gguf: bool) -> object:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(b"\0" * 64 + ((GGUF_MARK + (RETAINED_MARK if retained else b"")) if gguf else b"plain engine") + b"\0" * 64)
+    path.write_bytes(b"\0" * 64 + (GGUF_MARK if gguf else b"plain engine") + b"\0" * 64)
     path.chmod(0o755)
     return path
 
@@ -63,7 +62,7 @@ def test_engine_path_and_strata_bin_win_and_nothing_else_is_tried(tmp_path, monk
 
 def test_the_engine_with_the_hy4_gguf_engine_wins_over_one_without(tmp_path, monkeypatch):
     src = tmp_path / "repo" / "terminal"
-    make_exe(src / "build" / EXE_NAME, True, retained=False)                       # stock GGUF, not retained
+    make_exe(src / "build" / EXE_NAME, False)                                    # an old source build
     installed = make_exe(tmp_path / "inst" / EXE_NAME, True)
     monkeypatch.setattr(hy4_flash, "installed_engine", lambda: installed)
     assert hy4_flash.find_engine(S.LaunchSettings(), src) == installed.resolve()
@@ -80,7 +79,7 @@ def test_an_engine_without_the_hy4_gguf_engine_is_refused_by_name(tmp_path, monk
 
 
 def test_no_engine_at_all_says_how_to_get_one(tmp_path):
-    with pytest.raises(ValueError, match="PolyStrata executable.*--engine-path"):
+    with pytest.raises(ValueError, match="strata update"):
         hy4_flash.engine_path(S.LaunchSettings(), tmp_path / "terminal")
 
 

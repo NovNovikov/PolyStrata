@@ -53,7 +53,8 @@ inline bool decode_image_bundle(std::string_view hex, std::string& path) {
 inline bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, bool& keep_turn,
                       bool& reuse_prompt, bool& ignore_eos, bool cvec_active, std::vector<int>& marks,
                       bool& use_disk, std::vector<std::int32_t>& ids, std::string& picture_path,
-                      std::string& err) {
+                      std::string& err, std::vector<std::int32_t>* predictions=nullptr) {
+    if(predictions)predictions->clear();
     std::vector<std::string_view> f;
     const std::string_view input = line;
     for (std::size_t i = 0; i < input.size();) {
@@ -114,6 +115,14 @@ inline bool parse_gen(const std::string& line, int& max_new, SamplerConfig& sc, 
         else if (k == "ignore_eos") valid = gen_bit(v, ignore_eos);
         else if (k == "ckpt") valid = gen_bit(v, keep_turn);
         else if (k == "seed") valid = gen_number(v, sc.seed);
+        else if(k=="prediction" && predictions){
+            for(std::size_t at=0;at<v.size();){
+                auto end=v.find(',',at);if(end==std::string_view::npos)end=v.size();
+                int32_t id=0;if(!gen_number(v.substr(at,end-at),id)||id<0){err="GEN invalid prediction";return false;}
+                predictions->push_back(id);at=end+1;
+            }
+            if(v.empty()||v.back()==','){err="GEN invalid prediction";return false;}
+        }
         else if (k == "hck") {
             use_disk = true;
             if (v != "read") {
