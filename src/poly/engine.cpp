@@ -1545,7 +1545,7 @@ float Engine::shape_f(const char* key) const {
 void Engine::load_shape() {
     const MetaValue* nextn = meta_in(*gg_, "nextn_predict_layers");
     n_layer_ = shape_i("block_count") - (nextn ? (int) nextn->u : 0);
-    if (opt_.draft && opt_.window != 1) {
+    if (opt_.draft && opt_.window != 1 && opt_.mimo_dflash.empty()) {
         const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
         if (nextn && nextn->u == 1 && gg_->find(probe)) block_ = gg_.get();
         else if (dg_ && dg_->find(probe)) block_ = dg_.get();
@@ -1653,7 +1653,25 @@ void Engine::load_moe(int il, bool shared) {
 }
 
 // The engine for a model file: its general.architecture says which.
-std::unique_ptr<Engine> Engine::open(const Options& o) {
+std::unique_ptr<Engine> Engine::open(const Options& o, bool dflash_preflight) {
+    if (dflash_preflight && o.mimo_dflash.empty())
+        throw std::runtime_error("--mimo-dflash-preflight requires --mimo-dflash FILE");
+    if (!o.mimo_dflash.empty()) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(HIP_VERSION) && !defined(STRATA_USE_HIP)
+        if (!o.layer_split.empty() || o.batch)
+            throw std::runtime_error("--mimo-dflash requires one GPU and serial requests (no --layer-split or --batch)");
+        if (!o.draft || !o.draft_model.empty())
+            throw std::runtime_error("--mimo-dflash cannot be combined with --draft-model or --no-draft");
+        if (o.dump || o.window == 1 || o.prompt_batch == 1 || o.read_chunk_tokens == 1)
+            throw std::runtime_error("--mimo-dflash needs a decode window and a prompt batch of at least two");
+        if (o.compact_graphs)
+            throw std::runtime_error("--mimo-dflash does not support --compact-graphs; regular CUDA graphs are supported");
+        if (o.tail_skip || o.skip_weight > 0)
+            throw std::runtime_error("--mimo-dflash requires exact target routing (no --tail-skip or --skip-weight)");
+#else
+        throw std::runtime_error("--mimo-dflash currently requires the CUDA backend");
+#endif
+    }
     if (o.coalesce_expert_dma && !o.no_disk)
         throw std::runtime_error("--coalesce-expert-dma requires --no-disk");
     if (o.no_disk_expert_exchange && !o.no_disk)
@@ -1674,6 +1692,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     const Shards file(o.model, !o.no_disk);
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
+    if (!o.mimo_dflash.empty() && name != "mimo2")
+        throw std::runtime_error("--mimo-dflash requires a MiMo-V2.6-Flash (mimo2) target");
     if (o.no_disk_exchange_cache_rows && name != "mimo2")
         throw std::runtime_error("--no-disk-exchange-cache-rows is currently supported only for MiMo");
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
@@ -1717,7 +1737,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     }
     if (starts.empty()) {
         std::unique_ptr<Engine> engine = make();
-        engine->load(o);
+        engine->load(o, dflash_preflight);
         return engine;
     }
 
@@ -1774,7 +1794,8 @@ std::string Engine::checkpoint_identity() const {
     if (!checkpoint_identity_required() || !checkpoint_sources_current()) return {};
     CheckpointKey key;
     // Bump when MiMo changes the meaning or packing of persisted hidden/KV state (including MTP hn_).
-    key.text("poly-mimo2-state/pre-output-norm/v1");
+    key.text(opt_.mimo_dflash.empty() ? "poly-mimo2-state/pre-output-norm/v1" :
+                                      "poly-mimo2-state/dflash-fp16-tail/v1");
 #if defined(STRATA_GPU_METAL)
     key.text("metal");
 #elif defined(STRATA_USE_HIP)
@@ -1786,6 +1807,8 @@ std::string Engine::checkpoint_identity() const {
 #endif
     for (const Engine* e = this; e; e = e->next_.get()) {
         const auto& o = e->opt_;
+        if (!o.mimo_dflash.empty())
+            mimo_dflash::stamp_policy(key, o, e->asked_reserve_mib_, e->freeze_experts_asked_);
         // Drop-a-routed-expert modes can change the function of a token as the expert cache evolves.
         // Its live residency map is not part of this disk state.
         if (o.tail_skip || o.skip_weight > 0) return {};
@@ -1815,6 +1838,7 @@ std::string Engine::checkpoint_identity() const {
 }
 
 const Shards& Engine::home(const TensorInfo& t) const {
+    if (!opt_.mimo_dflash.empty() && dg_ && dg_->find(t.name) == &t) return *dg_;
     return block_ && gg_->find(t.name) != &t ? *block_ : *gg_;
 }
 
@@ -3255,7 +3279,7 @@ void Engine::follow(int written) {
     }
 }
 
-void Engine::load(const Options& o) {
+void Engine::load(const Options& o, bool dflash_preflight) {
 #if defined(STRATA_GPU_METAL)
     gpu::metal::set_optimize(o.metal_optimize);
     gpu::metal::set_scoped_residency(o.metal_balanced);
@@ -3312,7 +3336,9 @@ void Engine::load(const Options& o) {
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
     gg_ = std::make_unique<Shards>(opt_.model, !opt_.no_disk);
-    if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1)
+    if (!opt_.mimo_dflash.empty())
+        dg_ = std::make_unique<Shards>(opt_.mimo_dflash, !opt_.no_disk);
+    else if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1)
         dg_ = std::make_unique<Shards>(opt_.draft_model, !opt_.no_disk);
 #if defined(STRATA_GPU_METAL)
     if (opt_.kv_format == KvFmt::kAuto) {
@@ -3327,12 +3353,13 @@ void Engine::load(const Options& o) {
     }
 #endif
     load_geometry();
+    if (dflash_preflight) return; // validate the actual startup configuration without opening a CUDA context
 #if defined(STRATA_GPU_METAL)
     std::fprintf(stderr, "strata-poly: Metal optimize=%s memory=%s kv=%s\n",
                  opt_.metal_optimize ? "on" : "off", opt_.metal_balanced ? "balanced" : "legacy",
                  opt_.kv_format == KvFmt::kQ8_0 ? "q8_0" : "fp16");
 #endif
-    if (block_ != dg_.get()) dg_.reset();
+    if (opt_.mimo_dflash.empty() && block_ != dg_.get()) dg_.reset();
     if (checkpoint_identity_required()) {
         CheckpointKey inputs;
         bool proven = true;
@@ -3473,6 +3500,7 @@ void Engine::load(const Options& o) {
                              kAnyMat);
         }
         if (draft_) load_drafter();
+        if (!opt_.mimo_dflash.empty()) load_mimo_dflash();
         if (pass == 0) {
             dense_bytes_ = dense_at_;
             dense_ = (uint8_t*) dmalloc(dense_bytes_ + 256, "the dense weights");
@@ -3487,15 +3515,18 @@ void Engine::load(const Options& o) {
     // of eight.  The layers are counted by now.
     if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
+    if (!opt_.mimo_dflash.empty() && opt_.read_chunk_tokens > 0)
+        opt_.window = std::min(opt_.window, opt_.read_chunk_tokens);
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is
     // one more such call a round.  With every expert on an RTX PRO 6000 Clover wrote 157 tokens/s after a 30K prompt
     // with its blocks and 204 without, and the policy asked for few (docs/BACKENDS.md).
     const char* bg = std::getenv("STRATA_BLOCK_GUESS");
-    block_guess_ = bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && opt_.window > 1 && block_mask() >= 0 &&
+    block_guess_ = bg && std::atoi(bg) == 1 && !draft_ && opt_.mimo_dflash.empty() && opt_.draft && opt_.window > 1 && block_mask() >= 0 &&
                    !split_;
     if (block_guess_) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
     alloc();
+    if (!opt_.mimo_dflash.empty()) alloc_mimo_dflash();
     prepare_compact_graphs(); // real execution storage is charged before permanent experts take the remaining VRAM
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
     if (opt_.no_disk) load_resident_experts();
@@ -3842,7 +3873,8 @@ void Engine::alloc() {
 
     const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "xq_ (quantized activations)");
-    q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "q8_ (quantized weights)");
+    const size_t quant_rows = opt_.mimo_dflash.empty() ? n : std::max(n, size_t(mimo_dflash::kBlock));
+    q8_ = dmalloc(quant_rows * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "q8_ (quantized weights)");
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
     const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
@@ -3970,6 +4002,7 @@ void Engine::reset() {
     ck(PA_ZERO(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = 0;
     ahead_pos_ = -1;
+    if (!opt_.mimo_dflash.empty()) { win_ = 0; reset_dflash(); }
     if (next_) next_->reset();
 }
 
@@ -3992,10 +4025,14 @@ void Engine::refreeze_experts() {
 void Engine::save_state(uint8_t* dst) {
     audit::HostSpan audit_span(__FILE__, __LINE__, "checkpoint-save");
     OnCard here(device_, split_);
-    ck(PA_WAIT_STREAM(cs(st_)), "save state");
+    const auto pending = PA_WAIT_STREAM(cs(st_));
+    if (!opt_.mimo_dflash.empty() && pending != cudaSuccess)
+        throw Mimo2AttentionError(std::string("MiMo DFlash checkpoint GPU wait: ") + cudaGetErrorString(pending));
+    ck(pending, "save state");
     for (int il = 0; il < (int) layers_.size(); ++il)
         if (runs(il)) save_layer(il, pos_, dst);
     save_last(dst);
+    if (!opt_.mimo_dflash.empty()) save_dflash(pos_, dst);
     if (next_) next_->save_state(dst + card_state_bytes());
 }
 
@@ -4016,6 +4053,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     load_extra(src + state_n_ * sizeof(float), pos);
     pos_ = pos;
     ahead_pos_ = -1;
+    if (!opt_.mimo_dflash.empty()) win_ = 0;
     if (next_) next_->load_state(src + card_state_bytes(), pos);
 }
 
@@ -5782,6 +5820,8 @@ void Engine::run(const int32_t* tokens, int n) {
     if (opt_.no_disk_expert_exchange) exchange_available();
     cover(pos_ + n);
 
+    const bool df = !opt_.mimo_dflash.empty();
+    if (df) start_dflash_call(pos_, n);
     // h_r_ and h_cpu_ may still be the source of the previous call's copies
     ck(PA_WAIT_STREAM(cs(st_)), "eval");
 #ifdef STRATA_GPU_PHASE_PROBE
@@ -5863,7 +5903,8 @@ void Engine::run(const int32_t* tokens, int n) {
 #endif
         if (replay && L.fixed) replayed(L.heads, head, [&] { layer_head(L, il, m); }, "head", il, m);
         else layer_head(L, il, m);
-        if (!L.moe || batched(L, m)) return;
+        if (!L.moe) { if (df) tap_dflash(il, pos_, m); return; }
+        if (batched(L, m)) return;
         ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
         if (replay) replayed(L.shared, rec, [&] { moe_shared(L, il, m); }, "shared", il, m);
         else moe_shared(L, il, m);
@@ -5874,6 +5915,7 @@ void Engine::run(const int32_t* tokens, int n) {
         dbg("ffn", il, fo_, n_embd_);
         if (replay && L.fixed) replayed(L.tail, rec, [&] { layer_tail(L, il, m); }, "tail", il, m);
         else layer_tail(L, il, m);
+        if (df) tap_dflash(il, pos_, m);
     };
 
     // A window's tokens, with experts on the CPU, go through the layers together or in two halves, one behind
@@ -5990,10 +6032,11 @@ void Engine::run(const int32_t* tokens, int n) {
         audit::Scope audit_layer(nullptr, il, -1, n);
                     Layer& L = layers_[(size_t) il];
                     layer_head(L, il, n);
-                    if (!L.moe) continue;
+                    if (!L.moe) { if (df) tap_dflash(il, pos_, n); continue; }
                     moe_shared(L, il, n);
                     moe_card(L, il, n);
                     layer_tail(L, il, n);
+                    if (df) tap_dflash(il, pos_, n);
                 }
             });
         ck(PA_GRAPH_LAUNCH((cudaGraphExec_t) pass, cs(st_)), "layer graph");
@@ -6236,6 +6279,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     }
     // behind the logits: the caller has them while the card does this
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
+    if (!opt_.mimo_dflash.empty()) commit_dflash(pos_, n);
     pos_ += n;
     stats_.tokens += n;
 }
@@ -6314,7 +6358,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         share = [&, to](int done, int of) { return (*asked)(lo_ * of + done * (to - lo_), n_layer_ * of); };
         return (const std::function<bool(int, int)>*) &share;
     };
-    if (n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead) {
+    const bool df = !opt_.mimo_dflash.empty();
+    const bool sequential = n_calls == 1 || !mmq_ || all_cached() || n < opt_.stage_ahead;
+    if (sequential || (df && !start_dflash_read(pos_, n, marks, n_marks))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
         // it.  Each card runs the calls as eval() does, in the same order.
@@ -6344,6 +6390,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         behind.wait();
         return true;
     }
+    struct EndDFlashRead {
+        Engine* engine;
+        ~EndDFlashRead() { if (engine) engine->finish_dflash_read(); }
+    } end_df{df ? this : nullptr};
     widen_stage();
     turn = share_to(hi_);
     if (pos_ + n > opt_.max_context)
@@ -6408,7 +6458,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         fetch(1);
     }
     // a turn for each layer, and one for the model's output, which the draft block keeps a row of
-    const int turns = hi_ - lo_ + (draft_ ? 1 : 0);
+    const int turns = hi_ - lo_ + ((draft_ || df) ? 1 : 0);
     shared_ahead_ = true;
     try {
         for (int k = 0; k < turns; ++k) {
@@ -6432,9 +6482,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 r_ = half(c);
                 pos_ = pos0 + call.at;
                 tok_ = tokens + call.at;
-                if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[c % 2], 0), "read");
+                if (host && !(df && il == n_layer_))
+                    ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[c % 2], 0), "read");
                 if (il < n_layer_) {
                     layer(il, call.m);
+                    if (df) tap_dflash(il, pos_, call.m);
+                } else if (df) {
+                    commit_dflash(pos_, call.m);
                 } else {
                     target_tail_rows(0, call.m, false);
                     draft_rows(tokens + call.at, ahead_pos_ == pos_ && tokens[call.at] == ahead_tok_ ? 1 : 0, call.m);
@@ -6447,12 +6501,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     if (k == turns - 1) {   // what no turn is for: a layer behind the model's, the last output
                         for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, state);
                         save_last(state);
+                        if (df) save_dflash(pos, state);
                     }
                 }
                 // The card's work on the next call starts now.  This call's rows leave beside it, unless this was
                 // the last turn, and the half is the next call's that uses it: the one two on, or the one with
                 // this half at the next turn.  After the last turn the next card reads them.
-                const bool last = k == turns - 1, out = last && next_;
+                // The DFlash checkpoint turn only reads the captured feature bands, not the target residuals.
+                if (df && il == n_layer_) continue;
+                const bool last = k == turns - 1 || (df && il + 1 == n_layer_), out = last && next_;
                 if (!host || (last && c + 2 >= n_calls && !out)) continue;
                 ck(cudaEventRecord((cudaEvent_t) ev_out_[c % 2], cs(st_)), "read");
                 ck(cudaStreamWaitEvent(cs(rs_), (cudaEvent_t) ev_out_[c % 2], 0), "read");
@@ -6465,6 +6522,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
         if (host) wait_rows();
+        if (df && PA_WAIT_STREAM(cs(st_)) != cudaSuccess)
+            throw Mimo2AttentionError("MiMo DFlash: prefill context stream did not complete");
         if (next_ && !host) {   // the rows are in r_, a call's in each half
             float* h = pass_rows(n);
             for (int c = 0; c < n_calls; ++c)
@@ -6600,6 +6659,8 @@ void Engine::keep(int n) {
                            cudaMemcpyDeviceToDevice, cs(st_)),
            "keep");
         if (from < n) {
+            if (!opt_.mimo_dflash.empty())
+                throw Mimo2AttentionError("MiMo DFlash: unexpected verifier replay would discard accepted taps");
             pos_ += from;
             try {
                 run(win_tok_ + from, n - from);
@@ -6611,6 +6672,7 @@ void Engine::keep(int n) {
         }
     }
     if (draft_) draft_rows(win_tok_, ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0, n);
+    if (!opt_.mimo_dflash.empty()) commit_dflash(pos_, n);
     if (next_) next_->keep(n);
     pos_ += n;
     stats_.tokens += n;
@@ -6733,10 +6795,11 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     audit::Scope audit_draft(nullptr, -2, -1, 1, "draft");
     if (next_) return next_->draft(token, i, prob);   // the last card has the draft block
     OnCard here(device_, split_);
-    if (!draft_ && !block_guess_) throw std::logic_error("draft: this model has no block that guesses ahead");
+    if (!draft_ && !block_guess_ && opt_.mimo_dflash.empty()) throw std::logic_error("draft: this model has no block that guesses ahead");
     if (token < 0 || token >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
     if (i < 0 || pos_ + i >= opt_.max_context) throw std::logic_error("draft: the position is outside the context");
     const auto loan_operation = protect_resident_rows();
+    if (!opt_.mimo_dflash.empty()) return propose_dflash(token, i, prob);
     if (block_guess_) {
         if (i == 0) guess_block(token);
         *prob = i < block_n_ ? h_block_[i].prob : 0.f;

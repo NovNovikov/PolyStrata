@@ -140,6 +140,21 @@ Cases cases() {
 
 #ifndef GUESSES_TEST_NO_MAIN
 int main() {
+    {
+        DraftPolicy p(8);
+        p.observe(false, 1, 0, 0, 25.0);
+        Guesses incremental, bundled;
+        // Same first ask and verification time, but the DFlash block's later offer is already computed.
+        for (auto* g : {&incremental, &bundled}) {
+            const bool all = g == &bundled;
+            check(g->begin(true, p, all), "initial draft measurement", 0);
+            check(g->wants(0) && g->takes(0, .6, 14), "first guess worth verifying", 0);
+            g->end(2, 1, 27, false);
+            check(g->begin(true, p, all), "second draft measurement", 0);
+            check(g->wants(0) && g->takes(0, .6, 14), "first ask cost applies on each round", 0);
+            check(g->wants(1) == all, "do not double-charge a precomputed second offer", 0);
+        }
+    }
     const Cases c = cases<Guesses>();
     const double alone = 1000.0 / Machine().one;   // tokens a second without a guess
     check(c.steady > 0.8, "on a machine as it is, most rounds have a guess", c.steady);

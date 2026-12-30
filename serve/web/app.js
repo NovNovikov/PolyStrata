@@ -447,7 +447,7 @@ function renderAbout(eng, hw, st, mem) {
         `${vram.engine_free_mib != null ? ` (${gbm(vram.engine_free_mib)} GB free to the engine)` : ""}`],
     ["Engine RAM", ram.engine_used_mib == null ? null
       : `${gbm(ram.engine_used_mib)} GB in use${ram.engine_asked_mib ? ` of ${gbm(ram.engine_asked_mib)} GB committed` : ""}`],
-    ["Speculation", eng.spec ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
+    ["Speculation", eng.speculation === "dflash" ? `DFlash drafts up to ${eng.max_draft_tokens} tokens` : eng.spec ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
     ["Images", eng.images ? "on" : "off"],
     ["Experimental speed projection", projectionText(eng.cvec)],
   ]);

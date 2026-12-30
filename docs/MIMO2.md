@@ -51,6 +51,54 @@ This does not move instructions to the start of the conversation. After upgradin
 tokens can still match up to the first changed role, but the suffix rendered with the old user role must be
 prefilled again. Assistant checkpoint locations are still verified against the actual prompt tokens.
 
+## Optional DFlash sidecar (CUDA)
+
+MiMo's native DFlash path uses the separate [ggml-org MOPD DFlash GGUF](https://huggingface.co/ggml-org/MiMo-V2.6-Flash-MOPD-GGUF),
+not the smaller `mtp-…` file. In the existing MiMo server JSON, **replace** `"--draft-model", "…"` and its
+`"--window", "2"` with `"--mimo-dflash", "D:/Models/dflash-MiMo-V2.6-Flash-MOPD-Q8_0.gguf", "--window", "8"`.
+Use the actual downloaded filename. Start via the same `python serve/server.py --config …` command. The worker
+reports `MiMo DFlash` at load and the server monitor labels it DFlash. Omit the option for exactly the previous
+MTP/no-draft selection. An explicit `--window 2..8` caps verified rows (including the anchor); the drafter still
+computes its trained eight-row noncausal block. `--window 0` selects eight, the native DFlash default. Drafts are
+only guesses; normal target sampling, EOS and acceptance policy still decide the answer. Switching from an
+ordinary verify width can change target kernel round-off and therefore ties. There is no speed claim without
+measuring your model, flags and context; compare DFlash to MTP and draft off using the same workload.
+
+This path accepts the official 65-tensor Q8_0 or BF16 sidecar with the MiMo-V2.6-Flash tokenizer, five feature
+layers and trained mask row. Q8_0 is the first choice on a 24 GiB GPU: it adds roughly 2.1 GiB of fixed device
+weights plus bounded scratch and a 20 MiB device KV tail, and ~633 MiB of resident host embeddings with
+`--no-disk`. BF16 adds roughly 3.9 GiB of device weights plus larger conversion scratch, and ~1.16 GiB of host
+embeddings. Some configurations will no longer fit, or leave fewer routed experts in VRAM. This code keeps the
+existing resident expert exchange and row loan paths; the drafter's fixed allocation is accounted for before
+the expert cache. The staging planner keeps only the last 1024 rows for each required mark and actual prefill
+end. If bounded host staging is unavailable, the target reads prompt batches sequentially and still emits the
+same logical marks. In either mode, DFlash retains only committed positions: speculative K/V may not replace
+the committed tail and rejected rows do not survive into the next proposal or checkpoint.
+
+DFlash requires CUDA, one GPU, serial engine requests, `--prompt-batch` and `--read-chunk` greater than one
+(defaults are valid). Regular CUDA graphs and `--no-graphs` are accepted; MiMo target KV remains FP16,
+independent of the drafter weights' quantization. `--compact-graphs`,
+`--batch`/parallel slots, layer splits, `--tail-skip`, `--skip-weight`, or simultaneous MTP are rejected. DFlash
+does not add vision/audio support or adapter support to this engine. Models with custom DFlash layouts, including
+Qwen DFlash and DSpark, are not interchangeable. The architecture follows Xiaomi's MOPD sidecar config and
+[llama.cpp PR 29650](https://github.com/ggml-org/llama.cpp/pull/29650); Talus is a separate HIP implementation.
+
+Both checkpoint policies below, manual SAVE/RESTORE and parking include a chronological, zero-padded draft
+KV tail (20 MiB additional native state per saved mark before file packing). Disk and RAM budgets still apply.
+They use a separate state identity from plain/MTP and from a different target/drafter revision. Switching modes
+requires rebuilding the prompt cache once; old plain/MTP checkpoints remain available to their original mode.
+Deliberate target placement switches such as `--no-gpu-experts`, CPU share, staging, exchange or requested
+reserve also start a separate DFlash cache scope. This is not a guarantee of bitwise equality under the same
+policy: learned expert heat and effective free VRAM can evolve, changing CPU/GPU rounding between runs.
+Prefer separate `--session-dir` paths for the two configurations so parking labels cannot compete for quota.
+The server and `strata-poly --mimo-dflash-preflight` validate sidecar descriptors and effective flags before a
+switch can retire the active worker. This preflight does not allocate VRAM or test whether the model fits.
+The opt-in `tools/test_mimo_dflash_hardware.py --config … --dflash … --output … --mode semantic` smoke test
+uses the actual worker and HTTP endpoints with isolated logs and files, checks native greedy token IDs against
+no-draft, requires observed accepts and rejects, then tests live edit, wrong-mode rejection, restart/RESTORE,
+and one-shot. Repeat with `--mode prompt-end` for that policy. Run on the GPU with the real local models;
+the host suite and SM89 build cannot establish numerical parity, throughput, VRAM or Windows graph replay.
+
 ## Conversation checkpoints
 
 A matching server and `strata-poly` keep the end of the initial system/developer block, the
@@ -177,7 +225,7 @@ The wall that remains is two pieces, both with a proven nature, and four levers 
 - Expert-level output parity against llama.cpp on long generated text: the kernel, routing and mxfp4 tests are
   green and agents use the model daily, but nobody has diffed a long generation against llama.cpp token-for-token.
 - A deeper draft needs a drafter whose acceptance survives position 2; the shipped nextn head's does not
-  (measured above), and the engine loads no other draft format.
+  (measured above). The optional DFlash sidecar addresses this, but its hardware speed is not yet measured.
 
 ### Disk budget for parked conversations
 

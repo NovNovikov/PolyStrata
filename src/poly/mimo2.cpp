@@ -5,6 +5,11 @@
 #include "mimo2_scratch.hpp"
 
 #include "runtime.hpp"
+#include "resident_memory.hpp"
+#include "strata/core/conversation_memory.hpp"
+#include <ggml.h>
+#include <new>
+#include <set>
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -20,6 +25,8 @@
 
 namespace strata::poly {
 namespace {
+
+void df_check(cudaError_t code, const char* what);
 
 constexpr float kMinWeightSum = 6.103515625e-5f;   // the floor ggml's MoE graph puts under the gate sum
 
@@ -37,6 +44,10 @@ void Mimo2::begin_pass() {
 
 void Mimo2::load_geometry() {
     load_shape();
+    if (!opt_.mimo_dflash.empty()) {
+        validate_dflash();
+        inspect_dflash(true);
+    }
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
@@ -72,7 +83,7 @@ void Mimo2::load_geometry() {
     }
     // The enabled draft blocks use the geometry of the file that owns them. load_shape() can
     // select one embedded block, but a chain is supported only from a separate draft file.
-    if (!block_ && opt_.draft && opt_.window != 1 && opt_.draft_model.empty()) {
+    if (!block_ && opt_.draft && opt_.window != 1 && opt_.draft_model.empty() && opt_.mimo_dflash.empty()) {
         const MetaValue* embedded = find("nextn_predict_layers");
         if (embedded && embedded->u > 1)
             std::fprintf(stderr, "strata-poly: MiMo's %llu embedded MTP layers are not active; "
@@ -174,7 +185,10 @@ void Mimo2::load_layer(int il) {
     B.probs_b_dev = upload(b, blk(il, "exp_probs_b.bias"), n_expert_, 1, kF32);
 }
 
-int Mimo2::widest() const { return n_head_ * std::max(dim_k_, dim_v_); }
+int Mimo2::widest() const {
+    const int own = n_head_ * std::max(dim_k_, dim_v_);
+    return opt_.mimo_dflash.empty() ? own : std::max(own, mimo_dflash::kFeatures);
+}
 
 // The caches: a global layer keeps a row a position, a window layer a ring of the rows a call can read.  The
 // two sides differ in width - dim_k values a key head, dim_v a value head - so they are sized apart.
@@ -269,7 +283,17 @@ void Mimo2::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     }
 }
 
-void Mimo2::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+void Mimo2::restore_kv(void* dst, const void* src, size_t bytes, const char* what) {
+    if (opt_.mimo_dflash.empty()) {
+        ck(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice), what);
+        return;
+    }
+    // Pageable checkpoint buffers may only have reached CUDA's staging buffer when plain
+    // cudaMemcpy returns. The nonblocking inference stream does not wait for the legacy stream.
+    df_check(PA_COPY(dst, src, bytes, cudaMemcpyHostToDevice, cs(st_)), what);
+}
+
+void Mimo2::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) try {
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
     cover(first + n);
@@ -279,15 +303,18 @@ void Mimo2::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         const size_t krow = (size_t) B.n_kv * dim_k_ * sizeof(uint16_t);
         const size_t vrow = (size_t) B.n_kv * dim_v_ * sizeof(uint16_t);
         const size_t kbytes = (size_t) n * krow, vbytes = (size_t) n * vrow;
-        ck(cudaMemcpy((uint8_t*) B.keys + (size_t) first * krow, src + (size_t) (first - from) * krow, kbytes,
-                      cudaMemcpyHostToDevice),
-           "load rows");
+        restore_kv((uint8_t*) B.keys + (size_t) first * krow, src + (size_t) (first - from) * krow, kbytes,
+                   "load rows");
         src += (size_t) count * krow;
-        ck(cudaMemcpy((uint8_t*) B.vals + (size_t) first * vrow, src + (size_t) (first - from) * vrow, vbytes,
-                      cudaMemcpyHostToDevice),
-           "load rows");
+        restore_kv((uint8_t*) B.vals + (size_t) first * vrow, src + (size_t) (first - from) * vrow, vbytes,
+                   "load rows");
         src += (size_t) count * vrow;
     }
+    if (!opt_.mimo_dflash.empty()) df_check(PA_WAIT_STREAM(cs(st_)), "restore MiMo DFlash target rows");
+} catch (...) {
+    // In case some upload was queued before a later one failed, do not release its source early.
+    if (!opt_.mimo_dflash.empty()) (void) PA_WAIT_STREAM(cs(st_));
+    throw;
 }
 
 // The last keep_ positions before `pos` as runs of a ring's rows: f(the run's place among the keep_, its first
@@ -306,7 +333,7 @@ size_t Mimo2::extra_bytes() const {
     size_t bytes = 0;
     for (const Block& B : blocks_)
         if (B.swa) bytes += (size_t) keep_ * B.n_kv * (dim_k_ + dim_v_) * sizeof(uint16_t);
-    return bytes;
+    return bytes + (opt_.mimo_dflash.empty() ? 0 : mimo_dflash::kStateBytes);
 }
 
 // A window layer's rows, behind the window layers before it (there is no recurrent state).
@@ -334,7 +361,7 @@ void Mimo2::save_layer(int il, int64_t pos, uint8_t* dst) {
     }
 }
 
-void Mimo2::load_extra(const uint8_t* src, int64_t pos) {
+void Mimo2::load_extra(const uint8_t* src, int64_t pos) try {
     for (const Block& B : blocks_) {
         if (!B.swa) continue;
         const size_t krow = (size_t) B.n_kv * dim_k_ * sizeof(uint16_t);
@@ -344,13 +371,22 @@ void Mimo2::load_extra(const uint8_t* src, int64_t pos) {
         for (int side = 0; side < 2; ++side) {
             const size_t side_bytes = (size_t) keep_ * row[side];
             window_runs(pos, [&](size_t slot, size_t at, size_t m) {
-                ck(cudaMemcpy((uint8_t*) cache[side] + at * row[side], src + slot * row[side], m * row[side],
-                              cudaMemcpyHostToDevice),
-                   "load state");
+                restore_kv((uint8_t*) cache[side] + at * row[side], src + slot * row[side], m * row[side],
+                           "load state");
             });
             src += side_bytes;
         }
     }
+    if (!opt_.mimo_dflash.empty()) {
+        dflash_copy_state(pos, nullptr, src);
+        // Both target SWA and drafter tails are ready before the checkpoint position is published.
+        df_check(PA_WAIT_STREAM(cs(st_)), "restore MiMo DFlash target and drafter tails");
+        dflash_coverage_.restore(pos);
+        dflash_offer_pos_ = -1;
+    }
+} catch (...) {
+    if (!opt_.mimo_dflash.empty()) (void) PA_WAIT_STREAM(cs(st_));
+    throw;
 }
 
 // The recordings of a global layer's head are numbered by the rows they are sized for; a window layer's never
@@ -703,6 +739,428 @@ bool Mimo2::route_card(int il, int n, int32_t* ids, float* w) {
 // No expert is shared: the routed experts' sum starts from nothing.
 void Mimo2::moe_shared(const Layer&, int, int n) {
     ck(PA_ZERO(fo_, 0, (size_t) n * n_embd_ * sizeof(float), cs(st_)), "experts");
+}
+
+// The shipped Xiaomi MiMo-V2.6 DFlash draft (Qwen3-like block diffusion) is not MiMo's NextN MTP.
+// Architecture and feature offsets: XiaomiMiMo/MiMo-V2.6-Flash-MOPD dflash/config.json (MIT),
+// ggml-org/llama.cpp PR #29650 (MIT). Math uses the engine's existing projections and attention.
+Mimo2::~Mimo2() {
+    // CUDA may still be copying into/out of the pageable staging lease on a fatal device error.
+    if (dflash_host_ && st_) cudaStreamSynchronize(cs(st_));
+}
+
+namespace {
+namespace df = mimo_dflash;
+constexpr int kDFlashWorkRows = 64;
+constexpr float kDFlashScore = 1.f / 11.31370849898f; // 1 / sqrt(128)
+void df_check(cudaError_t code, const char* what) {
+    if (code != cudaSuccess) {
+        cudaGetLastError();
+        throw Mimo2AttentionError(std::string(what) + ": " + cudaGetErrorString(code));
+    }
+}
+
+bool same_vocab(const Shards& a, const Shards& b) {
+    const char* key = "tokenizer.ggml.tokens";
+    const auto* x = a.get(key);
+    const auto* y = b.get(key);
+    if (!x || !y || x->type != MetaType::ARRAY || y->type != MetaType::ARRAY ||
+        x->elem != MetaType::STRING || y->elem != MetaType::STRING ||
+        x->count != df::kVocab || y->count != df::kVocab ||
+        !x->encoded_size || x->encoded_size != y->encoded_size) return false;
+    // The usual GGUF metadata interface retains only 64 vocabulary samples. Compare every token in order
+    // from the two pinned descriptors, independent of mapped vs resident allocation.
+    std::array<uint8_t, 32768> ax{}, bx{};
+    for (size_t off = 0; off < x->encoded_size;) {
+        const size_t n = std::min(ax.size(), x->encoded_size - off);
+        a.file(0).read_at(x->encoded_at + off, ax.data(), n);
+        b.file(0).read_at(y->encoded_at + off, bx.data(), n);
+        if (std::memcmp(ax.data(), bx.data(), n)) return false;
+        off += n;
+    }
+    return true;
+}
+} // namespace
+
+void Mimo2::validate_dflash() const {
+    auto need = [](bool ok, const std::string& what) {
+        if (!ok) throw std::runtime_error("MiMo DFlash: " + what);
+    };
+    need(dg_ && dg_->get("general.architecture") && dg_->get("general.architecture")->s == "dflash",
+         "expected the official MiMo DFlash GGUF (general.architecture=dflash), not an MTP or target GGUF");
+    need(n_layer_ == df::kTaps.back() && n_embd_ == df::kHidden && n_vocab_ == df::kVocab,
+         "target layers, hidden width or vocabulary do not match MiMo-V2.6-Flash");
+    const auto integer = [&](const char* key, uint64_t expect) {
+        const auto* v = meta_in(*dg_, key);
+        need(v && v->is_num() && v->type != MetaType::F32 && v->type != MetaType::F64 &&
+             v->type != MetaType::BOOL && v->u == expect, std::string("unsupported ") + key);
+    };
+    integer("block_count", df::kLayers);
+    integer("context_length", 1048576);
+    integer("embedding_length", df::kHidden);
+    integer("feed_forward_length", df::kFfn);
+    integer("attention.head_count", df::kHeads);
+    integer("attention.head_count_kv", df::kKvHeads);
+    integer("attention.key_length", df::kDim);
+    integer("attention.value_length", df::kDim);
+    integer("rope.dimension_count", df::kRotate);
+    integer("attention.sliding_window", df::kWindow);
+    integer("block_size", df::kBlock);
+    const auto float_val = [&](const char* key, double expect) {
+        const auto* v = meta_in(*dg_, key);
+        need(v && (v->type == MetaType::F32 || v->type == MetaType::F64) &&
+             std::fabs(v->f - expect) <= std::fabs(expect) * 1e-6, std::string("unsupported ") + key);
+    };
+    float_val("attention.layer_norm_rms_epsilon", 1e-6);
+    float_val("attention.value_scale", 0.612);
+    float_val("rope.freq_base", 10000.);
+    const auto* causal = meta_in(*dg_, "attention.causal");
+    need(causal && causal->type == MetaType::BOOL && !causal->u, "expected noncausal in-block attention");
+    const auto* window = meta_in(*dg_, "attention.sliding_window_pattern");
+    need(window && window->type == MetaType::ARRAY && window->elem == MetaType::BOOL &&
+         window->items.size() == df::kLayers && window->count == df::kLayers &&
+         std::all_of(window->items.begin(), window->items.end(), [](const auto& m) { return m.u == 1; }),
+         "expected five sliding-window layers");
+    const auto* taps = meta_in(*dg_, "target_layers");
+    need(taps && taps->type == MetaType::ARRAY && (taps->elem == MetaType::I32 || taps->elem == MetaType::U32) &&
+         taps->count == df::kTaps.size() && taps->items.size() == df::kTaps.size(), "incompatible target taps");
+    for (size_t i = 0; i < df::kTaps.size(); ++i)
+        need(taps->items[i].u == uint64_t(df::kTaps[i]), "wrong tap offsets; use the ggml-org MiMo DFlash sidecar");
+    const auto* mask = dg_->get("tokenizer.ggml.mask_token_id");
+    need(mask && (mask->type == MetaType::U32 || mask->type == MetaType::I32) && mask->u == 151675,
+         "missing/wrong learned mask row");
+    need(opt_.max_context <= int(meta_in(*dg_, "context_length")->u), "context exceeds its trained range");
+    need(same_vocab(*gg_, *dg_), "target and drafter token IDs differ");
+
+    // This backend implements the published MiMo schema, not arbitrary future DFlash variants.
+    static constexpr std::string_view keys[] = {
+        "block_count", "context_length", "embedding_length", "feed_forward_length", "attention.head_count",
+        "attention.head_count_kv", "attention.key_length", "attention.value_length", "rope.dimension_count",
+        "attention.sliding_window", "block_size", "attention.layer_norm_rms_epsilon", "attention.value_scale",
+        "rope.freq_base", "attention.causal", "attention.sliding_window_pattern", "target_layers", "hidden_act",
+    };
+    for (const auto& [key, value] : dg_->file(0).metadata()) {
+        const std::string_view k(key);
+        if (k.starts_with("dflash."))
+            need(std::find(std::begin(keys), std::end(keys), k.substr(7)) != std::end(keys),
+                 "unsupported drafter setting " + key);
+    }
+    const auto* act = meta_in(*dg_, "hidden_act");
+    need(!act || (act->type == MetaType::STRING && act->s == "silu"), "expected SiLU");
+}
+
+void Mimo2::load_mimo_dflash() { inspect_dflash(false); }
+
+void Mimo2::inspect_dflash(bool preflight) {
+    dflash_context_ = int(meta_in(*dg_, "context_length")->u);
+    dflash_mask_ = int(dg_->get("tokenizer.ggml.mask_token_id")->u);
+    dflash_eps_ = float(meta_in(*dg_, "attention.layer_norm_rms_epsilon")->f);
+    dflash_rope_ = std::pow(float(meta_in(*dg_, "rope.freq_base")->f), -2.f / df::kRotate);
+    dflash_value_scale_ = float(meta_in(*dg_, "attention.value_scale")->f);
+    std::set<std::string> seen;
+    auto require = [&](const std::string& name, int in, int out, bool norm) -> const TensorInfo& {
+        const TensorInfo* t = dg_->find(name);
+        const size_t dims = norm ? 1 : 2;
+        if (!t || t->shape.size() != dims || t->shape[0] != uint64_t(in) ||
+            (!norm && t->shape[1] != uint64_t(out)) ||
+            (norm ? t->type != kTypeF32 : (t->type != kTypeBF16 && t->type != GGML_TYPE_Q8_0)))
+            throw std::runtime_error("MiMo DFlash: missing or unsupported tensor " + name +
+                                     " (expected official BF16/Q8_0 sidecar)");
+        dg_->payload(*t);
+        seen.insert(name);
+        return *t;
+    };
+    auto mat = [&](const std::string& name, int in, int out) {
+        const auto& t = require(name, in, out, false);
+        return preflight ? Dev{} : upload(&t, name, in, out, kAnyMat);
+    };
+    auto norm = [&](const std::string& name, int n) {
+        const auto& t = require(name, n, 1, true);
+        if (preflight || dense_) {
+            std::vector<float> f((size_t) n);
+            dg_->read(t, 0, f.data(), f.size() * sizeof(float));
+            if (!std::all_of(f.begin(), f.end(), [](float x) { return std::isfinite(x); }))
+                throw std::runtime_error("MiMo DFlash: non-finite " + name);
+        }
+        return preflight ? Dev{} : upload(&t, name, n, 1, kF32);
+    };
+    const auto& emb = require("token_embd.weight", df::kHidden, df::kVocab, false);
+    dflash_fc_ = mat("fc.weight", df::kFeatures, df::kHidden);
+    dflash_enc_norm_ = norm("enc.output_norm.weight", df::kHidden);
+    dflash_out_norm_ = norm("output_norm.weight", df::kHidden);
+    dflash_head_ = mat("output.weight", df::kHidden, df::kVocab);
+    for (int i = 0; i < df::kLayers; ++i) {
+        FlashBlock& b = dflash_blocks_[size_t(i)];
+        auto w = [&](const char* name, int ni, int no) { return mat(blk(i, name), ni, no); };
+        auto f = [&](const char* name, int n) { return norm(blk(i, name), n); };
+        b.norm = f("attn_norm.weight", df::kHidden);
+        b.qnorm = f("attn_q_norm.weight", df::kDim);
+        b.knorm = f("attn_k_norm.weight", df::kDim);
+        b.sinks = f("attn_sinks.weight", df::kHeads);
+        b.fnorm = f("ffn_norm.weight", df::kHidden);
+        b.q = w("attn_q.weight", df::kHidden, df::kHeads * df::kDim);
+        b.k = w("attn_k.weight", df::kHidden, df::kKv);
+        b.v = w("attn_v.weight", df::kHidden, df::kKv);
+        b.out = w("attn_output.weight", df::kHeads * df::kDim, df::kHidden);
+        b.up = w("ffn_up.weight", df::kHidden, df::kFfn);
+        b.gate = w("ffn_gate.weight", df::kHidden, df::kFfn);
+        b.down = w("ffn_down.weight", df::kFfn, df::kHidden);
+    }
+    dg_->each([&](const TensorInfo& t) {
+        if (!seen.count(t.name))
+            throw std::runtime_error("MiMo DFlash: unsupported tensor " + t.name);
+    });
+    const size_t bytes = dg_->payload(emb);
+    dflash_embedding_row_ = bytes / df::kVocab;
+    dflash_embedding_type_ = emb.type;
+    const size_t mask_off = size_t(dflash_mask_) * dflash_embedding_row_;
+    const auto test_mask = [&](const uint8_t* data) {
+        std::array<float, df::kHidden> probe{};
+        ggml_get_type_traits((ggml_type) dflash_embedding_type_)->to_float(data, probe.data(), df::kHidden);
+        if (!std::all_of(probe.begin(), probe.end(), [](float x) { return std::isfinite(x); }) ||
+            std::none_of(probe.begin(), probe.end(), [](float x) { return x != 0.f; }))
+            throw std::runtime_error("MiMo DFlash: missing or non-finite learned mask embedding");
+    };
+    if (preflight) {
+        std::vector<uint8_t> mask(dflash_embedding_row_);
+        dg_->read(emb, mask_off, mask.data(), mask.size());
+        test_mask(mask.data());
+        return;
+    }
+    if (!dense_) return;
+    if (opt_.no_disk) {
+        const uint64_t limit = uint64_t(opt_.ram_limit_mib) << 20;
+        if (limit && (resident_->bytes() >= limit || bytes > limit - resident_->bytes()))
+            throw std::runtime_error("MiMo DFlash: drafter embeddings exceed --ram-limit-mib");
+        auto* mem = static_cast<uint8_t*>(resident_->allocate(bytes, "MiMo DFlash embeddings"));
+        dg_->read(emb, 0, mem, bytes);
+        dg_->bind(emb, mem);
+        resident_host_bytes_ += bytes;
+        dflash_embeddings_ = mem;
+    } else {
+        dflash_embeddings_ = dg_->data(emb);
+    }
+    // The upstream converter installs the actual trained mask embedding in its own token table.
+    test_mask(dflash_embeddings_ + mask_off);
+    std::fprintf(stderr, "strata-poly: MiMo DFlash: %s (%llu MiB; %zu MiB embeddings in %s), "
+                         "5 taps, 5 layers, SWA=1024, trained block=8\n",
+                 opt_.mimo_dflash.c_str(), (unsigned long long)(dg_->bytes() >> 20), bytes >> 20,
+                 opt_.no_disk ? "resident RAM" : "mmap");
+}
+
+void Mimo2::alloc_mimo_dflash() {
+    auto f = [&](size_t n, const char* what) { return static_cast<float*>(dmalloc(n * sizeof(float), what)); };
+    dflash_taps_ = f(size_t(std::min(rows_, df::kWindow)) * df::kFeatures, "MiMo DFlash target tap tail");
+    dflash_work_ = f(size_t(kDFlashWorkRows) * df::kFeatures, "MiMo DFlash prefill staging");
+    dflash_feat_ = f(size_t(kDFlashWorkRows) * df::kHidden, "MiMo DFlash fused features");
+    dflash_in_ = f(size_t(kDFlashWorkRows) * df::kHidden, "MiMo DFlash residual");
+    dflash_norm_ = f(size_t(kDFlashWorkRows) * df::kHidden, "MiMo DFlash normalized features");
+    dflash_q_ = f(df::kBlock * df::kHeads * df::kDim, "MiMo DFlash queries / attention output");
+    dflash_q1_ = f(df::kBlock * df::kHeads * df::kDim, "MiMo DFlash rotated queries");
+    dflash_k_ = f(kDFlashWorkRows * df::kKv, "MiMo DFlash keys");
+    dflash_k1_ = f(kDFlashWorkRows * df::kKv, "MiMo DFlash rotated keys");
+    dflash_v_ = f(kDFlashWorkRows * df::kKv, "MiMo DFlash values");
+    dflash_gate_ = f(df::kBlock * df::kFfn, "MiMo DFlash FFN gates");
+    dflash_up_ = f(df::kBlock * df::kFfn, "MiMo DFlash FFN up");
+    dflash_act_ = f(df::kBlock * df::kFfn, "MiMo DFlash FFN activation");
+    dflash_score_ = f(df::kBlock * df::kHeads * df::kRing, "MiMo DFlash attention scores");
+    dflash_logits_ = f((df::kBlock - 1) * df::kVocab, "MiMo DFlash logits");
+    dflash_tokens_ = static_cast<float*>(hmalloc(df::kBlock * df::kHidden * sizeof(float), "MiMo DFlash token rows"));
+    dflash_offers_ = static_cast<Likeliest*>(hmalloc((df::kBlock - 1) * sizeof(Likeliest), "MiMo DFlash offers"));
+    for (auto& b : dflash_blocks_) {
+        const size_t size = size_t(df::kRing) * df::kKv * sizeof(uint16_t);
+        b.keys = static_cast<uint16_t*>(dmalloc(2 * size, "MiMo DFlash fixed SWA cache"));
+        b.values = b.keys + size / sizeof(uint16_t);
+    }
+}
+
+bool Mimo2::start_dflash_read(int64_t pos, int n, const Mark* marks, int count) {
+    df::Capture plan;
+    for (int i = 0; i < count; ++i)
+        if (marks[i].state && !plan.add(pos, pos + marks[i].at)) return false;
+    if (!plan.add(pos, pos + n)) return false;
+    const size_t bytes = plan.rows * df::kFeatures * sizeof(float);
+    const uint64_t free = core::available_host_bytes().value_or(0);
+    const uint64_t tail = opt_.rows_vram ? 0 : size_t(std::max(h_res_rows_, n)) * df::kHidden * sizeof(float);
+    const uint64_t limit = uint64_t(opt_.ram_limit_mib) << 20;
+    const uint64_t held = limit && resident_ ? resident_->bytes() + service_host_bytes_ : 0;
+    if (bytes + tail + (64u << 20) > free || (limit && (held >= limit || bytes + tail > limit - held)))
+        return false; // sequential target calls still produce every mark with one device tail
+    if (dflash_host_) throw Mimo2AttentionError("MiMo DFlash: prior prefill staging lease did not drain");
+    dflash_host_.reset(new (std::nothrow) float[plan.rows * df::kFeatures]);
+    if (!dflash_host_) return false;
+    dflash_capture_ = plan;
+    dflash_offer_pos_ = -1;
+    return true;
+}
+
+void Mimo2::finish_dflash_read() noexcept {
+    // Finish old reads and new host-to-device feature copies before releasing the lease.
+    // On a device error retain the allocation; the next request must not use it.
+    if (dflash_host_ && cudaStreamSynchronize(cs(st_)) == cudaSuccess) dflash_host_.reset();
+}
+
+void Mimo2::start_dflash_call(int64_t pos, int n) {
+    if (dflash_host_) throw Mimo2AttentionError("MiMo DFlash: prior prefill staging lease did not drain");
+    dflash_capture_ = {};
+    dflash_capture_.add(pos, pos + n);
+    dflash_offer_pos_ = -1;
+}
+
+void Mimo2::tap_dflash(int il, int64_t pos, int n) {
+    // Target layer output i equals the input to i+1. Both halves of a decode window write their
+    // own rows; a whole graph records only constant row offsets (its width is at most 8).
+    const auto it = std::find(df::kTaps.begin(), df::kTaps.end(), il + 1);
+    if (it == df::kTaps.end()) return;
+    const size_t tap = size_t(it - df::kTaps.begin()) * df::kHidden;
+    dflash_capture_.each(pos, pos + n, [&](int64_t first, int m, size_t to) {
+        float* dest = dflash_host_ ? dflash_host_.get() : dflash_taps_;
+        df_check(cudaMemcpy2DAsync(dest + to * df::kFeatures + tap, df::kFeatures * sizeof(float),
+                             r_ + size_t(first - pos) * df::kHidden, df::kHidden * sizeof(float),
+                             df::kHidden * sizeof(float), size_t(m),
+                             dflash_host_ ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, cs(st_)),
+           "MiMo DFlash target tap");
+    });
+}
+
+void Mimo2::dflash_store(const float* rows, uint16_t* cache, int64_t pos, int n) {
+    const int at = int(pos % df::kRing);
+    const int part = std::min(n, df::kRing - at);
+    store_f16(rows, cache, df::kKv, at, part, st_);
+    if (part != n) store_f16(rows + size_t(part) * df::kKv, cache, df::kKv, 0, n - part, st_);
+}
+
+void Mimo2::dflash_inject(const float* features, int64_t pos, int n) try {
+    lin(dflash_fc_, features, dflash_feat_, n);
+    rms_norm(dflash_feat_, fp(dflash_enc_norm_), dflash_norm_, df::kHidden, n, dflash_eps_, st_);
+    for (const auto& b : dflash_blocks_) {
+        lin(b.k, dflash_norm_, dflash_k_, n);
+        lin(b.v, dflash_norm_, dflash_v_, n);
+        head_norm_rope(dflash_k_, df::kDim, fp(b.knorm), dflash_k1_, df::kDim, df::kKvHeads,
+                       df::kRotate, dflash_rope_, pos, n, dflash_eps_, st_);
+        dflash_store(dflash_k1_, b.keys, pos, n);
+        dflash_store(dflash_v_, b.values, pos, n);
+    }
+    df_check(cudaGetLastError(), "MiMo DFlash context injection");
+} catch (const std::exception& e) {
+    throw Mimo2AttentionError(std::string("MiMo DFlash context injection: ") + e.what());
+}
+
+void Mimo2::commit_dflash(int64_t pos, int n) {
+    dflash_capture_.each(pos, pos + n, [&](int64_t first, int m, size_t from) {
+        const int cap = std::min(kDFlashWorkRows, rows_);
+        for (int at = 0; at < m; at += cap) {
+            const int count = std::min(cap, m - at);
+            const size_t offset = (from + size_t(at)) * df::kFeatures;
+            const float* features;
+            if (dflash_host_) {
+                df_check(PA_COPY(dflash_work_, dflash_host_.get() + offset,
+                           size_t(count) * df::kFeatures * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
+                   "MiMo DFlash prefill tap upload");
+                features = dflash_work_;
+            } else {
+                features = dflash_taps_ + offset;
+            }
+            dflash_inject(features, first + at, count);
+            dflash_coverage_.commit(first + at, count);
+        }
+    });
+    dflash_offer_pos_ = -1;
+}
+
+void Mimo2::dflash_copy_state(int64_t end, uint8_t* dst, const uint8_t* src) {
+    constexpr size_t row = df::kKv * sizeof(uint16_t), side = df::kWindow * row;
+    for (const auto& b : dflash_blocks_) {
+        for (uint16_t* cache : {b.keys, b.values}) {
+            if (dst) std::memset(dst, 0, side);
+            df::state_runs(end, [&](int slot, int ring, int n) {
+                uint16_t* p = cache + size_t(ring) * df::kKv;
+                const size_t off = size_t(slot) * row, bytes = size_t(n) * row;
+                if (dst) df_check(PA_COPY_SYNC(dst + off, p, bytes, cudaMemcpyDeviceToHost), "save MiMo DFlash state");
+                else restore_kv(p, src + off, bytes, "load MiMo DFlash state");
+            });
+            if (dst) dst += side;
+            else src += side;
+        }
+    }
+}
+
+void Mimo2::save_dflash(int64_t pos, uint8_t* dst) {
+    if (!dflash_coverage_.ready(pos))
+        throw Mimo2AttentionError("MiMo DFlash: incomplete committed context at checkpoint");
+    df_check(PA_WAIT_STREAM(cs(st_)), "save MiMo DFlash state");
+    dflash_copy_state(pos, dst + card_state_bytes() - df::kStateBytes, nullptr);
+}
+
+void Mimo2::reset_dflash() {
+    dflash_coverage_.restore(0);
+    dflash_offer_pos_ = -1;
+}
+
+int32_t Mimo2::propose_dflash(int32_t token, int i, float* prob) try {
+    *prob = 0.f;
+    if (i == 0) {
+        dflash_offer_pos_ = -1;
+        if (!dflash_coverage_.ready(pos_))
+            throw Mimo2AttentionError("MiMo DFlash: incomplete committed context at decode");
+        // The trained block is noncausal: all eight noise positions see one another even if the
+        // verifier will use fewer of its guesses. Only shorten at the draft model's absolute limit.
+        const int n = int(std::min<int64_t>(df::kBlock, dflash_context_ - pos_));
+        dflash_offer_n_ = std::min(opt_.window, n) - 1;
+        if (dflash_offer_n_ < 1) return 0;
+        const auto embed = [&](int id, float* out) {
+            ggml_get_type_traits((ggml_type) dflash_embedding_type_)->to_float(
+                dflash_embeddings_ + size_t(id) * dflash_embedding_row_, out, df::kHidden);
+        };
+        embed(token, dflash_tokens_);
+        embed(dflash_mask_, dflash_tokens_ + df::kHidden);
+        for (int j = 2; j < n; ++j)
+            std::memcpy(dflash_tokens_ + size_t(j) * df::kHidden, dflash_tokens_ + df::kHidden, df::kHidden * sizeof(float));
+        ck(PA_COPY(dflash_in_, dflash_tokens_, size_t(n) * df::kHidden * sizeof(float),
+                   cudaMemcpyHostToDevice, cs(st_)), "MiMo DFlash noise input");
+        for (const auto& b : dflash_blocks_) {
+            rms_norm(dflash_in_, fp(b.norm), dflash_norm_, df::kHidden, n, dflash_eps_, st_);
+            lin(b.q, dflash_norm_, dflash_q_, n);
+            lin(b.k, dflash_norm_, dflash_k_, n);
+            lin(b.v, dflash_norm_, dflash_v_, n);
+            head_norm_rope(dflash_q_, df::kDim, fp(b.qnorm), dflash_q1_, df::kDim, df::kHeads,
+                           df::kRotate, dflash_rope_, pos_, n, dflash_eps_, st_);
+            head_norm_rope(dflash_k_, df::kDim, fp(b.knorm), dflash_k1_, df::kDim, df::kKvHeads,
+                           df::kRotate, dflash_rope_, pos_, n, dflash_eps_, st_);
+            dflash_store(dflash_k1_, b.keys, pos_, n);
+            dflash_store(dflash_v_, b.values, pos_, n);
+            // Equal K/V widths in the draft; the target's asymmetric, causal attention is not reused here.
+            attend(dflash_q1_, b.keys, b.values, pos_, n, dflash_score_, n, dflash_q_, df::kDim,
+                   df::kHeads, df::kKvHeads, kDFlashScore, st_, df::kWindow, df::kRing, true,
+                   nullptr, 0, size_t(df::kBlock) * df::kHeads * df::kRing, {}, {}, fp(b.sinks));
+            lin(b.out, dflash_q_, dflash_feat_, n);
+            axpy(dflash_feat_, dflash_value_scale_, dflash_in_, n * df::kHidden, true, st_);
+            rms_norm(dflash_in_, fp(b.fnorm), dflash_norm_, df::kHidden, n, dflash_eps_, st_);
+            lin(b.gate, dflash_norm_, dflash_gate_, n);
+            lin(b.up, dflash_norm_, dflash_up_, n);
+            swiglu_clamp(dflash_gate_, dflash_up_, dflash_act_, n * df::kFfn, INFINITY, st_);
+            lin(b.down, dflash_act_, dflash_feat_, n);
+            axpy(dflash_feat_, 1.f, dflash_in_, n * df::kHidden, true, st_);
+        }
+        rms_norm(dflash_in_ + df::kHidden, fp(dflash_out_norm_), dflash_norm_, df::kHidden,
+                 dflash_offer_n_, dflash_eps_, st_);
+        Dev head = dflash_head_;
+        head.n_out = draft_rows();
+        lin(head, dflash_norm_, dflash_logits_, dflash_offer_n_);
+        for (int j = 0; j < dflash_offer_n_; ++j)
+            likeliest(dflash_logits_ + size_t(j) * head.n_out, head.n_out, dflash_offers_ + j, st_);
+        ck(cudaGetLastError(), "MiMo DFlash proposal");
+        ck(PA_WAIT_STREAM(cs(st_)), "MiMo DFlash proposal");
+        dflash_offer_pos_ = pos_;
+    }
+    if (dflash_offer_pos_ != pos_ || i >= dflash_offer_n_) return 0;
+    const Likeliest offer = dflash_offers_[i];
+    if (offer.token == dflash_mask_ || offer.token < 0 || offer.token >= n_vocab_ || !std::isfinite(offer.prob))
+        return 0;
+    *prob = offer.prob;
+    return offer.token;
+} catch (const std::exception& e) {
+    throw Mimo2AttentionError(std::string("MiMo DFlash proposal: ") + e.what());
 }
 
 }  // namespace strata::poly

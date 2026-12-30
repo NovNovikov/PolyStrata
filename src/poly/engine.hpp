@@ -132,6 +132,7 @@ struct Options {
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
+    std::string mimo_dflash;      ///< explicit MiMo DFlash GGUF, mutually exclusive with the MTP sidecar
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
@@ -265,8 +266,8 @@ public:
 
     /// The engine of the architecture the model file names, loaded.  Throws std::runtime_error, as do eval and
     /// the other calls that touch the device.
-    static std::unique_ptr<Engine> open(const Options& o);
-    void load(const Options& o);
+    static std::unique_ptr<Engine> open(const Options& o, bool dflash_preflight = false);
+    void load(const Options& o, bool dflash_preflight = false);
 
     int n_vocab() const { return n_vocab_; }
     /// The rows of the output a guess is picked from.  A guess that is never right costs a window's place and no
@@ -357,9 +358,10 @@ public:
     /// call, and the calls after it return them, whatever guess they are given.  It does so only while the card holds
     /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
     /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
-    bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && all_cached()); }
+    bool drafts() const { return next_ ? next_->drafts() : draft_ || !opt_.mimo_dflash.empty() || (block_guess_ && all_cached()); }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
-    bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
+    bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_ || mimo_dflash_enabled(); }
+    bool mimo_dflash_enabled() const { return !opt_.mimo_dflash.empty(); }
     /// Test only: the calls read()'s layer-major path gave the draft block's rows (draft_rows()) on the card that has
     /// the block, since load.  Two or more in one read are back-to-back refills of its pinned input rows.
     int64_t read_draft_calls_for_test() const { return next_ ? next_->read_draft_calls_for_test() : read_draft_calls_; }
@@ -472,6 +474,18 @@ protected:
     virtual int draft_layers() const { return 1; }
     /// The weights of what guesses ahead, to VRAM.  The engine's own: the draft block's parts beside its layer.
     virtual void load_drafter();
+    // A separate block-diffusion drafter, not the target's autoregressive MTP block. These hooks
+    // are used only for the explicit MiMo path; the target's logits and ordinary MTP stay unchanged.
+    virtual void load_mimo_dflash() {}
+    virtual void alloc_mimo_dflash() {}
+    virtual bool start_dflash_read(int64_t, int, const Mark*, int) { return false; }
+    virtual void finish_dflash_read() noexcept {}
+    virtual void start_dflash_call(int64_t, int) {}
+    virtual void tap_dflash(int, int64_t, int) {}
+    virtual void commit_dflash(int64_t, int) {}
+    virtual void save_dflash(int64_t, uint8_t*) {}
+    virtual void reset_dflash() {}
+    virtual int32_t propose_dflash(int32_t, int, float*) { return 0; }
     /// One guess (draft()): the token through what guesses ahead, its scores into logits_.  hn_'s first row is the
     /// model's output for the token before pos(); the second is this step's to leave and the next step's to read.
     /// The engine's own runs the draft block.

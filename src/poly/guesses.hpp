@@ -63,9 +63,10 @@ public:
     Gate gate;
 
     /// A round begins.  `blocks`: the block may be asked in it.  Returns whether it is asked at all.
-    bool begin(bool blocks, const spec::DraftPolicy& policy) {
+    bool begin(bool blocks, const spec::DraftPolicy& policy, bool bundled = false) {
         ++round_;
         blocks_ = blocks;
+        bundled_ = bundled;
         asked_ = 0;
         sure_ = tokens_ = 1.0;
         one_ = at_[1] ? ms_[1] : policy.cost_ms(1);   // a token alone is the measure, old or not
@@ -77,15 +78,19 @@ public:
         const int to = n + 2;   // the window's tokens with this guess
         more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, 0.2, 0.8) : kUnmeasured;
         // asking takes time too: not when a guess the block were sure of would not pay for it
-        const double ask = measured_ && fresh(asked_at_) ? ask_ms_ : 0.0;
+        const double ask = (!bundled_ || n == 0) && measured_ && fresh(asked_at_) ? ask_ms_ : 0.0;
         return sure_ * round_ms(to - 1) > tokens_ * (more_ * one_ + ask);
     }
 
     /// The block's guess after n others, right with probability p; asking took `ms`.  Returns whether it joins
     /// the window.
     bool takes(int n, double p, double ms) {
-        ask_ms_ = fresh(asked_at_) ? ask_ms_ + 0.1 * (std::min(ms, 2.0 * ask_ms_) - ask_ms_) : ms;
-        asked_at_ = round_;
+        // A bundled DFlash block computes all offers on the first ask. Later host reads are not
+        // evidence that the first ask became cheap (nor should they be charged as another block).
+        if (!bundled_ || n == 0) {
+            ask_ms_ = fresh(asked_at_) ? ask_ms_ + 0.1 * (std::min(ms, 2.0 * ask_ms_) - ask_ms_) : ms;
+            asked_at_ = round_;
+        }
         ++asked_;
         sure_ *= p;
         if (sure_ * round_ms(n + 1) <= tokens_ * more_ * one_) return false;
@@ -119,6 +124,7 @@ private:
     long long asked_at_ = 0;
     bool measured_ = false;                          // some round's time is known: asking can be weighed against it
     // of the round
+    bool bundled_ = false;
     bool blocks_ = false;
     int asked_ = 0;
     double one_ = 1.0, more_ = kUnmeasured, sure_ = 1.0, tokens_ = 1.0;

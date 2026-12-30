@@ -557,7 +557,7 @@ struct Session {
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
-                const bool ask = guesses.begin(blocks, policy);
+                const bool ask = guesses.begin(blocks, policy, engine.mimo_dflash_enabled());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n) {
                     const double elapsed = ms_since(round);
@@ -717,10 +717,12 @@ int serve(Session& ss, const Options& o) {
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 (long long) engine.vram_free_mib(), o.no_disk ? 0 : 1, (int) slots.size());
+    if (!o.mimo_dflash.empty())
+        std::printf("INFO speculation=dflash max_draft_tokens=%d\n", engine.max_window() - 1);
     if (!ss.flags.o.session_dir.empty())
         std::printf("INFO session_dir=%s session_max_mib=%lld\n", SessionFile::to_utf8(ss.flags.o.session_dir).c_str(),
                     (long long) ss.flags.o.session_max_mib);
-    std::printf("READY %d stop poly_auto_v1 poly_milestones=%d poly_prompt_end_v1 poly_auto_images_v1",
+    std::printf("READY %d stop poly_auto_v1 poly_milestones=%d poly_prompt_end_v1 poly_auto_images_v1 poly_disk_sessions_v1",
                 engine.max_context(), ss.flags.o.checkpoints);
     if (ss.flags.o.session_identity_required) {
         const auto& identity = ss.flags.o.session_identity;
@@ -951,6 +953,11 @@ int serve(Session& ss, const Options& o) {
                     }
                 } catch (const std::bad_alloc&) {
                     refuse("memory", false, "not enough RAM to save the session");
+                } catch (const strata::poly::Mimo2AttentionError& e) {
+                    // A failed device capture is not an ordinary disk error; never retain a poisoned worker.
+                    std::printf("FATAL capturing the session state: %s\n", e.what());
+                    std::fflush(stdout);
+                    return 1;
                 } catch (const std::exception& e) {
                     refuse("io", false, e.what());
                 }
@@ -1506,6 +1513,8 @@ void usage() {
                  "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
                  "                         (default 3, 0 = never)\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
+                 "  --mimo-dflash FILE     MiMo-V2.6-Flash DFlash GGUF (CUDA, one GPU, no --draft-model)\n"
+                 "  --mimo-dflash-preflight  validate MiMo DFlash GGUF geometry without allocating model weights\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
@@ -1632,6 +1641,7 @@ int main(int argc, char** argv) {
     bool want_serve = false;
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
+    bool dflash_preflight = false;
     std::string images;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
@@ -1705,6 +1715,14 @@ int main(int argc, char** argv) {
         else if (a == "--lookup") lookup = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model") o.draft_model = val();
+        else if (a == "--mimo-dflash-preflight") dflash_preflight = true;
+        else if (a == "--mimo-dflash") {
+            o.mimo_dflash = val();
+            if (o.mimo_dflash.empty()) {
+                std::fprintf(stderr, "strata-poly: --mimo-dflash requires a GGUF path\n");
+                return 2;
+            }
+        }
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
@@ -1785,7 +1803,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (o.model.empty() || (!want_serve && ids.empty()) || max_new < 1) {
+    if (o.model.empty() || (!want_serve && ids.empty() && !dflash_preflight) || max_new < 1) {
         usage();
         return 2;
     }
@@ -1811,7 +1829,11 @@ int main(int argc, char** argv) {
     std::unique_ptr<Engine> loaded;
     try {
         const Clock::time_point t0 = Clock::now();
-        loaded = Engine::open(o);
+        loaded = Engine::open(o, dflash_preflight);
+        if (dflash_preflight) {
+            std::puts("MIMO_DFLASH_OK");
+            return 0;
+        }
         Engine& engine = *loaded;
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),

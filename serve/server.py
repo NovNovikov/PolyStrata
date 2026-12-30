@@ -68,6 +68,7 @@ from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve import frontend as _frontend  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import models as registry  # noqa: E402
+from serve.model_artifacts import mimo_dflash_problem  # noqa: E402
 from serve.model_gate import Cancelled, ModelGate  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
 from serve.winjob import contain  # noqa: E402
@@ -879,11 +880,13 @@ class StrataEngine:
 
     @property
     def disk_sessions(self) -> bool:
-        """SAVE / RESTORE.  Upstream's strata-poly does not speak them (issue 114); this repository's engine
-        answers SAVE and RESTORE itself (main.cpp, the line protocol's session files; strata-dsv41 since the
-        11-11 patch), so the refusal stands down for them.  The name test is poly_engine()'s, on the binary
-        this engine would spawn rather than on a config."""
-        return Path(str(self.spawn[0])).stem.lower() not in ("strata-poly", "strata-glm")   # 114: poly's answer would end it
+        """Upstream Poly binaries without the negotiated capability do not speak SAVE/RESTORE (#114).
+
+        Our older prompt-end protocol already guaranteed these commands, regardless of the configured
+        checkpoint policy. The explicit current flag makes that distinction independent of the basename.
+        """
+        return (getattr(self, "poly_disk_sessions_v1", False) or getattr(self, "poly_prompt_end_v1", False) or
+                Path(str(self.spawn[0])).stem.lower() not in ("strata-poly", "strata-glm"))
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0):
@@ -898,6 +901,7 @@ class StrataEngine:
         # Process-local protocol feature, never inherited via restart()'s merged INFO.
         self.poly_milestone_cap = None  # only set by this process's READY
         self.poly_prompt_end_v1 = False
+        self.poly_disk_sessions_v1 = False
         self.poly_load_stamp = None
         self.poly_checkpoint_stamp = None  # native MiMo identity or "unavailable"
         self.poly_auto_images_v1 = False
@@ -973,6 +977,7 @@ class StrataEngine:
                 self.max_context = int(f[1])
                 self.poly_auto_v1 = "poly_auto_v1" in f[2:]
                 self.poly_prompt_end_v1 = "poly_prompt_end_v1" in f[2:]
+                self.poly_disk_sessions_v1 = "poly_disk_sessions_v1" in f[2:]
                 self.poly_auto_images_v1 = "poly_auto_images_v1" in f[2:]
                 for feature in f[2:]:
                     k, sep, v = feature.partition("=")
@@ -3750,6 +3755,10 @@ class Service:
         again (SwitchFailed says so).  #37: the new model runs with its own run config's settings (model_settings());
         a config with a bad value is refused (ValueError) before anything is stopped."""
         cfg, settings, tok, template = self.model_config(target)
+        try:
+            preflight_mimo_dflash(cfg)
+        except ValueError as e:
+            raise ValueError(f"{target['id']} cannot be loaded: {e}") from None
         if not self.fifo.acquire(timeout=self.switch_wait_s):
             raise ModelBusy("a request is still running; switch when it has finished")
         try:
@@ -3945,11 +3954,8 @@ class Service:
                     return error(503, "the model is not loaded")
                 # under the FIFO: a model switch replaces the engine there (issue 114: strata-poly got the command and
                 # its reply made the server end it)
-                # Upstream binaries with this executable name may not speak SAVE; the
-                # negotiated prompt-end protocol explicitly supports full manual sessions.
-                if (not getattr(self.engine, "disk_sessions", True) and
-                        not (self.checkpoint_mode == "prompt-end" and
-                             getattr(self.engine, "poly_prompt_end_v1", False) is True)):
+                # The worker protocol capability is independent of semantic vs prompt-end policy.
+                if not getattr(self.engine, "disk_sessions", True):
                     return error(501, "slot save/restore is not available with strata-poly, this model's engine")
                 with self.status_lock:
                     self.status.update(busy=True, phase="saving the session" if action == "save"
@@ -8446,11 +8452,42 @@ def engine_exe(cfg: dict) -> str:
     return cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
 
 
+def preflight_mimo_dflash(cfg: dict) -> None:
+    """Validate opt-in DFlash against the actual executable and file descriptors without retiring a live worker."""
+    args = cfg.get("args") or []
+    specs = cfg.get("replicas")
+    if isinstance(specs, list) and any(isinstance(r, dict) and "--mimo-dflash" in (r.get("args") or []) for r in specs):
+        raise ValueError("--mimo-dflash must be in the solo model config, not replica arguments")
+    if "--mimo-dflash-preflight" in args:
+        raise ValueError("--mimo-dflash-preflight is a diagnostic CLI option, not a server config option")
+    if "--mimo-dflash" not in args:
+        return
+    problem = mimo_dflash_problem(args, cfg)
+    if problem:
+        raise ValueError(problem)
+    argv = [engine_exe(cfg), *engine_args(cfg), "--mimo-dflash-preflight"]
+    try:
+        result = subprocess.run(argv, cwd=cfg.get("cwd"), env=child_env(cfg), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+                                errors="replace", timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ValueError(f"MiMo DFlash preflight could not run: {e}") from None
+    if result.returncode or "MIMO_DFLASH_OK" not in result.stdout.splitlines():
+        noisy = result.stderr.splitlines() or result.stdout.splitlines()
+        cause = next((line for line in noisy if line.startswith("strata-poly:")),
+                     noisy[0] if noisy else f"exit {result.returncode}")
+        raise ValueError(f"MiMo DFlash preflight failed: {cause}")
+
+
 def start_model(cfg: dict, tok, lazy: bool = False):
     """A run config's engine, started (with `lazy`: left for the first request to start), and its vision encoder:
     (engine, vision, sampling defaults, the engine's arguments for an effort at the end or None, and the replica
     card groups).  SystemExit for
     a config that cannot be used, RuntimeError for an engine that does not start."""
+    try:
+        preflight_mimo_dflash(cfg)
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}") from None
     vision = None
     if cfg.get("ds4_pictures") is True:
         vision = DsPictures.from_config(cfg)

@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __package__ in ("", None):
     sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-from serve.model_artifacts import arg as _arg, draft_enabled, split_paths
+from serve.model_artifacts import arg as _arg, draft_enabled, mimo_dflash_problem, split_paths
 
 # what an architecture is run by, and what the registry calls it
 BACKENDS = {
@@ -147,6 +147,7 @@ def describe(config: Path) -> dict | None:
     path = (cwd / model) if model and not Path(model).is_absolute() else Path(model) if model else None
     exe = Path(cfg["exe"]) if Path(cfg["exe"]).is_absolute() else cwd / cfg["exe"]
     ctx = _arg(args, "--max-context") or _arg(args, "--ctx")
+    dflash_path = _arg(args, "--mimo-dflash")
     draft_path = _arg(args, "--draft-model") if draft_enabled(args) else None
     e = {
         "id": str(cfg.get("model_name") or Path(config).stem.replace("strata-", "", 1)),
@@ -174,12 +175,22 @@ def describe(config: Path) -> dict | None:
                 e["backend"] = g["backend"]
                 g, primary_tensors = _gguf_set(path)
                 draft_tensors = None
-                if draft_path:
+                if draft_path and "--mimo-dflash" not in args:
                     dpath = cwd / Path(draft_path)
                     if not dpath.is_file():
                         raise FileNotFoundError(f"missing draft model ({dpath})")
                     _, draft_tensors = _gguf_set(dpath)
-                if draft_enabled(args):
+                if "--mimo-dflash" in args:
+                    problem = mimo_dflash_problem(args, cfg)
+                    if problem:
+                        raise ValueError(problem)
+                    if g["backend"] != "mimo2":
+                        raise ValueError("--mimo-dflash requires a MiMo-V2.6-Flash target")
+                    df, _ = _gguf_set(cwd / Path(dflash_path))
+                    if df["backend"] != "dflash":
+                        raise ValueError("--mimo-dflash expects a DFlash GGUF")
+                    e["drafting"] = "DFlash"
+                elif draft_enabled(args):
                     e["mtp"] = (_mimo_draft(g, primary_tensors, draft_tensors) if g["backend"] == "mimo2"
                                 else bool(draft_path or g["mtp"]))
             except (OSError, ValueError, KeyError, TypeError, struct.error) as err:
@@ -255,7 +266,7 @@ def line(e: dict, current: str | None = None) -> str:
     need = f"VRAM {vram['least']:g}-{vram['all']:g} GB, file {e['ram_gb']:g} GB" if vram else ""
     mark = "*" if e["id"] == current else " "
     what = ", ".join(x for x in (size, e["quantization"], e["backend"], f"context {e['context']}" if e["context"] else "",
-                                 "images" if e["multimodal"] else "", "MTP" if e["mtp"] else "", need) if x)
+                                 "images" if e["multimodal"] else "", e.get("drafting") or ("MTP" if e["mtp"] else ""), need) if x)
     tail = "" if e["status"] != "unavailable" else f"  [{e['problem']}]"
     return f"{mark} {e['id']:28s} {what}{tail}"
 

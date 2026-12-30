@@ -349,6 +349,33 @@ class ProvenanceMode(unittest.TestCase):
             self.assertNotEqual(stamp(), active)
             self.assertEqual(stamp(("--window", "1")), disabled)
 
+    def test_dflash_separate_shard_and_mode_identity(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as root:
+            target = Path(root) / "target.gguf"
+            first = Path(root) / "dflash-00001-of-00002.gguf"
+            second = Path(root) / "dflash-00002-of-00002.gguf"
+            for f in (target, first, second):
+                f.write_bytes(b"stub weights")
+
+            def stamp(flag=None):
+                args = ["--model", target.name]
+                if flag:
+                    args += [flag, first.name]
+                spawn = ("strata-poly", args, root, None, {})
+                return PromptEnds.model_stamp(SimpleNamespace(spawn=spawn, model_path=target.name))
+
+            base, mtp, dflash = stamp(), stamp("--draft-model"), stamp("--mimo-dflash")
+            self.assertEqual(len({base, mtp, dflash}), 3)
+            self.assertEqual(stamp("--mimo-dflash"), dflash)
+            new = Path(root) / "replacement"
+            new.write_bytes(b"new  weights")
+            st = second.stat()
+            os.utime(new, ns=(st.st_atime_ns, st.st_mtime_ns))
+            new.replace(second)
+            self.assertNotEqual(stamp("--mimo-dflash"), dflash)
+            self.assertEqual(stamp(), base)
+
     def test_native_scope_shared_by_semantic_and_prompt_end(self):
         with tempfile.TemporaryDirectory() as root:
             def service(stamp):

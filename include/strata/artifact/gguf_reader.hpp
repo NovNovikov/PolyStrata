@@ -305,6 +305,7 @@ struct MetaValue {
     MetaType elem = MetaType::U32; // arrays
     uint64_t count = 0;
     std::vector<MetaValue> items;
+    size_t encoded_at = 0, encoded_size = 0; // top-level value in the descriptor; arrays retain only a sample
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
@@ -540,7 +541,11 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
-            meta_.emplace(std::move(key), read_value(c, t));
+            const size_t at = c.pos();
+            auto value = read_value(c, t);
+            value.encoded_at = at;
+            value.encoded_size = c.pos() - at;
+            meta_.emplace(std::move(key), std::move(value));
         }
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a

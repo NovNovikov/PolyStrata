@@ -61,7 +61,9 @@ class PromptEnds:
         args, cwd = spawn[1], spawn[2] or "."
         explicit = "--model" in args
         sources = [("target", identity)]
-        if draft_enabled(args) and arg(args, "--draft-model"):
+        if arg(args, "--mimo-dflash"):
+            sources.append(("mimo-dflash", arg(args, "--mimo-dflash")))
+        elif draft_enabled(args) and arg(args, "--draft-model"):
             sources.append(("draft", arg(args, "--draft-model")))
         stamps = []
         try:

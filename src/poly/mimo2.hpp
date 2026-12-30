@@ -13,11 +13,13 @@
 #pragma once
 
 #include "engine.hpp"
+#include "mimo2_dflash_state.hpp"
 
 namespace strata::poly {
 
 class Mimo2 final : public Engine {
 public:
+    ~Mimo2() override;
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
@@ -47,6 +49,16 @@ protected:
     bool batch_heads() const override { return true; }
     bool sees() const override { return true; }   // strata-vision's rows stand where the template's image pads are
     void load_drafter() override;
+    void load_mimo_dflash() override;
+    void alloc_mimo_dflash() override;
+    bool start_dflash_read(int64_t pos, int n, const Mark* marks, int count) override;
+    void finish_dflash_read() noexcept override;
+    void start_dflash_call(int64_t pos, int n) override;
+    void tap_dflash(int il, int64_t pos, int n) override;
+    void commit_dflash(int64_t pos, int n) override;
+    void save_dflash(int64_t pos, uint8_t* dst) override;
+    void reset_dflash() override;
+    int32_t propose_dflash(int32_t token, int i, float* prob) override;
     int draft_layers() const override { return n_draft_; }
     bool draft_file_needs_router() const override { return false; }   // the MTP block's layer is dense
     void block_rows(int64_t pos, int n, const int32_t* tokens, const float* previous) override;
@@ -93,6 +105,35 @@ private:
     int n_draft_ = 1;          ///< the nextn blocks the MTP file chains: guesses take them in their order
     int ring_ = 0;             ///< rows of a window layer's caches: the window and a call's tokens
     int keep_ = 0;             ///< rows of a window layer a sequence's state keeps
+
+    struct FlashBlock {
+        Dev norm, q, k, v, qnorm, knorm, sinks, out, fnorm, gate, up, down;
+        uint16_t *keys = nullptr, *values = nullptr;
+    };
+    void validate_dflash() const;
+    void inspect_dflash(bool preflight);
+    void dflash_copy_state(int64_t end, uint8_t* dst, const uint8_t* src);
+    void restore_kv(void* dst, const void* src, size_t bytes, const char* what);
+    void dflash_store(const float* rows, uint16_t* cache, int64_t pos, int n);
+    void dflash_inject(const float* features, int64_t pos, int n);
+    int dflash_context_ = 0, dflash_mask_ = -1;
+    float dflash_eps_ = 1.e-6f, dflash_rope_ = 0, dflash_value_scale_ = 0;
+    Dev dflash_fc_, dflash_enc_norm_, dflash_out_norm_, dflash_head_;
+    std::array<FlashBlock, mimo_dflash::kLayers> dflash_blocks_;
+    const uint8_t* dflash_embeddings_ = nullptr;
+    size_t dflash_embedding_row_ = 0;
+    uint32_t dflash_embedding_type_ = 0;
+    mimo_dflash::Capture dflash_capture_;
+    mimo_dflash::Coverage dflash_coverage_;
+    std::unique_ptr<float[]> dflash_host_;
+    float *dflash_taps_ = nullptr, *dflash_work_ = nullptr, *dflash_feat_ = nullptr,
+          *dflash_in_ = nullptr, *dflash_norm_ = nullptr, *dflash_q_ = nullptr, *dflash_q1_ = nullptr,
+          *dflash_k_ = nullptr, *dflash_k1_ = nullptr, *dflash_v_ = nullptr,
+          *dflash_gate_ = nullptr, *dflash_up_ = nullptr, *dflash_act_ = nullptr,
+          *dflash_score_ = nullptr, *dflash_logits_ = nullptr, *dflash_tokens_ = nullptr;
+    Likeliest* dflash_offers_ = nullptr;
+    int dflash_offer_n_ = 0;
+    int64_t dflash_offer_pos_ = -1;
 
     // device scratch
     float *qkv_ = nullptr, *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr;

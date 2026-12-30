@@ -159,6 +159,27 @@ class Slots(unittest.TestCase):
         finally:
             self.engine.spawn = spawn
 
+    def test_canonical_poly_binary_negotiates_manual_sessions_in_either_policy(self):
+        spawn = self.engine.spawn
+        self.engine.spawn = ("/opt/polystrata/engine/strata-poly.exe",) + spawn[1:]
+        try:
+            for mode in ("semantic", "prompt-end"):
+                self.svc.checkpoint_mode = mode
+                for feature in ("poly_disk_sessions_v1", "poly_prompt_end_v1"):
+                    with self.subTest(mode=mode, feature=feature):
+                        setattr(self.engine, feature, True)
+                        self.engine.proc.sent.clear()
+                        body = {"filename": "negotiated.bin"}
+                        try:
+                            self.assertEqual(self.post("/slots/0?action=save", body)[0], 200)
+                            self.assertEqual(self.post("/slots/0?action=restore", body)[0], 200)
+                            self.assertEqual([x.split()[0] for x in self.engine.proc.sent], ["SAVE", "RESTORE"])
+                        finally:
+                            setattr(self.engine, feature, False)
+        finally:
+            self.engine.spawn = spawn
+            self.svc.checkpoint_mode = "semantic"
+
     def test_save_writes_into_the_slot_save_path(self):
         s, b = self.post("/slots/0?action=save", {"filename": "a.bin"})
         self.assertEqual(s, 200, b)

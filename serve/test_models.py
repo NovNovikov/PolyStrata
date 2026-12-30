@@ -116,6 +116,35 @@ class Registry(unittest.TestCase):
         g = registry.find(registry.discover(self.root), "gemma")
         self.assertEqual((g["display_name"], g["status"]), ("Gemma 4", "available"))
 
+    def test_mimo_dflash_sidecar_is_distinct_from_mtp(self):
+        cfg = install(self.root, "mimo", "mimo2", "mimo.gguf", mimo2__nextn_predict_layers=3)
+        base = json.loads(cfg.read_text())
+        sidecar = gguf(self.root / "draft.gguf", general__architecture="dflash")
+        gguf(self.root / "mtp.gguf", general__architecture="mimo2")
+
+        def describe(*extra):
+            cfg.write_text(json.dumps({**base, "args": base["args"] + list(extra)}))
+            return registry.describe(cfg)
+
+        args = ("--mimo-dflash", sidecar.name, "--window", "8")
+        info = describe(*args)
+        self.assertEqual((info["status"], info["mtp"], info["drafting"]), ("available", False, "DFlash"))
+        self.assertIn("DFlash", registry.line(info))
+        for extra in (("--no-draft",), ("--window", "1"), ("--read-chunk", "1"),
+                      ("--draft-model", "mtp.gguf"), ("--mimo-dflash", "mtp.gguf"),
+                      ("--mimo-dflash", "missing.gguf")):
+            with self.subTest(extra=extra):
+                self.assertEqual(describe(*args, *extra)["status"], "unavailable")
+        self.assertNotIn("drafting", describe())
+        for extra in (("--batch", "2"), ("--compact-graphs",), ("--skip-weight", "0.01"), ("--kv", "q8_0")):
+            with self.subTest(extra=extra):
+                self.assertEqual(describe(*args, *extra)["status"], "unavailable")
+        for options in ({"parallel": 2}, {"gpu": [0, 1]}, {"env": {"STRATA_ROUTE_TAIL_SKIP": "3"}}):
+            cfg.write_text(json.dumps({**base, **options, "args": base["args"] + list(args)}))
+            with self.subTest(options=options):
+                self.assertEqual(registry.describe(cfg)["status"], "unavailable")
+
+
     def test_mimo_registry_checks_target_and_draft_shards_and_effective_enable(self):
         target = self.root / "MiMo-00001-of-00002.gguf"
         later = self.root / "MiMo-00002-of-00002.gguf"
@@ -282,6 +311,36 @@ class Switch(unittest.TestCase):
                     self.svc.switch_model("beta")
                 self.assertEqual((self.old.stops, self.svc.model), (0, "alpha"))
                 self.configure(self.b, **{key: None})
+
+    def test_dflash_native_preflight_preserves_live_model_on_bad_sidecar(self):
+        from types import SimpleNamespace
+        cfg = install(self.root, "mimo", "mimo2", "mimo.gguf")
+        gguf(self.root / "draft.gguf", general__architecture="dflash")
+        body = json.loads(cfg.read_text())
+        body["args"] += ["--mimo-dflash", "draft.gguf"]
+        cfg.write_text(json.dumps(body))
+        self.svc._auto_last = marker = object()
+        self.assertEqual(registry.describe(cfg)["status"], "available")
+        failure = SimpleNamespace(returncode=1, stderr="strata-poly: MiMo DFlash: wrong target taps", stdout="")
+        with mock.patch.object(S.subprocess, "run", return_value=failure) as probe:
+            with self.assertRaisesRegex(ValueError, "wrong target taps"):
+                self.svc.switch_model("mimo")
+        self.assertIn("--mimo-dflash-preflight", probe.call_args.args[0])
+        self.assertIs(self.svc._auto_last, marker)
+        self.assertEqual((self.old.stops, self.old.starts, self.svc.model), (0, 0, "alpha"))
+
+    def test_dflash_effective_cli_gpu_override_refused_before_switch(self):
+        cfg = install(self.root, "mimo", "mimo2", "mimo.gguf")
+        gguf(self.root / "draft.gguf", general__architecture="dflash")
+        body = json.loads(cfg.read_text())
+        body["args"] += ["--mimo-dflash", "draft.gguf"]
+        cfg.write_text(json.dumps(body))
+        self.svc.cfg_overrides = {"gpu": [0, 1]}
+        with mock.patch.object(S.subprocess, "run") as probe:
+            with self.assertRaisesRegex(ValueError, "one GPU"):
+                self.svc.switch_model("mimo")
+        probe.assert_not_called()
+        self.assertEqual((self.old.stops, self.old.starts, self.svc.model), (0, 0, "alpha"))
 
     def test_a_switch_reads_the_config_as_the_start_does(self):
         """0.1.45's start splits an option written as one entry of "args" (#2267) and lifts "--reasoning-effort" out of

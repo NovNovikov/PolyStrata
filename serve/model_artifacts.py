@@ -1,6 +1,7 @@
 """Shared filesystem preflight for strata-poly target and optional drafter GGUFs."""
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -30,6 +31,57 @@ def draft_enabled(args):
 
     return integer("--window", 0) != 1 and min(integer("--prompt-batch", 1024),
                                                integer("--max-context", 8192)) != 1
+
+
+def mimo_dflash_problem(args: list[str], cfg: dict) -> str | None:
+    """Cheap listing/startup checks; the native preflight also checks the actual GGUF descriptors before switch."""
+    if "--mimo-dflash" not in args:
+        return None
+
+    def last(*flags, default=None):
+        for i in range(len(args) - 2, -1, -1):
+            if args[i] in flags:
+                return args[i + 1]
+        return default
+
+    def integer(*flags, default=0):
+        value = last(*flags, default=default)
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            raise ValueError(f"{flags[0]} requires an integer") from None
+
+    try:
+        if not arg(args, "--mimo-dflash"):
+            return "--mimo-dflash needs a GGUF path"
+        if "--no-draft" in args or "--draft-model" in args:
+            return "--mimo-dflash cannot be combined with --draft-model or --no-draft"
+        if "--dump-layers" in args or integer("--window") == 1 or integer("--prompt-batch", default=1024) == 1 or integer("--read-chunk", "--read-chunk-tokens") == 1:
+            return "--mimo-dflash needs a decode window and a prompt batch of at least two"
+        if "--compact-graphs" in args:
+            return "--mimo-dflash supports regular CUDA graphs, not --compact-graphs"
+        if last("--kv", default="fp16") != "fp16":
+            return "MiMo DFlash needs FP16 target KV (--kv fp16); Q8_0 denotes the drafter weights"
+        if cfg.get("vision") or cfg.get("ds4_pictures") or any(o in args for o in ("--vision", "--images", "--lora", "--lora-scaled")):
+            return "MiMo DFlash does not support vision, audio or adapters"
+        env = cfg.get("env") or {}
+        if not isinstance(env, dict):
+            return '"env" must be an object'
+        tail = str(env.get("STRATA_ROUTE_TAIL_SKIP", os.environ.get("STRATA_ROUTE_TAIL_SKIP", integer("--tail-skip"))))
+        if (tail and int(tail)) or float(last("--skip-weight", default=0)) > 0:
+            return "--mimo-dflash requires exact target routing (no --tail-skip or --skip-weight)"
+        if cfg.get("backend") in ("hip", "sycl", "metal", "cpu"):
+            return "--mimo-dflash requires the CUDA backend"
+        from serve.replicas import gpu_groups
+        gpu = cfg.get("gpu")
+        cards = gpu if isinstance(gpu, (list, tuple)) else [x for x in str(gpu).split(",") if x.strip()]
+        para = cfg.get("parallel")
+        if (integer("--batch", "--slots") or (last("--batch", "--slots") is None and type(para) is int and para > 1)
+                or last("--layer-split") or len(cards) > 1 or gpu_groups(cfg)):
+            return "--mimo-dflash requires one GPU and serial requests (no split, parallel slots or replicas)"
+    except (ValueError, TypeError) as e:
+        return f"invalid MiMo DFlash configuration: {e}"
+    return None
 
 
 def split_paths(path: Path, declared_count: int | None = None) -> list[Path]:
