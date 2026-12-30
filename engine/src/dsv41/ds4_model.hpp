@@ -247,7 +247,7 @@ public:
     /// Keep the state at the current position in checkpoint slot 0 or 1 (the end of a prompt, the position before it);
     /// restore(limit) goes back to the latest one at or before limit (-1: none).
     void checkpoint(int slot = 0);
-    bool restore(int64_t limit);
+    bool restore(int64_t limit, std::string* error = nullptr);
     int64_t restorable(int64_t limit) const;
     /// Checkpoint 1 also becomes the anchor (kept until a restore goes before it): the position before the end of the
     /// first prompt of a run that continued in place, where a re-rendered history (earlier reasoning dropped) splits.
@@ -267,10 +267,13 @@ public:
     /// the pieces the state a prompt continues is made of.  0 and err: nothing was set aside (it holds pictures, there
     /// is no conversation, or the conversation is already set aside - unchanged since).
     /// `at` >= 0: the conversation as it stood at its restore point `at` (a mark kept by mark()), though it was read on past it.
-    uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at = -1);
+    uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at = -1, bool semantic = false, const std::function<bool()>& poll = {});
+    size_t semantic_slot_bytes(int64_t at) const;
+    uint64_t semantic_staging_ram() const;
+    std::string semantic_identity() const;
     /// `data` (a slot's bytes) back into the model: the state at the slot's position n_pos, as slot_save took it -
     /// what a prompt that continues the slot's tokens reads on from (the caller checked the tokens are a prefix).
-    bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err);
+    bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, bool semantic = false, const std::function<bool()>& poll = {});
     /// What a saved conversation must match: this engine's version, this model's geometry and files and the drafter's
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;

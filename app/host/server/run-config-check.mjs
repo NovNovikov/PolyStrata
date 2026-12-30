@@ -32,7 +32,7 @@ export const KNOWN_KEYS = new Set([
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
   'thinking', 'engine_ready_s', 'engine_quit_wait_s', 'nemochonk_dmtp5', 'nemochonk_vision', 'nemochonk_vision_device', 'vision_device', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'state_epoch', 'custom', 'display_name', 'base_family', 'base_model', 'custom_bytes', 'custom_source', 'own_gguf_dir', 'own_gguf_files', 'qwen4_mtp_spec', 'qwen4_mtp_min_p', 'qwen4_mtp_q4', 'qwen4_draft_vocab', 'qwen4_ple', 'qwen4_mtp_sidecar',  /* qwen4_ple: the word table (PLE) choice of a kquants build or GSQ-RCO-IQ3_S (Control 0.1.81+, read by setup and the Models screen); qwen4_mtp_sidecar: the draft layer's own sidecar file */  /* what setup writes for a custom build and for the person's own folder (#8588) */ 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
   'family', 'nemochonk_plan', 'nemochonk_vision_ram_gib', 'nemochonk_tier', 'glimmer_mmproj', 'glimmer_draft', 'glimmer_vision_device',
-  'dsv41_engram', 'dsv41_dspark', 'dsv41_mmproj', 'dsv41_vision_device', 'opencc',
+  'dsv41_engram', 'dsv41_dspark', 'dsv41_mmproj', 'dsv41_vision_device', 'dsv41_checkpoints', 'opencc',
   'hy4_gguf_build', 'hy4_engram', 'hy4_vision', 'hy4_dfly', 'vision_mode', 'kv_resident', 'kv_grow',
 ]);
 
@@ -152,6 +152,13 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
       if (!['on', 'off'].includes(value)) add('error', 'choice', key, { key, choices: 'on, off', value: show(value) }, `"thinking" must be one of on, off, not ${show(value)}.`);
     } else if (key === 'ling32_mtp' || key === 'ling32_spec_block') {
       if (key === 'ling32_mtp' ? (typeof value !== 'string' || !value) : (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 8)) add('error', 'text', key, { key }, key === 'ling32_mtp' ? '"ling32_mtp" must be the path of the MTP sidecar file, in quotes.' : '"ling32_spec_block" must be a whole number from 1 to 8.');
+    } else if (key === 'dsv41_checkpoints') {
+      const valid = value && typeof value === 'object' && !Array.isArray(value) &&
+        Object.keys(value).every(k => ['directory','max_mib','max_files'].includes(k)) &&
+        typeof value.directory === 'string' && value.directory.trim().length > 0 &&
+        (value.max_mib === undefined || Number.isInteger(value.max_mib) && value.max_mib >= 1 && value.max_mib <= 4194304) &&
+        (value.max_files === undefined || Number.isInteger(value.max_files) && value.max_files >= 1 && value.max_files <= 1024);
+      if (!valid) add('error','text',key,{key},'"dsv41_checkpoints" needs a directory and optional positive max_mib/max_files.');
     } else if (key === 'nemochonk_dmtp5' || key === 'nemochonk_vision' || key === 'glimmer_draft' || key === 'glimmer_mmproj' || key === 'dsv41_engram' || key === 'dsv41_dspark' || key === 'dsv41_mmproj') {   // NemoChonk / Muse-Glimmer / DeepSeek-V4.1: companion file paths
       if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, `"${key}" must be the path of the companion GGUF/shard file, in quotes.`);
     } else if (key === 'nemochonk_vision_device' || key === 'glimmer_vision_device' || key === 'dsv41_vision_device' || key === 'vision_device') {   // Where the pictures are read (cpu | gpu; user-overridable)

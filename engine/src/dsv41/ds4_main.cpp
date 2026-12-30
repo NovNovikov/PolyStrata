@@ -32,6 +32,7 @@
 #include "ds4_marks.hpp"
 #include "ds4_sched.hpp"
 #include "ds4_model.hpp"
+#include "ds4_checkpoint.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
 #include "strata/platform/io_priority.hpp"
@@ -120,6 +121,7 @@ void usage() {
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--profile-readonly] [--ssd-cache GB] [--ssd-policy lru|lfu|lfulru] [--no-expert-cache] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark-gguf FILE.gguf] [--dspark-block N] [--dspark-conf F] [--experts N|auto]\n"
                  "           [--vision on|off] [--vision-mode auto|cpu|gpu] [--vision-resident (--serve: keep the picture tower on the card; default: in RAM between pictures)] [--mmap-experts on|off|auto] [--decode-graphs on|off] [--parallel N (--serve: N conversations at once)]\n"
+                 "           [--dsv41-checkpoint-dir DIR (--serve, --parallel 1)] [--dsv41-checkpoint-mib N (default 32768)] [--dsv41-checkpoint-count N (default 32)]\n"
                  "           (--ids I,J,... [--images FILE] [--n N] [--dump-logits FILE] | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT\n"
                  "           | --pack-info)\n");
@@ -475,6 +477,8 @@ struct Req {
     // the end of a start other conversations share, given up last) - a later prompt that leaves this one past one of them
     // goes back there (ds4_marks.hpp); pin=N is shared=N.  tail=<pos>: the point near the prompt's tail, kept like a mark
     std::vector<int64_t> marks;
+    std::vector<int64_t> semantic_marks;
+    bool semantic_read=false, semantic_off=false;
     long long shared = -1, tail = -1;
     long long rid = -1;     // rid=<id> (--parallel: every request's, its lines tagged with it)
     float cum = -1.0f;      // dspark_cum=F: the cut on the product of the confidences (-1: the engine's, dspark_cum_default)
@@ -494,6 +498,9 @@ struct Pic {
     uint64_t hash = 0;
     size_t len = 0;   // the span (0: not known yet)
     std::vector<uint8_t> rgb;
+    strata::ds4::semantic::Image identity;
+    std::shared_ptr<const std::vector<uint16_t>> semantic_rows;
+    bool projection_pending=false;
 };
 
 // GENI's file: int32 'DSI1', int32 count, then per picture int64 start, int32 width, int32 height and its
@@ -534,7 +541,11 @@ bool inject_fatal_now() {
 }  // namespace
 
 bool read_pics(const std::string& path, std::vector<Pic>& v, std::string& err) {
+    #ifdef _WIN32
+    std::FILE* f = _wfopen(strata::ds4::os::wide(path).c_str(), L"rb");
+#else
     std::FILE* f = std::fopen(path.c_str(), "rb");
+#endif
     if (f == nullptr) {
         err = "cannot open the pictures' file " + path;
         return false;
@@ -623,6 +634,10 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
                 if (n > 0) r.marks.push_back(n);
             }
         }
+        else if (k == "dck") {
+            if(!strata::ds4::semantic::parse_marks(v,r.semantic_marks,r.semantic_read))return false;
+            r.semantic_off = !r.semantic_read;
+        }
         else if (k == "dspark_cum" || k == "spec_cum") r.cum = std::strtof(v.c_str(), nullptr);
         else if (k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);   // (the server's strata_tune names)
         else if (k == "penalty_last_n") r.pen_n = std::atoi(v.c_str());
@@ -631,12 +646,35 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
         else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
         else if (k == "rid") r.rid = std::atoll(v.c_str());
     }
-    return !r.ids.empty() && (!geni || !r.file.empty());
+    return !r.ids.empty() && (!geni || (!r.file.empty() && strata::ds4::semantic::decode_path(r.file)));
 }
 
-int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack) {
+int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack,
+          const strata::ds4::semantic::Options& co) {
+    namespace sc=strata::ds4::semantic;
+    namespace ck=sc::ck;
+    std::unique_ptr<ck::Store> semantic_store;
+    const auto model_identity = co.dir.empty()?std::string{}:m.semantic_identity();
+    const auto executable = co.dir.empty()?std::string{}:ck::executable_identity();
+    const auto environment = co.dir.empty()?std::string{}:sc::environment();
+    const auto identity = model_identity.empty()||executable.empty()||environment.empty()?std::string{}:
+                          sc::digest(model_identity+executable+environment);
+    if(!co.dir.empty()){
+        if(identity.empty()){
+            std::fprintf(stderr,"ds4: cannot identify loaded model/engine for semantic checkpoints\n");
+            return 2;
+        }
+        semantic_store=std::make_unique<ck::Store>(std::filesystem::u8path(co.dir)/"deepseek41",
+                                                   co.mib<<20, co.files,true);
+        if(!semantic_store->ok()){
+            std::fprintf(stderr,"ds4: semantic checkpoint store: %s\n",semantic_store->status());
+            return 2;
+        }
+    }
+
     std::vector<int> eos = parse_ids(eos_list);
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
+    if(semantic_store) std::printf("INFO dsv41_checkpoints=1 dsv41_vision_checkpoints=1\n");
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
         std::printf("READY %lld stop multi=%d\n", (long long) m.max_context(), m.seq_count());
     else
@@ -648,6 +686,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     std::string line;
     unsigned long long counter = 0;
     std::vector<Pic> held;   // the pictures the state holds (start, hash, span)
+    std::vector<Pic> semantic_active; // immutable rows from last committed prompt, independent of live KV reset
     // (DS4_SERVE_DUMP=<prefix>, tests: request i's logits - the prompt's last row, then every decode step's rows - into
     //  <prefix>.<i>.f32, to compare a request's logits byte for byte across processes and histories)
     const char* dump_prefix = std::getenv("DS4_SERVE_DUMP");
@@ -685,7 +724,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const bool slot_keep =
         std::getenv("STRATA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DS4_SLOT_KEEP")) != 0;
     const bool reuse = std::getenv("STRATA_DS4_REUSE") == nullptr || std::atoi(std::getenv("STRATA_DS4_REUSE")) != 0;
-    int slot_max = slot_keep ? std::max(0, (int) env_num("STRATA_DS4_SLOT_CAP", 4)) : 0;
+    int slot_max = slot_keep && !semantic_store ? std::max(0, (int) env_num("STRATA_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("STRATA_DS4_SLOT_MIN", 1024));
     const double slot_days = env_num("STRATA_DS4_SLOT_DAYS", 7);
     const uint64_t slot_budget = (uint64_t) (env_num("STRATA_DS4_SLOT_GB", 16) * 1073741824.0);
@@ -1129,7 +1168,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     // Its lines carry `tag` (" <rid>" with --parallel), stop_now() is its STOP; false: it ended here (its ERR or
     // DONE written)
     struct Prompt {
+        bool semantic=false, exact_images=false;
+        std::vector<sc::Image> image_ids;
         double t0 = 0;
+        double feed_start=0, feed_end=0;
         size_t from = 0;         // the tokens the state already held
         size_t done = 0;         // the prompt's tokens in the state so far
         size_t next_pp = 0;      // (the next PP line's)
@@ -1147,6 +1189,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
     const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
+        if (r.ids.size()>size_t(m.max_context()) || std::max(0LL,r.max_new)>m.max_context()-int64_t(r.ids.size())) {
+            std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", tag.c_str(),
+                        r.ids.size(), r.max_new, (long long) m.max_context());
+            std::printf("DONE%s 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n",tag.c_str(),r.ids.size());
+            std::fflush(stdout);
+            return false;
+        }
         std::vector<Pic>& pics = P.pics;
         pics.clear();
         {
@@ -1163,7 +1212,68 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 return false;
             }
         }
-        if (!reuse) {   // (STRATA_DS4_REUSE=0, for A/Bs and tests: every request is a fresh read of its whole prompt)
+        P.semantic=semantic_store && reuse && r.semantic_read && !r.semantic_off;
+        P.exact_images=bool(semantic_store) && !r.semantic_off;
+        if(P.exact_images && m.semantic_identity()!=model_identity){
+            std::printf("ERR loaded model files changed; restart before using checkpoints\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",r.ids.size());
+            std::fflush(stdout); return false;
+        }
+        // Resolve exact BF16 rows before comparing a single image placeholder.
+        // Active images remain owned until the next prompt commits; disk rows
+        // are checked against the exact normalized RGB and model identity.
+        if(P.exact_images && !pics.empty()){
+            uint64_t active_bytes=0;
+            ck::ProjectionProtection protect_images;
+            for(const Pic& x:semantic_active) if(x.semantic_rows) protect_images.push_back(ck::Store::projection_file_name(x.identity.key));
+            std::map<sc::Key,std::pair<std::shared_ptr<const std::vector<uint16_t>>,sc::Key>> active;
+            const auto poll=[&]{return !in.stop.load();};
+            std::string error;
+            for(Pic& q:pics){
+                ck::NumericalIdentity ctx;ctx.string(identity);ctx.numbers(q.width,q.height,m.dim());
+                if(!ck::projection_key(ctx.bytes,q.rgb,q.identity.key,poll)){error="image lookup cancelled";break;}
+                auto found=active.find(q.identity.key);
+                if(found!=active.end()){q.semantic_rows=found->second.first;q.identity.digest=found->second.second;}
+                else {
+                    for(const Pic& old:semantic_active) if(old.semantic_rows && old.identity.key==q.identity.key){
+                        q.semantic_rows=old.semantic_rows;q.identity.digest=old.identity.digest;break;
+                    }
+                    if(!q.semantic_rows){
+                        auto got=semantic_store->read_projection(q.identity.key,q.rgb,m.dim(),poll,true,true);
+                        auto rows=std::make_shared<std::vector<uint16_t>>();
+                        if(got && sc::from_projection(*got,*rows))q.identity.digest=got->digest;
+                        else {
+                            if(!poll()||!m.encode_image(q.rgb.data(),q.width,q.height,*rows,error)){if(error.empty())error="image encoding cancelled";break;}
+                            ck::ImageProjection projection;
+                            if(!sc::to_projection(*rows,m.dim(),projection)||
+                               !ck::projection_digest(projection,q.rgb,projection.digest,poll)){error="invalid exact image projection";break;}
+                            q.identity.digest=projection.digest;
+                            q.projection_pending=!r.semantic_marks.empty();
+                        }
+                        q.semantic_rows=std::move(rows);
+                    }
+                    active.emplace(q.identity.key,std::make_pair(q.semantic_rows,q.identity.digest));
+                    active_bytes+=q.semantic_rows->size()*sizeof(uint16_t);
+                    if(active_bytes>(co.mib<<20)/4){error="semantic image working set exceeds configured memory budget";break;}
+                }
+                q.len=q.semantic_rows->size()/size_t(m.dim());
+                q.identity.start=q.start;q.identity.len=q.len;
+                if(!r.semantic_marks.empty() && !ck::Store::projection_matches(semantic_store->directory(),q.identity.key,int(q.len),int(q.len),1,m.dim(),q.identity.digest))
+                    q.projection_pending=true;
+                if(q.start<0 || !q.len || size_t(q.start)+q.len>=r.ids.size() ||
+                   (!P.image_ids.empty() && P.image_ids.back().start+int64_t(P.image_ids.back().len)>q.start) ||
+                   !std::all_of(r.ids.begin()+q.start,r.ids.begin()+q.start+q.len,[&](int t){return t==img_tok;})){
+                    error="invalid semantic image span";break;
+                }
+                P.image_ids.push_back(q.identity);
+                protect_images.push_back(ck::Store::projection_file_name(q.identity.key));
+            }
+            if(!error.empty()){
+                m.vision_idle();
+                std::printf("ERR%s %s\nDONE%s 0 %zu 0 0 cancel 0 0 0 0 0\n",tag.c_str(),error.c_str(),tag.c_str(),r.ids.size());
+                std::fflush(stdout);return false;
+            }
+        }
+        if (!reuse || r.semantic_off) {   // explicit no-cache request; ordinary behavior unchanged
             m.reset();
             held.clear();
         }
@@ -1174,13 +1284,17 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         // the same tokens with another picture (or none) do not share the state from that picture's span on
         auto same = [](const std::vector<Pic>& v, const Pic& q) {
             for (const Pic& x : v)
-                if (x.start == q.start && x.hash == q.hash) return true;
+                if (x.start == q.start && (x.semantic_rows || q.semantic_rows ?
+                    x.semantic_rows && q.semantic_rows && x.identity.key==q.identity.key &&
+                    x.identity.digest==q.identity.digest : x.hash==q.hash)) return true;
             return false;
         };
         for (const Pic& q : pics)
             if ((size_t) q.start < c && !same(held, q)) c = (size_t) q.start;
         for (const Pic& q : held)
             if ((size_t) q.start < c && !same(pics, q)) c = (size_t) q.start;
+        if(P.exact_images) for(const Pic& q:pics)
+            if(size_t(q.start)<c && c<size_t(q.start)+q.len)c=size_t(q.start);
         size_t from = 0;
         bool took = false, continued = false;   // (continued: the conversation goes on - its anchor stays)
         // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
@@ -1210,17 +1324,58 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             } else if (pi >= 0 && prefix_take(pi)) {
                 from = plen;
                 took = true;   // (the state that comes back holds no pictures)
-            } else if (rs >= 0 && m.restore(limit))
-                from = (size_t) m.pos();
-            else m.reset();
+            } else {
+                std::string restore_error;
+                if(rs>=0 && m.restore(limit,&restore_error))from=size_t(m.pos());
+                else {
+                    if(gpu_fatal_text(restore_error))die_gpu_fatal(restore_error);
+                    if(!restore_error.empty())note("live checkpoint restore failed: "+restore_error);
+                    m.reset();
+                }
+            }
+        }
+        if(P.semantic){
+            double heartbeat=now_ms();
+            const auto poll=[&]{
+                if(now_ms()-heartbeat>1000){std::printf("NOTE checkpoints: restoring dsv41\n");std::fflush(stdout);heartbeat=now_ms();}
+                return !in.stop.load();
+            };
+            const auto identity_at=[&](int d){return sc::prefix_identity(identity,d,P.image_ids);};
+            const auto candidates=semantic_store->candidates_by_prefix(r.ids,int(from),identity_at);
+            for(const auto& hit:candidates){
+                std::vector<uint8_t> bytes;
+                const auto n=m.semantic_slot_bytes(hit.depth);
+                if(!sc::payload_fits(n,co.mib<<20,m.semantic_staging_ram(),strata::ds4::os::commit().avail)){
+                    note("semantic checkpoint restore skipped: insufficient RAM/commit or disk quota");continue;
+                }
+                try{bytes.resize(n);}catch(const std::bad_alloc&){note("checkpoint restore exceeds available RAM");break;}
+                if(in.stop.load())break;
+                const auto read=[&](uint64_t at,uint8_t* p,size_t count){std::memcpy(bytes.data()+at,p,count);return true;};
+                ck::Store::IoReport report;
+                if(!semantic_store->restore(hit,identity_at(hit.depth),r.ids.data(),n,read,poll,&report)){
+                    const std::string status=report.status;
+                    if(report.metadata_exact && (status=="checksum_mismatch"||status=="trailing_bytes"))semantic_store->discard(hit);
+                    else if(status=="file_size_mismatch"||status=="header_mismatch")
+                        (void)semantic_store->has_expected_size(hit.path.filename().string(),40+identity_at(hit.depth).size()+uint64_t(hit.depth)*4+n);
+                    note("semantic checkpoint unavailable: "+status);
+                    if(!poll())break;
+                    continue;
+                }
+                std::string error;
+                if(!m.slot_load(bytes.data(),bytes.size(),hit.depth,error,true,poll) ||
+                   m.tokens().size()!=size_t(hit.depth) ||
+                   !std::equal(m.tokens().begin(),m.tokens().end(),r.ids.begin())){
+                    if(gpu_fatal_text(error))die_gpu_fatal(error);
+                    note("semantic checkpoint device restore failed: "+error);
+                    m.reset();from=0;held.clear();break;
+                }
+                from=hit.depth;took=true;continued=false;semantic_store->touched(hit);
+                break;
+            }
+            std::printf("NOTE checkpoints: dsv41 reused=%zu prompt=%zu recalc=%zu\n",from,r.ids.size(),r.ids.size()-from);
+            std::fflush(stdout);
         }
         if (took || from == 0) held.clear();   // (a slot is text only: the state that comes back holds no pictures)
-        if ((int64_t) r.ids.size() + std::max(0LL, r.max_new) > m.max_context()) {
-            std::printf("ERR%s the prompt (%zu tokens) and max_new %lld are more than the context %lld\n", tag.c_str(),
-                        r.ids.size(), r.max_new, (long long) m.max_context());
-            std::fflush(stdout);
-            return false;
-        }
         std::string err;
         bool ok = true;
         // the pictures whose spans the prompt reads (the rest the state holds): encoded (or the cache's), checked
@@ -1229,10 +1384,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             const double te = now_ms();
             int encoded = 0;
             for (Pic& q : pics) {
-                for (const Pic& x : held)
+                if(!P.exact_images) for (const Pic& x : held)
                     if (x.start == q.start && x.hash == q.hash) q.len = x.len;
                 if (q.len > 0 && (size_t) q.start + q.len <= from) continue;
-                std::shared_ptr<const std::vector<uint16_t>> rows = spans.get(m, q, err);
+                std::shared_ptr<const std::vector<uint16_t>> rows;
+                if(P.exact_images)rows=q.semantic_rows;
+                else if(r.semantic_off){
+                    auto fresh=std::make_shared<std::vector<uint16_t>>();
+                    if(m.encode_image(q.rgb.data(),q.width,q.height,*fresh,err))rows=fresh;
+                }else rows=spans.get(m,q,err);
                 if (!rows) {
                     ok = false;
                     break;
@@ -1254,7 +1414,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fprintf(stderr, "maya ds4 serve: %zu pictures, %d read (%.0f ms)\n", pics.size(), encoded,
                              now_ms() - te);
             }
-            for (Pic& q : pics) q.rgb = {};   // (only the start, hash and span stay)
+            for (Pic& q : pics) if(!q.projection_pending)q.rgb = {};   // (only the start, hash and span stay)
             m.vision_idle();   // (the tower's graphics memory back before the prompt and its experts need it)
         }
         if (!ok) {
@@ -1280,7 +1440,15 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         int64_t& tail_at = P.tail_at;
         tail_at = -1;
         P.ms_main = P.ms_tail = 0.0;
-        if (m.marks_cap() > 0) {
+        if(P.semantic){
+            for(int64_t at:r.semantic_marks){
+                if(at<=0 || at<(int64_t)from || at>=(int64_t)total-1 ||
+                   sc::prefix_identity(identity,at,P.image_ids).empty())continue;
+                if(cuts.size()>=size_t(m.marks_cap()))break;
+                cuts.push_back({at,false});
+            }
+            std::sort(cuts.begin(),cuts.end(),[](const auto& a,const auto& b){return a.pos<b.pos;});
+        } else if (m.marks_cap() > 0) {
             std::vector<int64_t> asked = r.marks;
             if (r.tail > (long long) from && r.tail < (long long) total - 1) {
                 const bool was = tail_cost.costly();
@@ -1314,6 +1482,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[next_cut++].shared);   // (the state as it is)
         P.from = from;
         P.done = from;
+        P.feed_start=now_ms();
         P.next_pp = from + 64;
         P.continued = continued;
         return true;
@@ -1345,7 +1514,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::fflush(stdout);
         });
         // (DS4_LAST_WINDOW=1: the last token in a window of its own after the checkpoint, as before - for A/B runs)
-        static const bool last_window = std::getenv("DS4_LAST_WINDOW") != nullptr;
+        const bool last_window = semantic_store || std::getenv("DS4_LAST_WINDOW") != nullptr;
         m.set_cancel(stop_now);
         bool stopped = false;
 
@@ -1442,7 +1611,9 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         if (inject_fatal_now()) die_gpu_fatal("injected (DS4_INJECT_FATAL): an illegal memory access was encountered");
         if (!ok && gpu_fatal_text(err)) die_gpu_fatal(err);
         if (stopped || (!ok && m.cancelled())) {
-            const bool back = from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
+            std::string rollback_error;
+            const bool back = (!P.exact_images || (P.pics.empty()&&held.empty())) && from > 0 && m.restore((int64_t) from,&rollback_error) && (size_t) m.pos() == from;
+            if(gpu_fatal_text(rollback_error))die_gpu_fatal(rollback_error);
             if (!back) {
                 m.reset();
                 held.clear();
@@ -1470,10 +1641,130 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         m.checkpoint(0);
         if (!P.continued && slot_max > 0) m.pin();   // (a new run of prompts: where it may be rendered again from)
     };
+    static const long test_nan_at = [] { const char* v=std::getenv("STRATA_TEST_NAN_STOP_AT"); return v?std::atol(v):0L; }();
+    long served=0;
+    bool test_nan=false;
     const auto prompt_in = [&](Req& r, bool geni, const std::string& tag, const std::function<bool()>& stop_now,
                                Prompt& P) -> bool {
         if (!prompt_begin(r, geni, tag, P) || !prompt_piece(r, tag, stop_now, P, r.ids.size(), nullptr)) return false;
+        P.feed_end=now_ms();
+        test_nan=test_nan_at>0 && ++served==test_nan_at;
+        if(P.semantic && !stop_now()) {
+            std::vector<float> logits;
+            if(test_nan || m.router_nonfinite() || !m.logits(logits) || logits.empty() ||
+                !std::all_of(logits.begin(),logits.end(),[](float v){return std::isfinite(v);})) {
+                std::printf("ERR%s non-finite prompt state or failed logits; checkpoint not published\nDONE%s 0 %zu 0 0 cancel 0 0 0 0 0\n",tag.c_str(),tag.c_str(),r.ids.size());
+                std::fflush(stdout); m.reset();held.clear();return false;
+            }
+        }
         prompt_end(P);
+        if(P.semantic && !stop_now() && m.semantic_identity()==model_identity && !r.semantic_marks.empty()){
+            // Immutable projections are published only once the entire prompt has
+            // passed span validation and completed its read. The prior active
+            // working set is protected until this request's commit.
+            ck::ProjectionProtection protected_images;
+            uint64_t all_bytes=0, missing_bytes=0;
+            size_t missing_count=0;
+            for(const Pic& q:held)if(q.semantic_rows) {
+                const auto key=ck::Store::projection_file_name(q.identity.key);
+                if(std::find(protected_images.begin(),protected_images.end(),key)!=protected_images.end())continue;
+                protected_images.push_back(key);
+                const uint64_t bytes=ck::Store::projection_disk_bytes(q.semantic_rows->size()*sizeof(float));
+                all_bytes+=bytes;
+                if(q.projection_pending){missing_bytes+=bytes;++missing_count;}
+            }
+            bool reserved=true, transaction=false, newest_published=false;
+            int64_t newest=0;
+            struct TransactionGuard {
+                ck::Store& store;bool& active;
+                ~TransactionGuard(){if(active){(void)store.finish_image_transaction(false);active=false;}}
+            } transaction_guard{*semantic_store,transaction};
+            if(missing_count) {
+                for(int64_t at:r.semantic_marks)
+                    if(at>newest && at<int64_t(r.ids.size()) && m.restorable(at)==at &&
+                       !sc::prefix_identity(identity,at,P.image_ids).empty())newest=at;
+                const auto ident=sc::prefix_identity(identity,newest,P.image_ids);
+                const auto payload=newest>0?m.semantic_slot_bytes(newest):0;
+                const uint64_t newest_bytes=40+ident.size()+uint64_t(newest)*sizeof(int32_t)+payload;
+                reserved=newest>0 && payload>0 && !stop_now() &&
+                    sc::payload_fits(payload,co.mib<<20,m.semantic_staging_ram(),strata::ds4::os::commit().avail);
+                if(reserved) {transaction=semantic_store->begin_image_transaction();reserved=transaction;}
+                if(reserved) reserved=semantic_store->reserve_projection_working_set(protected_images,all_bytes,missing_bytes,missing_count,
+                        newest_bytes,ck::name_for(ident,r.ids.data(),int(newest)));
+                if(!reserved)note("semantic image working set not admitted by disk quota");
+            }
+            for(Pic& q:held)if(reserved && q.projection_pending && !stop_now()){
+                ck::ImageProjection projection;
+                if(sc::to_projection(*q.semantic_rows,m.dim(),projection)){
+                    projection.digest=q.identity.digest;
+                    if(!semantic_store->save_projection(q.identity.key,projection,[&]{return !stop_now();},protected_images)){
+                        if(!ck::Store::projection_matches(semantic_store->directory(),q.identity.key,projection)) {
+                            reserved=false;note("semantic image projection not saved");break;
+                        }
+                    }
+                }
+            }
+            double heartbeat=now_ms();
+            const auto poll=[&]{
+                if(now_ms()-heartbeat>1000){std::printf("NOTE checkpoints: saving dsv41\n");std::fflush(stdout);heartbeat=now_ms();}
+                return !stop_now();
+            };
+            std::vector<std::string> protect;
+            auto publish_marks=r.semantic_marks;
+            if(transaction)std::stable_sort(publish_marks.begin(),publish_marks.end(),std::greater<int64_t>());
+            for(int64_t at:publish_marks){
+                if(transaction&&!reserved)break;
+                const auto ident=sc::prefix_identity(identity,at,P.image_ids);
+                if(at<=0 || at>=(int64_t)r.ids.size() || ident.empty())continue;
+                const auto name=ck::name_for(ident,r.ids.data(),int(at));
+                const auto n=m.semantic_slot_bytes(at);
+                if(semantic_store->has_expected_size(name,40+ident.size()+uint64_t(at)*4+n)){
+                    protect.push_back(name); if(at==newest)newest_published=true;continue;
+                }
+                if(m.restorable(at)!=at || stop_now())continue;
+                ck::ProjectionProtection image_protect;
+                bool backed=true;
+                for(const Pic& q:held)if(q.start<at){
+                    if(!ck::Store::projection_matches(semantic_store->directory(),q.identity.key,int(q.len),int(q.len),1,m.dim(),q.identity.digest)){
+                        backed=false;break;
+                    }
+                    image_protect.push_back(ck::Store::projection_file_name(q.identity.key));
+                }
+                if(!backed)continue;
+                if(!sc::payload_fits(n,co.mib<<20,m.semantic_staging_ram(),strata::ds4::os::commit().avail)){
+                    note("semantic checkpoint save skipped: insufficient RAM/commit or disk quota");continue;
+                }
+                std::vector<uint8_t> bytes;std::string error;
+                try{if(m.slot_save(bytes,error,at,true,poll)!=n){
+                    if(gpu_fatal_text(error))die_gpu_fatal(error);
+                    note("semantic checkpoint capture failed: "+error);continue;
+                }}
+                catch(const std::bad_alloc&){note("checkpoint save exceeds available RAM");continue;}
+                const auto write=[&](uint64_t at,uint8_t* p,size_t count){std::memcpy(p,bytes.data()+at,count);return true;};
+                ck::Store::IoReport report;
+                if(semantic_store->save(ident,r.ids.data(),int(at),n,protect,write,poll,image_protect,&report)){
+                    protect.push_back(name);if(at==newest)newest_published=true;
+                }
+                std::printf("NOTE checkpoints: dsv41 mark=%lld status=%s\n",(long long)at,report.status);
+                std::fflush(stdout);
+            }
+            if(transaction){
+                const bool commit=reserved&&newest_published&&!stop_now();
+                if(!semantic_store->finish_image_transaction(commit))
+                    note("semantic image transaction could not commit; previous cache retained if recoverable");
+                transaction=false;
+            }
+        }
+        if(P.semantic){
+            const auto feed_ms=P.feed_end-P.feed_start;
+            std::printf("NOTE checkpoints: dsv41 prepare_ms=%.3f prefill_ms=%.3f prefill_tok_s=%.3f commit_ms=%.3f\n",
+                P.feed_start-P.t0,feed_ms,feed_ms>0?1000.0*(r.ids.size()-P.from)/feed_ms:0.0,now_ms()-P.feed_end);
+            std::fflush(stdout);
+        }
+        if(P.exact_images && !stop_now()){
+            for(Pic& q:held){q.rgb.clear();q.projection_pending=false;}
+            semantic_active=held;
+        }
         return true;
     };
     const bool multi = m.seq_count() > 1;
@@ -1531,11 +1822,6 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::printf("%s\n", stat_text(t1, s_dec, io_dec, produced, d_off, d_acc).c_str());
         };
         bool nan_stop = false;
-        // test only: STRATA_TEST_NAN_STOP_AT=<n> takes the NaN stop (the same ERR, reset and state drop) once, on the n-th request
-        // this engine serves, at its first poll.  Unset (or 0) it does nothing at all.
-        static const long test_nan_at = [] { const char* v = std::getenv("STRATA_TEST_NAN_STOP_AT"); return v != nullptr ? std::atol(v) : 0L; }();
-        static long served = 0;
-        const bool test_nan = test_nan_at > 0 && ++served == test_nan_at;
         for (;;) {
             if (in.stop.load()) {
                 finish = "cancel";
@@ -1616,7 +1902,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                      s.experts ? 100.0 * (double) s.cpu_experts / (double) s.experts : 0.0);
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept; %s\n", d_acc, d_off,
                                     per_position(s_dec, s).c_str());
-        if (nan_stop) {   // (its state holds the NaNs: the next request starts from nothing)
+        if (nan_stop || r.semantic_off) {   // no-cache requests and invalid state never become the next prompt
             m.reset();
             held.clear();
         }
@@ -2798,6 +3084,7 @@ int check_multi(strata::ds4::Model& m, const std::vector<int>& ids, int n) {
 #include "sampler_stat.inc"
 #endif
 int main(int argc, char** argv) {
+    strata::ds4::semantic::Options co;
     strata::ds4::os::fine_timer();
     strata::platform::restore_normal_io_priority();   // #4733
 #if defined(STRATA_METAL)
@@ -2918,6 +3205,14 @@ int main(int argc, char** argv) {
         else if (a == "--score-out") score_out = val("--score-out");
         else if (a == "--profile-run") prof_ids = val("--profile-run");
         else if (a == "--spec-eval") spec_ids = val("--spec-eval");
+        else if (a == "--dsv41-checkpoint-dir") co.dir=val("--dsv41-checkpoint-dir");
+        else if (a == "--dsv41-checkpoint-mib" || a == "--dsv41-checkpoint-count"){
+            auto word=val(a.c_str()); uint64_t number=0;
+            auto [p, ec]=std::from_chars(word.data(),word.data()+word.size(),number);
+            if(ec!=std::errc{} || p!=word.data()+word.size() || number==0 ||
+               number>(a=="--dsv41-checkpoint-count"?1024ull:(1ull<<22)))return 2;
+            if(a=="--dsv41-checkpoint-count")co.files=size_t(number);else co.mib=number;
+        }
         else if (a == "--serve") serve_mode = true;
         else if (a == "--parallel") {   // (--serve: conversations at once)
             o.seqs = std::atoi(val("--parallel").c_str());
@@ -2937,6 +3232,23 @@ int main(int argc, char** argv) {
             usage();
             return 2;
         }
+    }
+#if !defined(_WIN32) && !defined(__linux__)
+    if(!co.dir.empty()){std::fprintf(stderr,"dsv41 persistent checkpoints require Windows or Linux executable identity\n");return 2;}
+#endif
+    if(!co.dir.empty()){
+        for(const char* key:{"STRATA_DS4_DISK_SKIP_W","STRATA_DS4_RAM_SKIP_W"}){
+            const char* v=std::getenv(key);
+            if(v && std::atof(v)>0){
+                std::fprintf(stderr,"dsv41 semantic checkpoints refuse approximate expert skipping (%s)\n",key);return 2;
+            }
+        }
+    }
+    if(!co.dir.empty() && std::getenv("STRATA_DS4_SLOT_KEEP") && std::atoi(std::getenv("STRATA_DS4_SLOT_KEEP"))!=0){
+        std::fprintf(stderr,"dsv41 semantic checkpoints replace legacy disk session slots; unset STRATA_DS4_SLOT_KEEP\n");return 2;
+    }
+    if(!co.dir.empty() && (!serve_mode || o.seqs!=1)){
+        std::fprintf(stderr,"dsv41 semantic checkpoints require --serve, --parallel 1 indivisible conversation\n");return 2;
     }
     o.dspark_gguf = dspark_cli.dspark_gguf;
     o.dspark = dspark_cli.dspark;
@@ -2976,7 +3288,7 @@ int main(int argc, char** argv) {
     }
     if (!o.vision_only) std::fprintf(stderr, "%s", m.describe().c_str());
     if (const char* idle = std::getenv("DS4_TEST_IDLE_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(idle)));   // (tests: a person typing)
-    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack);
+    if (serve_mode) return serve(m, eos, spec, o.dspark_conf, o.pack, co);
     const int window_given = window;
     if (window == 0) window = 16;   // (the scoring / profiling runs; the plain run below takes the model's feed unit)
     if (!prof_ids.empty()) return profile_run(m, prof_ids, window);

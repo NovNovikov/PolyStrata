@@ -141,7 +141,104 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # #11095 / #11110: strata-dsv41 rejects --prompt-cache-spread as an unknown option; strip it from saved configs too.
     args = [a for a in args if a != "--prompt-cache-spread"]
 
+    block=cfg.get("dsv41_checkpoints")
+    if block is not None:
+        if not isinstance(block,dict) or set(block)-{"directory","max_mib","max_files"}:
+            raise ValueError("dsv41_checkpoints: expected directory, optional max_mib and max_files")
+        directory=block.get("directory")
+        if not isinstance(directory,str) or not directory.strip() or "\0" in directory:
+            raise ValueError("dsv41_checkpoints.directory must be a nonempty path")
+        extra=["--dsv41-checkpoint-dir",directory]
+        for field,opt,maximum in (("max_mib","--dsv41-checkpoint-mib",1<<22),("max_files","--dsv41-checkpoint-count",1024)):
+            if field in block:
+                val=block[field]
+                if type(val) is not int or not 1<=val<=maximum:raise ValueError(f"dsv41_checkpoints.{field}: expected 1..{maximum}")
+                extra += [opt,str(val)]
+        args=[x for i in range(0,len(extra),2) if extra[i] not in args for x in extra[i:i+2]]+args
+    if "--dsv41-checkpoint-dir" in args and "--parallel" in args and args[args.index("--parallel")+1]!="1":
+        raise ValueError("DeepSeek semantic checkpoints require --parallel 1")
     return args
+
+
+def semantic_capable(engine):
+    return (getattr(engine,"dsv41_engine",False) is True and not getattr(engine,"batch",0)
+            and str((getattr(engine,"info",None) or {}).get("dsv41_checkpoints"))=="1")
+
+
+def semantic_vision_capable(engine):
+    return semantic_capable(engine) and str((getattr(engine,"info",None) or {}).get("dsv41_vision_checkpoints"))=="1"
+
+
+def semantic_marks(service,messages,tools,kwargs,ids):
+    """Mark boundaries in a full 1214 render, not in truncated histories.
+    The template's last_user-dependent drop_thinking changes earlier turns
+    when a history is truncated. An annotated clone of the actual template
+    must produce the identical prompt after markers are removed.
+    """
+    import copy,os,uuid
+    from serve.frontend import (_has_image,_text_of,continuation_of,mark_think_literals,unmark_think_literals)
+    from serve import muse_kind
+    if len(ids)<2:return ()
+    source=getattr(service.template,"source","")
+    needle="{%- set idx = loop.index0 -%}"
+    if source.count(needle)!=1:
+        return muse_kind.semantic_marks(service,messages,tools,kwargs,ids)
+    depth=[len(ids)-1]
+    root=0
+    for m in messages:
+        if m.get("role") not in ("system","developer"):break
+        root+=1
+    assistants=[i for i,m in enumerate(messages) if m.get("role")=="assistant"
+                and not (i==len(messages)-1 and continuation_of(messages))
+                and (i==len(messages)-1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS")=="1"
+                     or _text_of(m.get("content")).strip() or _has_image(m.get("content"))
+                     or m.get("content_blocks") or m.get("tool_calls"))]
+    n=len(assistants);pivot=n-n%5
+    cuts=([assistants[-1]+1] if n else [])+([root] if root else [])
+    if pivot:
+        cuts.append(assistants[pivot-1]+1)
+        if pivot>5 and n%5<3:cuts.append(assistants[pivot-6]+1)
+    cuts=list(dict.fromkeys(k for k in cuts if k<len(messages)))
+    if not cuts:return tuple(depth)
+    marked,mt,changed=mark_think_literals(messages,tools,service.literals)
+    try:
+        # Unique per render; cannot be a user delimiter, nor an emitted token.
+        nonce="\u0001poly-ds4-"+uuid.uuid4().hex+"-"
+        markers={k:nonce+str(k)+"\u0001" for k in cuts}
+        annotated=[dict(m, _poly_ds4_mark=markers.get(i,"")) for i,m in enumerate(marked)]
+        cached=getattr(service,"_dsv41_marked_template",None)
+        if cached is None or cached[0] is not service.template or cached[1]!=source:
+            template=copy.copy(service.template)
+            template.template=service.template.template.environment.from_string(
+                source.replace(needle,needle+'{{- m.get("_poly_ds4_mark", "") -}}',1))
+            service._dsv41_marked_template=(service.template,source,template)
+        else:
+            template=cached[2]
+        annotated_text=template.render(annotated,tools=mt,**kwargs)
+        cleaned=annotated_text
+        for marker in markers.values():cleaned=cleaned.replace(marker,"")
+        full=(service.render_continuation(marked,mt,kwargs) if continuation_of(messages)
+              else service.render_prompt(marked,mt,kwargs))
+        if (cleaned!=full and (not continuation_of(messages) or not cleaned.startswith(full))):
+            return tuple(depth)
+        def tokens(raw):
+            text,plain=unmark_think_literals(raw,service.literals) if changed else (raw,())
+            return service.tok.encode(text,parse_special=True,plain=plain) if plain else service.tok.encode(text,parse_special=True)
+        reference=tokens(full)
+        if reference!=ids[:len(reference)]:return tuple(depth)
+        for k in cuts:
+            marker=markers[k]
+            if annotated_text.count(marker)!=1:continue
+            prefix=annotated_text[:annotated_text.index(marker)]
+            for other in markers.values():prefix=prefix.replace(other,"")
+            if len(prefix)>=len(full) or not full.startswith(prefix):continue
+            head=tokens(prefix)
+            at=0
+            while at<len(head) and at<len(ids) and head[at]==ids[at]:at+=1
+            if at and at<len(ids)-1 and len(head)-at<=8 and at not in depth:depth.append(at)
+    except (ValueError,TypeError,AttributeError):
+        return tuple(depth)
+    return tuple(depth)
 
 
 def refuse(engine, req: dict) -> None:

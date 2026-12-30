@@ -3994,6 +3994,20 @@ class StrataEngine:
             else:
                 head+=option
             cancel._hy4_checkpoint_plan=None
+        ds_plan=getattr(cancel,"_dsv41_checkpoint_plan",None)
+        if dsv41_kind.semantic_capable(self):
+            option=None
+            if (sampling or {}).get("cache_prompt") is False:
+                option=" dck=off"
+            elif ds_plan is not None and ds_plan[0] is ids and ds_plan[2]==embeddings and not prefill_only:
+                option=" dck="+(",".join(map(str,ds_plan[1])) if ds_plan[1] else "read")
+                cancel._dsv41_checkpoint_plan=None
+            if option or embeddings:
+                option=option or ""
+                if embeddings:
+                    bundle="hex:"+str(embeddings).encode("utf-8").hex()
+                    head=f"GENI {int(max_new)}{keys}"+option+" "+bundle
+                else:head+=option
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -4082,6 +4096,10 @@ class StrataEngine:
                             allow = max(silence, PP_SLACK * chunk / rate)
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
+                    yield None
+                elif line.startswith("NOTE checkpoints:") and dsv41_kind.semantic_capable(self):
+                    print("[strata] "+line[len("NOTE "):],flush=True)
+                    if cancel.is_set():return
                     yield None
                 elif line == "CKPTIO" and muse_kind.semantic_capable(self):
                     if cancel.is_set():
@@ -8433,6 +8451,7 @@ class Service:
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
         hy4_vision_marks = None
+        dsv41_vision_marks = None
         extra_img_tokens = 0
         if images and ((self.hy4 and getattr(self.engine, "hy4_engine", False)
                         and not isinstance(self.vision, Hy4FlashPictures) and not hy4_kind.native(self.engine)) or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or (getattr(self, "muse", False) and not isinstance(self.vision, MuseVision))):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 / Muse Glimmer: in-process engine reads pictures directly (INFO images=1)
@@ -8511,6 +8530,12 @@ class Service:
                     hy4_vision_marks = list(() if (req or {}).get("strata_checkpoint") is False else
                                             muse_kind.semantic_marks(self,messages,tools,kwargs,ids))
                     options["semantic_depths"] = hy4_vision_marks
+                elif (isinstance(self.vision,ds_pictures.DsPictures) and cancel is not None
+                      and dsv41_kind.semantic_vision_capable(self.engine)
+                      and (req or {}).get("cache_prompt") is not False):
+                    dsv41_vision_marks=list(() if (req or {}).get("strata_checkpoint") is False else
+                                            dsv41_kind.semantic_marks(self,messages,tools,kwargs,ids))
+                    options["semantic_depths"]=dsv41_vision_marks
                 ids, self.embeddings.path = self.vision.build(
                     ids, [Vision.load(src) if isinstance(src, str) else src for src in images], **options)
                 if isinstance(self.vision, Hy4FlashPictures):
@@ -8658,6 +8683,13 @@ class Service:
                 marks=(() if (req or {}).get("strata_checkpoint") is False else
                        muse_kind.semantic_marks(self,messages,tools,kwargs,ids))
                 cancel._hy4_checkpoint_plan=(ids,marks)
+        if cancel is not None and getattr(self,"dsv41",False):
+            cancel._dsv41_checkpoint_plan=None
+            if dsv41_vision_marks is not None:
+                cancel._dsv41_checkpoint_plan=(ids,tuple(dsv41_vision_marks),self.embeddings.path)
+            elif not gguf_images and not had_images and len(ids)>1 and dsv41_kind.semantic_capable(self.engine) and (req or {}).get("cache_prompt") is not False:
+                cancel._dsv41_checkpoint_plan=(ids,() if (req or {}).get("strata_checkpoint") is False else
+                                               dsv41_kind.semantic_marks(self,messages,tools,kwargs,ids),None)
         if cancel is not None and getattr(self, "muse", False):
             cancel._muse_checkpoint_plan = None
             pictures = tuple(getattr(self.embeddings, "hy4", None) or ())

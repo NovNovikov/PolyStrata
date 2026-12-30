@@ -198,6 +198,11 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_q10_test.cpp")
   add_test(NAME ds4_q10_test COMMAND ds4_q10_test)
 endif()
 
+if(STRATA_BUILD_TESTS)
+  add_executable(ds4_checkpoint_test "${_dsv41_tests_dir}/ds4_checkpoint_test.cpp")
+  add_test(NAME ds4_checkpoint_test COMMAND ds4_checkpoint_test)
+endif()
+
 # GPU targets (CUDA or AMD HIP): strata_dsv41_kernels, strata-dsv41, ds4_q10_cuda_test / ds4_q10_hip_test.
 if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
   find_package(Threads REQUIRED)
@@ -532,6 +537,7 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_sched_test.cpp")
 endif()
 
 # Host policy & regression unit tests (#11671, #11479, #11375, #11373, #11284; zero GPU required).
+
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_rules_test.cpp")
   add_executable(ds4_rules_test "${_dsv41_tests_dir}/ds4_rules_test.cpp")
   target_include_directories(ds4_rules_test PRIVATE

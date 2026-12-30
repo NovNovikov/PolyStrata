@@ -168,13 +168,14 @@ class DsPictures:
             data = Vision.load(source)
         self.prepare(data)
 
-    def build(self, ids: list[int], pictures: list[bytes], *, count_only: bool = False) -> tuple[list[int], str | None]:
+    def build(self, ids: list[int], pictures: list[bytes], *, count_only: bool = False, semantic_depths=None) -> tuple[list[int], str | None]:
         """Expand each placeholder to its span. Only generation needs the pixels in a DSI1 file."""
         marks = [i for i, t in enumerate(ids) if t == self.image_token]
         if len(marks) != len(pictures):
             raise ValueError("the prompt and its images do not match")
         out: list[int] = []
         entries = []
+        expansions=[]
         last = 0
         for pos, data in zip(marks, pictures):
             out += ids[last:pos]
@@ -183,9 +184,14 @@ class DsPictures:
             else:
                 w, h, rgb = self.prepare(data)
                 entries.append((len(out), w, h, rgb))
-            out += [self.image_token] * span_length(w, h, self.patch, self.merge)
+            length=span_length(w,h,self.patch,self.merge)
+            expansions.append((pos,length-1))
+            out += [self.image_token] * length
             last = pos + 1
         out += ids[last:]
+        if semantic_depths is not None:
+            semantic_depths[:] = [d+sum(n for at,n in expansions if at<d)
+                                   for d in semantic_depths if 0<d<len(ids)]
         if count_only:
             return out, None
         self.dir.mkdir(parents=True, exist_ok=True)

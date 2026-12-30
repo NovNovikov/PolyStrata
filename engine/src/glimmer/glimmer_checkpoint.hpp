@@ -314,7 +314,7 @@ public:
         const char* status = "not_attempted";
         bool metadata_exact = false;
     };
-    Store(const fs::path& dir, uint64_t bytes, size_t count)
+    Store(const fs::path& dir, uint64_t bytes, size_t count, bool recover_transactions=false)
         : dir_(dir), max_bytes_(bytes), max_count_(count) {
         if (dir_.empty() || !max_bytes_ || !max_count_) { status_="unconfigured"; return; }
         std::error_code ec;
@@ -337,6 +337,7 @@ public:
         }
 #endif
         try {
+            if(recover_transactions && !recover_transaction()) {status_="transaction_recovery_io";return;}
             ok_ = true;
             for (fs::directory_iterator it(dir_, ec), end; !ec && it != end; it.increment(ec)) {
                 const auto leaf = it->path().filename().string();
@@ -433,6 +434,22 @@ public:
         return std::any_of(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.path.filename() == name; });
     }
 
+    bool has_expected_size(const std::string& name, uint64_t expected) {
+        auto it=std::find_if(entries_.begin(),entries_.end(),[&](const Entry& e){return e.path.filename()==name;});
+        if(it==entries_.end())return false;
+        std::error_code ec;
+        const auto actual=fs::file_size(it->path,ec);
+        if(ec)return true; // transient; never delete
+        if(actual!=expected)return !erase(it);
+        std::ifstream in(it->path,std::ios::binary);
+        Header header{};
+        if(!in.read(reinterpret_cast<char*>(header.data()),sizeof(header)))return true; // transient
+        const bool structurally_valid=header[0]==kMagic&&header[1]>0&&header[1]<=kMaxIdentity&&
+            header[2]>0&&header[2]<=uint64_t(std::numeric_limits<int>::max())&&header[3]>0&&header[3]<=kMaxFile&&
+            file_bytes(header)==actual;
+        if(!structurally_valid)return !erase(it); // proven malformed header
+        return true; // expected size + valid structure; identity collision remains a safe miss
+    }
     void touched(const Entry& e) {
         const auto t = fs::file_time_type::clock::now();
         std::error_code ec;
@@ -566,6 +583,52 @@ public:
 
     static uint64_t projection_disk_bytes(uint64_t row_bytes) { return projection_file_size(row_bytes); }
 
+    // Optional multi-file publication for a cache whose newest KV needs new
+    // image sidecars. Hard links retain previously committed bytes until the
+    // full replacement is published, including across STOP and process exit.
+    // Temporary physical usage may exceed the logical cache quota. If the
+    // filesystem cannot hard-link or stage the replacement, keep the old set.
+    bool begin_image_transaction() {
+        if(!ok_ || transaction_)return false;
+        std::error_code ec;
+        const auto backup=dir_/".poly-image-txn";
+        if(!fs::create_directory(backup,ec)||ec)return false;
+        const auto link=[&](const Entry& e){
+            std::error_code fe;
+            if(!fs::is_regular_file(fs::symlink_status(e.path,fe))||fe)return false;
+            fs::create_hard_link(e.path,backup/e.path.filename(),fe);return !fe;
+        };
+        bool ready=true;
+        for(const auto& e:entries_)if(!link(e)){ready=false;break;}
+        if(ready)for(const auto& e:projections_)if(!link(e)){ready=false;break;}
+        if(ready) {
+            std::ofstream marker(backup/"ready",std::ios::binary);
+            marker<<"1"; marker.close(); ready=bool(marker);
+        }
+        if(!ready){fs::remove_all(backup,ec);return false;}
+        saved_entries_=entries_;saved_projections_=projections_;
+        saved_total_=total_;saved_projection_bytes_=projection_bytes_;
+        transaction_=true;return true;
+    }
+    bool finish_image_transaction(bool commit) {
+        if(!transaction_)return false;
+        const auto backup=dir_/".poly-image-txn";
+        std::error_code ec;
+        if(commit) {
+            // Moving away the ready marker is the durable commit decision.
+            fs::rename(backup,dir_/".poly-image-committed",ec);
+            if(!ec) {
+                transaction_=false;
+                fs::remove_all(dir_/".poly-image-committed",ec);
+                saved_entries_.clear();saved_projections_.clear();return true;
+            }
+        }
+        if(!recover_transaction()){ok_=false;status_="transaction_recovery_io";return false;}
+        entries_=std::move(saved_entries_);projections_=std::move(saved_projections_);
+        total_=saved_total_;projection_bytes_=saved_projection_bytes_;transaction_=false;
+        return !commit;
+    }
+
     bool projection_working_set_fits(size_t keys, uint64_t bytes, uint64_t newest_kv_bytes) const noexcept {
         return ok_ && keys <= kMaxProjectionFiles && bytes <= projection_limit() &&
             newest_kv_bytes <= max_bytes_ && bytes <= max_bytes_ - newest_kv_bytes;
@@ -613,27 +676,30 @@ public:
 
     std::shared_ptr<const ImageProjection> read_projection(
         const ProjectionKey& key, const std::vector<uint8_t>& source, int dim, const Poll& poll,
-        bool finite_only = false) {
+        bool finite_only = false, bool preserve_transient = false) {
         if (!ok_ || dim <= 0) return {};
         const auto it = find_projection(projection_name(key));
         if (it == projections_.end()) return {};
         const auto expected = it->bytes;
-        bool cancelled = false;
+        bool cancelled = false, corrupt = false;
         const auto alive = [&] { return !(cancelled = poll && !poll()); };
         auto result = [&]() -> std::shared_ptr<ImageProjection> {
             std::ifstream in(it->path, std::ios::binary);
+            if(!in)return {};
             ProjectionHeader header{};
             ProjectionKey got_key{}, digest{};
             if (!in.read(reinterpret_cast<char*>(header.data()), sizeof(header)) ||
-                !in.read(reinterpret_cast<char*>(got_key.data()), got_key.size()) || got_key != key ||
+                !in.read(reinterpret_cast<char*>(got_key.data()), got_key.size())) {corrupt=in.eof()&&!in.bad();return {};}
+            if (got_key != key ||
                 header[0] != kProjectionMagic || header[1] == 0 || header[2] == 0 || header[3] == 0 ||
                 header[1] > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
                 header[2] > header[1] || header[3] > header[1] || header[2] * header[3] != header[1] ||
-                header[4] != static_cast<uint64_t>(dim)) return {};
+                header[4] != static_cast<uint64_t>(dim)) {corrupt=true;return {};}
             const uint64_t elems = header[1] * header[4];
-            if (elems > kMaxProjectedRowsBytes / sizeof(float)) return {};
+            if (elems > kMaxProjectedRowsBytes / sizeof(float)) {corrupt=true;return {};}
             const uint64_t bytes = elems * sizeof(float);
-            if (expected != projection_file_size(bytes) || !alive()) return {};
+            if (expected != projection_file_size(bytes)) {corrupt=true;return {};}
+            if (!alive()) return {};
             auto image = std::make_shared<ImageProjection>();
             image->tokens = static_cast<int>(header[1]);
             image->nx = static_cast<int>(header[2]);
@@ -643,14 +709,16 @@ public:
             auto ptr = reinterpret_cast<char*>(image->rows.data());
             for (uint64_t at = 0; at < bytes;) {
                 const auto n = static_cast<size_t>(std::min<uint64_t>(kBlock, bytes - at));
-                if (!alive() || !in.read(ptr + at, n)) return {};
+                if (!alive())return {};
+                if(!in.read(ptr+at,n)){corrupt=in.eof()&&!in.bad();return {};}
                 at += n;
             }
-            if (!in.read(reinterpret_cast<char*>(digest.data()), digest.size()) ||
-                in.peek() != std::char_traits<char>::eof() || in.bad() ||
-                (finite_only&&!image->finite()) ||
-                !projection_digest(*image, source, image->digest, alive) ||
-                digest != image->digest || !alive()) return {};
+            if (!in.read(reinterpret_cast<char*>(digest.data()), digest.size())) {corrupt=in.eof()&&!in.bad();return {};}
+            const int tail=in.peek();
+            if(in.bad())return {};
+            if(tail!=std::char_traits<char>::eof() || (finite_only&&!image->finite())) {corrupt=true;return {};}
+            if(!projection_digest(*image,source,image->digest,alive)||!alive())return {};
+            if(digest!=image->digest){corrupt=true;return {};}
             return image;
         }();
         if (result) {
@@ -658,7 +726,7 @@ public:
             std::error_code ec;
             fs::last_write_time(it->path, time, ec);
             it->used = time;
-        } else if (!cancelled) {
+        } else if (!cancelled && (!preserve_transient || corrupt)) {
             erase_projection(it);
         }
         return result;
@@ -766,6 +834,45 @@ public:
     }
 
 private:
+    // Called while the store's exclusive lock is held, before scanning.
+    // Before ready: no eviction happened. After ready: restore the last
+    // committed set. No source file or unrecognized directory is touched.
+    bool recover_transaction() {
+        std::error_code ec;
+        const auto committed=dir_/".poly-image-committed", backup=dir_/".poly-image-txn";
+        if(fs::exists(committed,ec))fs::remove_all(committed,ec);
+        if(ec)return false;
+        if(!fs::exists(backup,ec))return !ec;
+        if(!fs::is_directory(fs::symlink_status(backup,ec))||ec)return false;
+        if(fs::is_regular_file(fs::symlink_status(backup/"ready",ec))&&!ec) {
+            for(fs::directory_iterator it(dir_,ec),end;!ec&&it!=end;it.increment(ec)){
+                const auto leaf=it->path().filename().string();
+                if(filename_depth(leaf)<=0&&!is_projection_name(leaf))continue;
+                std::error_code fe;
+                if(!fs::is_regular_file(it->symlink_status(fe))||fe)return false;
+                fs::remove(it->path(),fe);if(fe)return false;
+            }
+            if(ec)return false;
+            for(fs::directory_iterator it(backup,ec),end;!ec&&it!=end;it.increment(ec)){
+                const auto leaf=it->path().filename().string();
+                if(filename_depth(leaf)<=0&&!is_projection_name(leaf))continue;
+                std::error_code fe;
+                if(!fs::is_regular_file(it->symlink_status(fe))||fe)return false;
+                // Keep backup links until rollback is complete, so recovery
+                // can be repeated after an interrupted rollback.
+                fs::create_hard_link(it->path(),dir_/leaf,fe);if(fe)return false;
+            }
+            if(ec)return false;
+        } else if(ec && ec!=std::errc::no_such_file_or_directory)return false;
+        // The restored set is authoritative now. Mark it cleanup-only
+        // atomically before unlinking any backup link. On another crash
+        // during cleanup a later startup must not treat a partial backup
+        // as a complete prepared transaction.
+        ec.clear();fs::rename(backup,committed,ec);
+        if(ec)return false;
+        fs::remove_all(committed,ec);return !ec;
+    }
+
     void close_lock() noexcept {
 #ifdef _WIN32
         if (handle_ != INVALID_HANDLE_VALUE) {
@@ -904,6 +1011,9 @@ private:
     uint64_t max_bytes_ = 0, total_ = 0;
     size_t max_count_ = 0;
     std::vector<Entry> entries_, projections_;
+    bool transaction_=false;
+    std::vector<Entry> saved_entries_,saved_projections_;
+    uint64_t saved_total_=0,saved_projection_bytes_=0;
     uint64_t projection_bytes_ = 0;
 #ifdef _WIN32
     HANDLE handle_ = INVALID_HANDLE_VALUE;
