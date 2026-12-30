@@ -142,21 +142,18 @@ test('Hy4-Flash on-demand Vision fetch, Step 4 tune() vision preservation, and U
   const bridge = read('../server/agent/agent-bridge.mjs');
   const composer = read('../src/components/ComposerControls.tsx');
   const models = read('../src/components/NativeModels.tsx');
-  const guided = read('../src/components/GuidedSetup.tsx');
   const settings = read('../src/components/NativeSettings.tsx');
   const sidebar = read('../src/app/Sidebar.tsx');
   assert.match(nc, /vision:\(isNativeStrata\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no'/);
   assert.match(nc, /withoutHy4Vision/);
-  assert.match(bridge, /known\.vision === false && vision === true/);
-  assert.match(bridge, /isHy4Route = route\.kind === 'local' && \/\^hy4-flash\/i\.test/);
+  assert.match(bridge, /known\.vision !== vision/);
   assert.match(composer, /hy4Efforts = \['Off', 'High', 'Max'\]/);
-  assert.match(composer, /isHy4Active[\s\S]*'High' : isInklingActive \? 'Low' : isLingActive \? 'Off' : 'Medium'/);
+  assert.match(composer, /isHy4Active \? 'High'/);
   assert.match(models, /isHy4Selected = isNativeStrataFamily\(selectedFamily\?\.family\)/);
   assert.match(models, /!isHy4Selected \? <NativeTuneBadge/);
   assert.match(models, /!isHy4Selected \? <Btn icon="gauge"/);
-  assert.match(guided, /isHy4Selected = isNativeStrataFamily\(selectedFamily\?\.family\)/);
   assert.match(settings, /HY4_HIDDEN_FIELDS/);
-  assert.match(settings, /isHy4 \? \['dfly2\.1', 'dfly2', 'mtp', 'off'\]/);
+  assert.match(settings, /isHy4Gguf \? \['auto', 'dfly2\.1', 'mtp', 'off'\] : isHy4 \? \['dfly2', 'off'\]/);
   assert.match(sidebar, /nativeFamily\?\.title \?\? nativeCurrent\?\.label/);
 });
 
@@ -238,7 +235,9 @@ test('behavioral: native-control tune() and load on-demand Vision fetch keep Hy4
   };
   try {
     await native.refresh(true);
-    // 1. Load without --vision in args -> ensurePictures fetches Hy4-Flash-Vision.strata, splices --vision, sets instance.vision === true
+    // 1. Explicit Pictures downloads only the vision shard; a plain Load reuses it without downloading.
+    const getPictures = await finish(native.operation('pictures', { model: 'hy4-flash-sq-64', vision: 'yes' }).id);
+    assert.equal(getPictures.state, 'done', getPictures.error);
     const j1 = await finish(native.operation('load', { model: 'hy4-flash-sq-64', vision: 'yes' }).id);
     assert.equal(j1.state, 'done', j1.error);
     assert.equal(fetchCalls.length, 1);

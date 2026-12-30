@@ -672,46 +672,76 @@ def _source_builds(src: Path) -> list[Path]:
     return [folder / name for folder in folders for name in names]
 
 
+# The previous independent Hy4 engine is 0.1.96. A main engine package
+# can advance with the rest of Strata, so its general GGUF support marker
+# does not establish that it still contains PolyStrata's retained Hy4 path.
+RETAINED_ENGINE_NOTE = ("The automatic engine selection does not prove that it contains the retained PolyStrata Hy4.1 engine. "
+                        "Use the existing PolyStrata executable or build it locally and set --engine-path (exe in a run config).")
+
+
+def retained_component_engine(exe: str | Path, *, dedicated: bool = False, require_gguf: bool = True,
+                              verified_version: str | None = None, verified_backend: str | None = None) -> bool:
+    caps = runtime_capabilities(str(exe))
+    if require_gguf and "gguf" not in caps:
+        return False
+    if "resident_full_ram" in caps:     # unique to the carried PolyStrata CUDA engine, not stock GGUF
+        return True
+    if dedicated:
+        # Keep previous dedicated HIP/SYCL/Metal packages, which do not
+        # implement the CUDA full-RAM marker. Do not select a newer package
+        # just because it has the same program/family name.
+        from strata_control import engine_component as ec, shape_engine as se
+        try:
+            comp = None if verified_version and verified_backend else ec.read_manifest(Path(exe).parent, se.component_id(se.HY4_SHAPE))
+            backend = verified_backend or comp.backend
+            if require_gguf and backend not in ("hip", "sycl", "metal"):
+                return False
+            version = verified_version or comp.version
+            return ec._version_key(version) <= ec._version_key("0.1.96")
+        except (OSError, ValueError, ec.ComponentProblem):
+            pass
+    return False
+
+
+def retained_package(item, *, require_gguf: bool = True) -> bool:
+    """Filter a package already checked by the component resolver, including its declared entrypoint."""
+    from strata_control import engine_component as ec, shape_engine as se
+    dedicated = item.id == se.component_id(se.HY4_SHAPE)
+    if not dedicated and item.id != ec.COMPONENT_ID:
+        return False
+    return retained_component_engine(item.exe, dedicated=dedicated, require_gguf=require_gguf,
+                                     verified_version=item.version, verified_backend=item.backend)
+
+
 def installed_engine() -> Path | None:
-    """The installed Hy4.1-Flash engine program for this computer: prefers the dedicated `strata-hy4` shape engine
-    component (`shape_engine.HY4_SHAPE`) when installed, falling back to `strata-engine` (`strata.exe`/`strata`)
-    for local/unified builds. Never downloads."""
+    """Return a known retained installed Hy4 engine; never download or choose stock generic Hy4 by architecture alone."""
     try:
         from strata_control import shape_engine as se
-        exe = se.find(se.HY4_SHAPE).exe
+        exe = se.find(se.HY4_SHAPE, require_gguf=True).exe
         if exe.is_file():
             return exe
-    except Exception:                                    # noqa: BLE001 - fall back to main engine component
+    except Exception:                                    # noqa: BLE001 - fall back only to a verified unified build
         pass
     try:
         from strata_control import engine_component as ec
-        exe = ec.resolve().exe
+        exe = ec.resolve(eligible=retained_package).exe
         return exe if exe.is_file() else None
     except Exception:                                    # noqa: BLE001 - no usable installed engine: the caller says what to do
         return None
 
 
 def find_engine(s, src: Path) -> Path | None:
-    """The engine program for a Hy4-Flash GGUF start: --engine-path or STRATA_BIN when given (only that one), else a source build, else the
-    installed engine component. When several exist, the first one that carries the Hy4 GGUF engine wins; when none does, the first one found is
-    returned so the caller can refuse it by name (require_gguf_engine)."""
+    """An explicit executable remains the owner's choice, subject to the normal GGUF check.
+    Automatic source and installed candidates must carry the retained implementation, not just stock Hy4 GGUF."""
     explicit = s.engine_path or os.environ.get("STRATA_BIN")
     if explicit:
-        candidates = [Path(explicit).expanduser()]
-    else:
-        candidates = _source_builds(src)
-    found = [path for path in candidates if path.is_file() and os.access(path, os.X_OK)]
-    if not explicit:
-        installed = installed_engine()
-        if installed is not None and installed.resolve() not in {p.resolve() for p in found}:
-            found.append(installed)
-    if not found:
-        return None
-    if len(found) > 1:
-        for path in found:
-            if "gguf" in runtime_capabilities(str(path)):
-                return path.resolve()
-    return found[0].resolve()
+        path = Path(explicit).expanduser()
+        return path.resolve() if path.is_file() and os.access(path, os.X_OK) else None
+    for path in _source_builds(src):
+        if path.is_file() and os.access(path, os.X_OK) and retained_component_engine(path):
+            return path.resolve()
+    installed = installed_engine()
+    return installed.resolve() if installed is not None else None
 
 
 def engine_path(s, src: Path) -> Path:
@@ -719,8 +749,10 @@ def engine_path(s, src: Path) -> Path:
     if path is not None:
         s.engine_path = str(path)
         return path
-    raise ValueError("hy4-flash needs an engine with Hy4-Flash GGUF support: install the NVIDIA engine (`strata update`), or use a local engine build "
-                     "(pass --engine-path /path/to/build/strata; see the README build command).")
+    explicit = s.engine_path or os.environ.get("STRATA_BIN")
+    if explicit:
+        raise ValueError(f"The specified local engine build is missing or not executable: {explicit}")
+    raise ValueError(RETAINED_ENGINE_NOTE)
 
 
 def model_file(path: str) -> Path:

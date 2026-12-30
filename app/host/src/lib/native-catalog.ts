@@ -8,8 +8,14 @@ import {DSV41_FAMILY_ID,orderDsv41Sizes,dsv41VersionLabel} from './dsv41-catalog
 import {withCustomBuilds,type CustomRow} from './custom-models';
 export interface CatalogVersion extends NativeSize{sourceFamily:string;edition:string;images:boolean}
 export interface CatalogModel extends Omit<NativeFamily,'sizes'>{sizes:CatalogVersion[]}
+// Hy4 retains the pre-0.2.46 catalog; no GSQ-RCO or Xylolabs model is offered by this build.
+export const isHy4GsqrcoModel = (_model: string | null | undefined): boolean => false;
+export const isHy4XylolabsModel = (_model: string | null | undefined): boolean => false;
+export const hy4VersionBadge = (_model: string | null | undefined): string | null => null;
+export const hy4VersionHint = (_model: string | null | undefined): string | null => null;
+export const hy4VersionLabel = (model: string): string => model;
 export function nativeVersionLabel(model:string){const nv=nvfp4Version(model);if(nv)return tr(nv.name);return tr(({Q2_0:'Fastest',IQ2_XS:'Compact',IQ3_XXS:'Balanced',IQ3_S:'High quality',IQ1_M:'Coding','Gyro-S':'Smallest','Gyro-M':'Small memory','SQ-64':'Flagship','SQ-96':'High quality','SQ-128':'Highest quality','SQ-20':'Lossless','SQ-15':'Flagship','SQ-10':'Compact',IQ2_CH:'Compact',IQ2_AH:'Balanced',Q4_K_M:'Full quality',Q4_K_M_MTP_Q8_0:'Full model',Q4_K_M_MTP_Q8_0_Prune25:'Less RAM'} as Record<string,string>)[model]??model);}
-export const catalogVersionLabel=(version:CatalogVersion)=>{if(version.custom&&version.displayName)return version.displayName;if(version.sourceFamily===DSV41_FAMILY)return dsv41VersionLabel(version.model);if(version.sourceFamily===GLIMMER_FAMILY)return glimmerVersionLabel(version.model);if(version.sourceFamily===NEMOCHONK_FAMILY&&(/^CHiPS-/i.test(version.model)||isNemochonkGsqrcoModel(version.model)||/^GSQ-RCO-/i.test(version.model)))return nemochonkVersionLabel(version.model);if(version.sourceFamily===QWEN4_FAMILY&&qwen4GgufBuildOf(version.model))return QWEN4_GGUF_TITLES[qwen4GgufBuildOf(version.model) as string];if(version.sourceFamily===INKLING_FAMILY&&/^UD-/i.test(version.model))return version.model;if(version.sourceFamily===INKLING_FAMILY&&/^GSQ-RCO-/i.test(version.model))return `GSQ-RCO · ${version.model.replace(/^GSQ-RCO-/i,'')}`;const label=nativeVersionLabel(version.model);return [tr(version.edition),label===version.model&&version.edition?'':label].filter(Boolean).join(' · ');};
+export const catalogVersionLabel=(version:CatalogVersion)=>{if(version.custom&&version.displayName)return version.displayName;if(version.sourceFamily===DSV41_FAMILY)return dsv41VersionLabel(version.model);if(version.sourceFamily===GLIMMER_FAMILY)return glimmerVersionLabel(version.model);if(version.sourceFamily===NEMOCHONK_FAMILY&&(/^CHiPS-/i.test(version.model)||isNemochonkGsqrcoModel(version.model)||/^GSQ-RCO-/i.test(version.model)))return nemochonkVersionLabel(version.model);if(version.sourceFamily===HY4_FAMILY&&(isHy4GsqrcoModel(version.model)||isHy4XylolabsModel(version.model)))return hy4VersionLabel(version.model);if(version.sourceFamily===QWEN4_FAMILY&&qwen4GgufBuildOf(version.model))return QWEN4_GGUF_TITLES[qwen4GgufBuildOf(version.model) as string];if(version.sourceFamily===INKLING_FAMILY&&/^UD-/i.test(version.model))return version.model;if(version.sourceFamily===INKLING_FAMILY&&/^GSQ-RCO-/i.test(version.model))return `GSQ-RCO · ${version.model.replace(/^GSQ-RCO-/i,'')}`;const label=nativeVersionLabel(version.model);return [tr(version.edition),label===version.model&&version.edition?'':label].filter(Boolean).join(' · ');};
 /**
  * Models whose picture files Load fetches by itself (strata_control/pictures.py): the Flash-Next GGUF families, which share the original's reader (Swift has its own file).
  * NVFP4 packs and Qwen3.6 keep the installer for their pictures. With these the Load of a model that is on this computer never runs the installer again just
@@ -17,14 +23,15 @@ export const catalogVersionLabel=(version:CatalogVersion)=>{if(version.custom&&v
  */
 export const PICTURE_FETCH_FAMILIES = ['qwen', 'coder', 'unsloth', 'gyro', 'swift', 'hy4-flash', 'inkling-2-mini', 'ling-3.2-air', 'nemochonk', 'qwen4-35b-a3b', 'glimmer', 'deepseek41'];
 export const fetchesPictures = (version: { sourceFamily?: string } | undefined, packaged: boolean | undefined) => !!version && packaged === true && PICTURE_FETCH_FAMILIES.includes(version.sourceFamily ?? '');
-/** Honest quant quality notes for Hy4.1-Flash GGUF tiers (official benchmarks: Q4_K_M stays closest to BF16; IQ2_AH/IQ2_CH are compact tiers). */
+/** Honest quant quality notes for Hy4.1-Flash GGUF tiers (ISTA-DASLab GSQ-RCO, AngelSlim, and Xylolabs). */
 const HY41_VERSION_NOTES: Record<string, string> = {
   Q4_K_M: 'Closest to BF16 full quality (97.8 + 59.0 GiB). Best on 128 GB+ RAM / unified memory.',
   IQ2_AH: 'Compact balanced tier (66.7 + 59.0 GiB): stronger fidelity than IQ2_CH for 64–96 GB Macs and 24–32 GB GPUs.',
   IQ2_CH: 'Compact tier (58.4 + 59.0 GiB): smallest footprint for 12–24 GB GPUs with 64 GB RAM.',
 };
+/** Quant names shared with other families (e.g. Qwen3.8-Flash-Next IQ3_S/IQ3_XXS): only emit Hy4.1 notes when family === HY4_FAMILY. */
 /** The one line that says how a version differs from its neighbours (NVFP4 and Hy4.1-Flash GGUF tiers); empty for the rest. */
-export const versionNote=(model:string)=>{const nv=nvfp4Version(model);if(nv)return tr(nv.note);return HY41_VERSION_NOTES[model]??'';};
+export const versionNote=(model:string,family?:string)=>{const nv=nvfp4Version(model);if(nv)return tr(nv.note);return family&&family!==HY4_FAMILY?'':HY41_VERSION_NOTES[model]??'';};
 /** Whether a display group has a KV-format choice (the Models screen's "Context memory"): Qwen3.6-35B-A3B has none, its engine path ignores --kv and
  *  setup records no format for it, so the select is not shown there (#5919, owner's decision). Every other group keeps it. */
 /** Inkling-2-Mini display order: primary 3 builds first (SQ-20, GSQ-RCO IQ3_S, UD-Q4_K_XL), then remaining Strata packs (SQ-15, SQ-10) folded under More versions; legacy quants only while installed, last. */
@@ -64,6 +71,38 @@ export const GLIMMER_CONTEXTS:readonly number[]=Object.freeze([4096,8192,16384,3
 export const DSV41_CONTEXTS:readonly number[]=Object.freeze([4096,8192,16384,32768,65536,131072,262144,524288,1048576]);
 /** The groups that run on their own native program (host: server/native-strata.mjs): Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Qwen4-35B-A3B, NemoChonk-Nano-95B-A7B, Muse-Glimmer 1.5, DeepSeek-V4.1-Flash-1214. */
 export const isNativeStrataFamily=(group?:string)=>group===HY4_FAMILY||group===INKLING_FAMILY||group===LING_FAMILY||group===QWEN4_FAMILY||group===NEMOCHONK_FAMILY||group===GLIMMER_FAMILY||group===DSV41_FAMILY;
+/** Exact Discover catalog order and clean display names for the 9 primary model families. */
+export const DISCOVER_MODEL_ORDER: readonly string[] = [
+  QWEN4_FAMILY,
+  'qwen3.8',
+  NEMOCHONK_FAMILY,
+  HY4_FAMILY,
+  DSV41_FAMILY,
+  GLIMMER_FAMILY,
+  LING_FAMILY,
+  INKLING_FAMILY,
+  'qwen3.6',
+];
+export const DISCOVER_MODEL_TITLES: Readonly<Record<string, string>> = Object.freeze({
+  [QWEN4_FAMILY]: 'Qwen4 35B',
+  'qwen3.8': 'Qwen3.8 Flash Next',
+  [NEMOCHONK_FAMILY]: 'Mistral 5 NemoChonk Nano',
+  [HY4_FAMILY]: 'Hy4.1 Flash',
+  [DSV41_FAMILY]: 'DeepSeek V4.1 Flash 1214',
+  [GLIMMER_FAMILY]: 'Muse Glimmer 1.5',
+  [LING_FAMILY]: 'Ling 3.2 Air',
+  [INKLING_FAMILY]: 'Inkling 2 Mini',
+  'qwen3.6': 'Qwen3.6 35B',
+});
+export function displayModelTitle(family?: string | null, fallback?: string | null): string {
+  if (family && DISCOVER_MODEL_TITLES[family]) return DISCOVER_MODEL_TITLES[family];
+  return (fallback || family || '').trim();
+}
+export function discoverModelRank(family?: string | null): number {
+  if (!family) return 99;
+  const idx = DISCOVER_MODEL_ORDER.indexOf(family);
+  return idx >= 0 ? idx : 99;
+}
 /** Display groups are distinct from the engine's installation family IDs. */
 export function nativeCatalogModels(families:NativeFamily[],installed?:readonly CustomRow[]|null):CatalogModel[]{
  // The person's own builds (installed rows with custom:true) are versions of their parent model, listed after the official ones.
@@ -74,10 +113,13 @@ function officialCatalogModels(families:NativeFamily[]):CatalogModel[]{
  if(!families.length)return[];
  const groups:CatalogModel[]=[{family:'qwen3.8',title:'Qwen3.8-Flash-Next',about:'',experimental:false,images:false,sizes:[]},{family:'qwen3.6',title:'Qwen3.6-35B-A3B',about:'',experimental:false,images:false,sizes:[]}];
  for(const family of families){
-  if(isNativeStrataFamily(family.family)){const ordered=family.family===DSV41_FAMILY?orderDsv41Sizes(family.sizes):family.family===GLIMMER_FAMILY?orderGlimmerSizes(family.sizes):family.family===INKLING_FAMILY?orderInklingSizes(family.sizes):family.family===NEMOCHONK_FAMILY?orderNemochonkSizes(family.sizes):family.family===LING_FAMILY?family.sizes:family.family===QWEN4_FAMILY?orderQwen4Sizes(family.sizes):orderHy4Sizes(family.sizes);groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,sizes:ordered.map(size=>({...size,sourceFamily:family.family,edition:family.family===DSV41_FAMILY?'GSQ-RCO':family.family===GLIMMER_FAMILY?(/CHiPS-/i.test(size.model)?'Kujirachan CHiPS':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':/^INT4-Q4_K$/i.test(size.model)?'Meta':'Unsloth'):family.family===NEMOCHONK_FAMILY?(/^CHiPS-/i.test(size.model)?'Kujirachan CHiPS':(isNemochonkGsqrcoModel(size.model)||/^GSQ-RCO-/i.test(size.model))?'ISTA-DASLab GSQ-RCO':''):family.family===INKLING_FAMILY?(/^UD-/i.test(size.model)?'Unsloth':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':''):family.family===QWEN4_FAMILY?'':size.format==='gguf'?'GGUF':'',images:family.images}))});continue;}
+  if(isNativeStrataFamily(family.family)){const ordered=family.family===DSV41_FAMILY?orderDsv41Sizes(family.sizes):family.family===GLIMMER_FAMILY?orderGlimmerSizes(family.sizes):family.family===INKLING_FAMILY?orderInklingSizes(family.sizes):family.family===NEMOCHONK_FAMILY?orderNemochonkSizes(family.sizes):family.family===LING_FAMILY?family.sizes:family.family===QWEN4_FAMILY?orderQwen4Sizes(family.sizes):orderHy4Sizes(family.sizes);groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,sizes:ordered.map(size=>({...size,sourceFamily:family.family,edition:family.family===DSV41_FAMILY?'GSQ-RCO':family.family===GLIMMER_FAMILY?(/CHiPS-/i.test(size.model)?'Kujirachan CHiPS':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':/^INT4-Q4_K$/i.test(size.model)?'Meta':'Unsloth'):family.family===NEMOCHONK_FAMILY?(/^CHiPS-/i.test(size.model)?'Kujirachan CHiPS':(isNemochonkGsqrcoModel(size.model)||/^GSQ-RCO-/i.test(size.model))?'ISTA-DASLab GSQ-RCO':''):family.family===INKLING_FAMILY?(/^UD-/i.test(size.model)?'Unsloth':/^GSQ-RCO-/i.test(size.model)?'GSQ-RCO':''):family.family===QWEN4_FAMILY?'':family.family===HY4_FAMILY?(isHy4GsqrcoModel(size.model)?'ISTA-DASLab GSQ-RCO':isHy4XylolabsModel(size.model)?'Xylolabs':size.format==='gguf'?'GGUF':''):size.format==='gguf'?'GGUF':'',images:family.images}))});continue;}
   if(family.feed){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,feed:true,sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:family.images}))});continue;}
   if(isOrnithFamily(family)){groups[1].images ||= family.images;groups[1].sizes.push(...family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'Ornith',images:family.images})));continue;}
-  const target=/qwen3[._-]?6|35b[-_]?a3b/i.test(family.title+' '+family.family)?groups[1]:['qwen','swift','coder','unsloth','gyro'].includes(family.family)||/qwen3[._-]?8|flash.next/i.test(family.title)?groups[0]:undefined;
+  // Source IDs survive localized titles and renamed packs, including NVIDIA conversions.
+  const target=['qwen','swift','coder','unsloth','gyro','nvfp4'].includes(family.family)?groups[0]:
+    family.family==='qwen36'||/qwen3[._-]?6|35b[-_]?a3b/i.test(family.title+' '+family.family)?groups[1]:
+    /qwen3[._-]?8|flash.next/i.test(family.title)?groups[0]:undefined;
   if(!target)continue;
   const edition=target===groups[0]?({swift:'Swift 1.5',coder:'Coder',unsloth:'Unsloth',gyro:'Gyro'} as Record<string,string>)[family.family]??'':'';
   target.images ||= family.images;
@@ -85,12 +127,4 @@ function officialCatalogModels(families:NativeFamily[]):CatalogModel[]{
  }
  groups[1].sizes=orderQwen36Sizes(groups[1].sizes);
  return groups;
-}
-
-/** Where the first-run model step starts: a version already on this computer and ready (the recommended one if it is among them), else the catalog's recommendation. Null when neither is in the list (the caller then keeps its own fallback). */
-export function startingChoice(families:CatalogModel[],readyIds:string[],pick?:{family?:string|null;model?:string|null}|null):{family:string;size:string}|null{
- const ready=new Set(readyIds);
- const recommended=pick?.family&&pick.model?families.flatMap(f=>f.sizes.filter(s=>s.model===pick.model&&(s.sourceFamily===pick.family||f.family===pick.family)).map(s=>({family:f.family,size:s.id}))):[];
- const have=recommended.find(r=>ready.has(r.size))??families.flatMap(f=>f.sizes.filter(s=>ready.has(s.id)).map(s=>({family:f.family,size:s.id})))[0];
- return have??recommended[0]??null;
 }

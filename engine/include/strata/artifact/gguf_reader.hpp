@@ -761,20 +761,28 @@ private:
                                          ", but it was opened as a whole model");
             return;
         }
-        if (!shards_[0]->get("general.architecture"))
+        const MetaValue* architecture = shards_[0]->get("general.architecture");
+        if (!architecture)
             throw std::runtime_error("GGUF: " + shards_[0]->path() + " has no general.architecture; the first shard "
                                      "of a split model carries the metadata");
         const MetaValue* total = shards_[0]->get("split.tensors.count");
+        const bool retained_hy4 = model_family_from_arch(architecture->s) == ModelFamily::Hy4Flash;
         uint64_t tensors = 0;
         for (size_t i = 0; i < n; ++i) {
             const GgufFile& g = *shards_[i];
             const MetaValue* count = g.get("split.count");
             const MetaValue* no = g.get("split.no");
-            const MetaValue* tc = g.get("split.tensors.count");
-            if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
+            // #12271: a replacement shard (e.g. Unsloth's BF16 engram shard updated by set_split.py) may
+            // carry a stale per-shard split.tensors.count while its split.count/split.no and the summed
+            // tensor count across all shards still match shard 0's split.tensors.count.
+            // PolyStrata keeps the original per-shard validation for Hy4, including MTP's view of the same GGUF.
+            const MetaValue* shard_total = retained_hy4 && total ? g.get("split.tensors.count") : nullptr;
+            if (!count || !no || count->u != n || no->u != i ||
+                (retained_hy4 && total && (!shard_total || shard_total->u != total->u)))
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
-                                         " of " + std::to_string(n) + " of this model (split.count / split.no / "
-                                         "split.tensors.count)");
+                                         " of " + std::to_string(n) + (retained_hy4 ?
+                                         " of this model (split.count / split.no / split.tensors.count)" :
+                                         " of this model (split.count / split.no)"));
             tensors += g.listed_tensors();
         }
         if (total && tensors != total->u)

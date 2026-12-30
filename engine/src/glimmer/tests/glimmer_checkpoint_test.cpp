@@ -54,6 +54,54 @@ void ring_math() {
     assert(ring_ranges(0, 2100, 2080)[0].rows == 0);
 }
 
+void head_major_checkpoint_regions() {
+    // At depth two in an eight-row allocation, head 1 starts at row 8,
+    // not row 2. A token-major snapshot silently produces incorrect KV.
+    for (const int depth : {1, 2, 8}) {
+        for (const int heads : {1, 2, 8}) {
+            constexpr int cap = 8, row_bytes = 12;
+            std::vector<uint8_t> source(cap * heads * row_bytes), target(source.size(), 0xff);
+            std::iota(source.begin(), source.end(), uint8_t{0});
+            int ranges = 0;
+            assert(head_major_prefix_ranges(depth, cap, heads, row_bytes, [&](ByteRange r) {
+                assert(r.offset == static_cast<size_t>(ranges * cap * row_bytes));
+                assert(r.bytes == static_cast<size_t>(depth * row_bytes));
+                ++ranges;
+                std::copy_n(source.begin() + r.offset, r.bytes, target.begin() + r.offset);
+            }));
+            assert(ranges == heads);
+            for (int h = 0; h < heads; ++h)
+                for (int i = 0; i < cap * row_bytes; ++i) {
+                    const auto off = static_cast<size_t>(h * cap * row_bytes + i);
+                    assert(target[off] == (i < depth * row_bytes ? source[off] : 0xff));
+                }
+        }
+    }
+    const auto never = [](ByteRange) { assert(false); };
+    assert(!head_major_prefix_ranges(9, 8, 2, 12, never));
+    assert(!head_major_prefix_ranges(1, 8, 2, std::numeric_limits<size_t>::max(), never));
+}
+
+void swa_edit_second_edit_branch_identity() {
+    // A long anchor remains while B rewinds/edits, then generates long
+    // enough to evict the live SWA ring. A later edit must not use A's rows.
+    std::vector<int32_t> a(6000), b(9000);
+    std::iota(a.begin(), a.end(), 10);
+    std::iota(b.begin(), b.end(), 10);
+    b[5500] = 900001;
+    const auto b_anchor = std::vector<int32_t>(b.begin(), b.begin() + 5501);
+    auto c = b;
+    c[5800] = 900002;
+    const SwaCheckpointRange a_range{6000, 3952};
+    const SwaCheckpointRange b_range{5501, 3453};
+    assert(a_range.covers(5800,1024));
+    assert(!b_range.covers(5800,1024));
+    assert(equal_token_prefix(a, c, 5500));
+    assert(!equal_token_prefix(a, c, 5800));
+    assert(equal_token_prefix(b_anchor, c, 5501));
+    assert(!equal_token_prefix(b_anchor, c, 5800));
+}
+
 void wire() {
     GenCommand g;
     std::string err;
@@ -217,6 +265,37 @@ void numerical_identity_test() {
         assert(store.candidates(other, ids, 0).empty());
         assert(!store.restore(entries[0], other, ids.data(), 64, no_read, {}));
     }
+}
+
+void paired_disk_wins_tie_after_ram_switch() {
+    TempDir tmp;
+    constexpr int depth = 4096, window = 512;
+    const std::string identity = "paired target + draft";
+    std::vector<int32_t> ids(depth + 10);
+    std::iota(ids.begin(), ids.end(), 42);
+    const auto write_pair = [](uint64_t at, uint8_t* out, size_t n) {
+        for (size_t i = 0; i < n; ++i) out[i] = static_cast<uint8_t>((at + i) ^ 0x55);
+        return true;
+    };
+    {
+        Store first(tmp.dir, 1u << 20, 2);
+        assert(first.save(identity, ids.data(), depth, 32, {}, write_pair, {}));
+    }
+    Store store(tmp.dir, 1u << 20, 2);
+    assert(store.candidates(identity, ids, paired_disk_search_floor(depth, false, 0, depth)).empty());
+    assert(store.candidates(identity, ids, paired_disk_search_floor(depth, true, depth + 1 - window,
+                                                                    depth + 1 - window)).empty());
+    // After RAM parking the target is valid at depth but the draft floor
+    // starts at depth. Restoring the equal depth disk entry repairs it.
+    const auto hit = store.candidates(identity, ids,
+        paired_disk_search_floor(depth, true, depth + 1 - window, depth));
+    assert(hit.size() == 1 && hit[0].depth == depth);
+    const auto check_pair = [](uint64_t at, uint8_t* data, size_t n) {
+        for (size_t i = 0; i < n; ++i)
+            if (data[i] != static_cast<uint8_t>((at + i) ^ 0x55)) return false;
+        return true;
+    };
+    assert(store.restore(hit[0], identity, ids.data(), 32, check_pair, {}));
 }
 
 void store_test() {
@@ -728,11 +807,14 @@ void projection_store_integrity_and_quota() {
 
 int main() {
     ring_math();
+    head_major_checkpoint_regions();
+    swa_edit_second_edit_branch_identity();
     bounded_image_input();
     numerical_identity_test();
     wire();
     visual_wire_and_store();
     store_test();
+    paired_disk_wins_tie_after_ram_switch();
     exact_projection_requests();
     projection_store_integrity_and_quota();
     projection_active_working_set_under_pressure();

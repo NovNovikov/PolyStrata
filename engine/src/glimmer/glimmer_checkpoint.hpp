@@ -208,6 +208,35 @@ inline std::array<RingRange, 2> ring_ranges(int begin, int end, int ring) noexce
     return {{{first, count}, {0, end - begin - count}}};
 }
 
+// Disk holds both target and DFlash state. A RAM slot holds only target
+// state and must not hide an equal-depth paired checkpoint.
+inline int paired_disk_search_floor(int cached, bool dflash,
+                                   int needed_draft_begin, int64_t valid_draft_begin) noexcept {
+    return cached > 0 && dflash && needed_draft_begin < valid_draft_begin ? cached - 1 : cached;
+}
+
+inline bool equal_token_prefix(const std::vector<int32_t>& saved,
+                               const std::vector<int32_t>& request, int depth) noexcept {
+    if (depth <= 0 || static_cast<size_t>(depth) > saved.size() ||
+        static_cast<size_t>(depth) > request.size()) return false;
+    return std::equal(saved.begin(), saved.begin() + depth, request.begin());
+}
+
+struct ByteRange { size_t offset = 0, bytes = 0; };
+
+template <typename Append>
+bool head_major_prefix_ranges(int depth, int capacity, int heads, size_t row_bytes, Append&& append) {
+    if (depth <= 0 || depth > capacity || heads <= 0 || row_bytes == 0) return false;
+    const auto cap = static_cast<size_t>(capacity);
+    const auto count = static_cast<size_t>(heads);
+    if (cap > std::numeric_limits<size_t>::max() / row_bytes) return false;
+    const auto head_stride = cap * row_bytes;
+    if (count > std::numeric_limits<size_t>::max() / head_stride) return false;
+    const auto used = static_cast<size_t>(depth) * row_bytes;
+    for (size_t h = 0; h < count; ++h) append(ByteRange{h * head_stride, used});
+    return true;
+}
+
 using Transfer = std::function<bool(uint64_t offset, uint8_t* bytes, size_t size)>;
 using Poll = std::function<bool()>;  // false on cancellation
 

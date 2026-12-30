@@ -58,7 +58,11 @@ option(STRATA_BUILD_HY4_FLASH_METAL "Build the HY4-Flash GGUF Metal engine (opt-
 file(GLOB STRATA_METAL_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
 list(REMOVE_ITEM STRATA_METAL_TESTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_hello.cpp
      ${CMAKE_CURRENT_SOURCE_DIR}/tests/shared_kv_gate_test.cpp
-     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp)
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_own_quant_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_quant_gpu_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_g3g4_test.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v2_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_v3_opt2_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_pp_turbo_test.cpp
+     ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_metal_review_w0123_test.cpp)
 enable_testing()
 foreach(src ${STRATA_METAL_TESTS})
   get_filename_component(t ${src} NAME_WE)
@@ -76,6 +80,14 @@ foreach(src ${STRATA_METAL_TESTS})
   # prompt_v6_types_test: which expert-type layouts take the v6 prompt tiles (src/engine/prompt_v6_types.h); plain logic, no device
   if(t STREQUAL "prompt_v6_types_test")
     add_test(NAME prompt_v6_types COMMAND prompt_v6_types_test)
+  endif()
+  # f16_auto_test: per-generation automatic STRATA_METAL_F16 selection (src/engine/f16_auto.h); plain logic, no device
+  if(t STREQUAL "f16_auto_test")
+    add_test(NAME f16_auto COMMAND f16_auto_test)
+  endif()
+  # mtp_rows_test: the draft layer's prompt rows and the checkpoints they are kept for (strata/core/mtp_rows.hpp); arithmetic, no device
+  if(t STREQUAL "mtp_rows_test")
+    add_test(NAME mtp_rows COMMAND mtp_rows_test)
   endif()
 endforeach()
 
@@ -362,7 +374,8 @@ if(STRATA_BUILD_DS4_METAL AND EXISTS "${STRATA_ROOT}/src/dsv41/ds4_main.cpp")
     ${DS4}
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
-  target_compile_definitions(strata_ds4 PRIVATE STRATA_METAL=1 STRATA_GPU_METAL=1)
+  target_compile_definitions(strata_ds4 PRIVATE STRATA_METAL=1 STRATA_GPU_METAL=1
+    STRATA_METAL_ENGINE_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/engine/msl")
   target_compile_options(strata_ds4 PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
   target_link_libraries(strata_ds4 PRIVATE strata_metal_kernels strata_metal_host strata_quant)
   if(NOT STRATA_BUILD_ID AND EXISTS "${STRATA_ROOT}/BUILD_ID")

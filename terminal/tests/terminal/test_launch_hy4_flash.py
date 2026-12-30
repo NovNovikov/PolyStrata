@@ -176,7 +176,7 @@ def test_kv_format_follows_the_engine_and_the_user(tmp_path):
 def test_q8_pool_savings_with_192k_mtp_and_prefill_loans(tmp_path):
     exe = tmp_path / "build-4090" / "strata"
     exe.parent.mkdir()
-    exe.write_bytes(GGUF_ENGINE + b"HY4_FLASH_KV_Q8 enabled\0prefill borrow: verify window drain failed\0STRATA_HY4_FLASH_PREFILL_LM_R")
+    exe.write_bytes(GGUF_ENGINE + b"HY4_FLASH_RESIDENT storage=full-ram\0HY4_FLASH_KV_Q8 enabled\0prefill borrow: verify window drain failed\0STRATA_HY4_FLASH_PREFILL_LM_R")
     exe.chmod(0o755)
     machine = computer()
     machine.gpus[0].update(name="NVIDIA GeForce RTX 4090", vram_gb=48)
