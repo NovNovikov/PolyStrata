@@ -9,6 +9,7 @@ after STOP, and keeps the default single-slot path unchanged."""
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -141,6 +142,18 @@ EXE = "strata-dsv41"
 
 
 class Dsv41ParallelArgs(unittest.TestCase):
+    def test_legacy_diag_profiler_conflict_is_forwarded_to_native(self):
+        # The profile's env overrides the shell. Presence, even "0" or an
+        # empty value, counts as profiler enabled in the native executable.
+        cfg = {"arch": "deepseek41", "backend": "cuda",
+               "env": {"DS4_LEGACY_DIAG": "1", "DS4_PROF": "0", "DS4_PROF_SYNC": ""}}
+        with mock.patch.dict(os.environ, {"DS4_PROF": "1"}):
+            env = server.child_env(cfg)
+        self.assertEqual(env["DS4_LEGACY_DIAG"], "1")
+        self.assertEqual(env["DS4_PROF"], "0")
+        self.assertIn("DS4_PROF_SYNC", env)
+        self.assertEqual(env["DS4_PROF_SYNC"], "")
+
     def test_parallel_flag_comes_from_the_run_config(self):
         cfg = {"arch": "deepseek41", "args": ["--model", "m.gguf", "--max-context", "8192"]}
         self.assertNotIn("--parallel", dsv41_kind.engine_args({**cfg, "parallel": 1}, announce=False))

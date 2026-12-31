@@ -32,6 +32,7 @@
 #include "ds4_marks.hpp"
 #include "ds4_sched.hpp"
 #include "ds4_model.hpp"
+#include "ds4_regression_flags.hpp"
 #include "ds4_checkpoint.hpp"
 #include "ds4_experts_rule.hpp"
 #include "ds4_os.hpp"
@@ -1838,6 +1839,8 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         return true;
     };
     const bool multi = m.seq_count() > 1;
+    if(multi && strata::ds4::legacy_diag_requested())
+        std::fprintf(stderr,"ds4 legacy diag: per-request timing requires --parallel 1; diagnostic inactive\n");
     while (!multi) {   // one conversation: a request at a time
         settle_start();   // (nothing in flight: this is the idle)
         const bool have_line = in.next(line);
@@ -1857,6 +1860,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
             std::fflush(stdout);
             continue;
         }
+        strata::ds4::LegacyDiagRequest legacy_diag;
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
         Prompt P;
         if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
@@ -1864,6 +1868,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         const size_t from = P.from;
         std::string err;
         const double t1 = now_ms();
+        legacy_diag.begin_decode((long long)(r.ids.size()-from));
         long long produced = 0;
         const char* finish = "length";
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
@@ -1961,6 +1966,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         //  the checkpoint at this prompt's end)
         stat_line();
         const double t2 = now_ms();
+        legacy_diag.finish(produced);
         // (a request that ended on an ERR line - the NaN stop above - is over with that line: a DONE after it would be read by the
         //  next request as its own, and every answer after it would arrive one request late)
         if (!nan_stop) {
@@ -3348,6 +3354,10 @@ int main(int argc, char** argv) {
     if (o.profile == "none") o.profile.clear();
     o.vision_only = !enc_rgb.empty();
     o.vision_lazy = serve_mode && !vision_resident && !o.vision_only;   // (--vision-lazy is the same as the default; kept for configs that name it)
+    if(strata::ds4::legacy_diag_profile_conflict()){
+        std::fprintf(stderr,"ds4 legacy diag: remove DS4_PROF and DS4_PROF_SYNC from config.json/launch.json env and the shell (presence enables profiling, even 0). Refusing to load model with conflicting diagnostic.\n");
+        return 2;
+    }
     strata::ds4::Model m;
     std::string err;
     if (!m.load(o, err)) {
@@ -3427,6 +3437,7 @@ int main(int argc, char** argv) {
     std::FILE* df = dump.empty() ? nullptr : std::fopen(dump.c_str(), "wb");
     std::vector<float> lg;
     if (window_given == 0) window = df != nullptr ? 16 : std::max(16, std::min(m.feed_unit(), 1 << 30));
+    strata::ds4::LegacyDiagRequest legacy_diag;
     m.begin_request();
     const double t0 = now_ms();
     for (size_t a = 0; a < ids.size();) {
@@ -3444,6 +3455,7 @@ int main(int argc, char** argv) {
     }
     m.set_images({});
     const double t1 = now_ms();
+    legacy_diag.begin_decode((long long)ids.size());
     std::fprintf(stderr, "prompt: %zu tokens in %.0f ms (%.2f tok/s, windows of %d)\n", ids.size(), t1 - t0,
                  1000.0 * (double) ids.size() / (t1 - t0), window);
 #if defined(STRATA_METAL)
@@ -3522,6 +3534,7 @@ int main(int argc, char** argv) {
                      std::accumulate(v.begin(), v.end(), 0.0) / (double) v.size(), v.size());
     }
     const double t2 = now_ms();
+    legacy_diag.finish((long long)out.size());
     const auto& s = m.stats();
     const double nt = std::max<double>(1.0, (double) (s.tokens - s0.tokens));
     if (g_suffix.rounds > 0)

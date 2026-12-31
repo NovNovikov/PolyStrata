@@ -216,6 +216,25 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_cpu_iq_test.cpp")
   endforeach()
 endif()
 
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_legacy_decode_test.cpp")
+  find_package(Threads REQUIRED)
+  add_executable(ds4_legacy_decode_test "${_dsv41_tests_dir}/ds4_legacy_decode_test.cpp")
+  target_link_libraries(ds4_legacy_decode_test PRIVATE strata_dsv41_host Threads::Threads)
+  foreach(mask RANGE 0 7)
+    math(EXPR eviction "${mask} & 1")
+    math(EXPR serial "(${mask} >> 1) & 1")
+    math(EXPR spin "(${mask} >> 2) & 1")
+    foreach(diag 0 1)
+      add_test(NAME ds4_legacy_decode_test_${mask}_${diag} COMMAND ds4_legacy_decode_test)
+      set_tests_properties(ds4_legacy_decode_test_${mask}_${diag} PROPERTIES TIMEOUT 20 ENVIRONMENT
+          "DS4_LEGACY_EVICTION=${eviction};DS4_LEGACY_H_QUANT_SERIAL=${serial};DS4_LEGACY_POOL_SPIN=${spin};DS4_LEGACY_DIAG=${diag};DS4_CPU_IQ_GATE_FUSE=1;DS4_CPU_IQ1M_RANGE=1;DS4_CPU_IQ2S_BATCH=1;DS4_DSPARK_HEAD_PREFIX=1")
+    endforeach()
+  endforeach()
+  add_test(NAME ds4_legacy_decode_invalid_env COMMAND ds4_legacy_decode_test)
+  set_tests_properties(ds4_legacy_decode_invalid_env PROPERTIES TIMEOUT 20 ENVIRONMENT
+       "DS4_LEGACY_EVICTION=true;DS4_LEGACY_H_QUANT_SERIAL=2;DS4_LEGACY_POOL_SPIN=01;DS4_LEGACY_DIAG=true")
+endif()
+
 if(STRATA_BUILD_TESTS)
   add_executable(ds4_checkpoint_test "${_dsv41_tests_dir}/ds4_checkpoint_test.cpp")
   add_test(NAME ds4_checkpoint_test COMMAND ds4_checkpoint_test)
@@ -382,6 +401,10 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
     "${CMAKE_CURRENT_SOURCE_DIR}/ds4_packinfo.cpp"
     "${_dsv41_engine_root}/src/platform/io_priority.cpp"
   )
+  if(STRATA_BUILD_TESTS)
+    add_test(NAME ds4_legacy_diag_conflict COMMAND "${CMAKE_COMMAND}"
+      "-DENGINE=$<TARGET_FILE:strata-dsv41>" -P "${_dsv41_tests_dir}/ds4_legacy_diag_conflict.cmake")
+  endif()
   set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/ds4_main.cpp"
     PROPERTIES COMPILE_DEFINITIONS "DS4_BUILD_ID=\"${STRATA_BUILD_ID}\"")
   target_include_directories(strata-dsv41 PRIVATE

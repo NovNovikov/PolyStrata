@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "ds4_os.hpp"
+#include "ds4_regression_flags.hpp"
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -34,7 +35,8 @@ inline void cpu_relax() {
 
 class Pool {
 public:
-    explicit Pool(int n, const std::vector<int>& cpus = {}, int spin_us = 200) : spin_us_(spin_us) {
+    explicit Pool(int n, const std::vector<int>& cpus = {}, int spin_us = 200)
+        : spin_us_(spin_us), legacy_spin_(legacy_decode_flags().pool_spin), diag_enabled_(legacy_diag_requested()) {
         for (int i = 0; i < n; ++i) {
             th_.emplace_back([this] { loop(); });
             if (!cpus.empty()) os::pin_thread(th_.back(), cpus[(size_t) i % cpus.size()]);
@@ -50,22 +52,31 @@ public:
     }
     int size() const { return (int) th_.size() + 1; }
 
-    void run(int n, const std::function<void(int)>& fn) {
-        start(n, fn);
+    void run(int n, const std::function<void(int)>& fn, bool evaluation = false, bool h_quant = false) {
+        start(n, fn, evaluation, h_quant);
         help();
         wait();
     }
     /// The batch goes to the workers; the caller may help() and must wait() before fn goes out of scope.  (Two pools
     /// - one a NUMA node - run at once this way: start both, help one, wait for both.)
-    void start(int n, const std::function<void(int)>& fn) {
+    void start(int n, const std::function<void(int)>& fn, bool evaluation = false, bool h_quant = false) {
         n_ = n;
         if (n <= 0) return;
+        diag_batch_=diag_enabled_ && evaluation && legacy_diag_active();
+        diag_h_quant_=h_quant;
+        const uint64_t diag_start=diag_batch_?legacy_clock_ns():0;
         const uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
         ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
         fn_ = &fn;
         total_.store(n, std::memory_order_release);
         done_.store(0, std::memory_order_relaxed);
         ticket_.store(g << 32, std::memory_order_release);
+        if (legacy_spin_) legacy_eval_gen_.store(evaluation ? g : ~uint64_t{0},std::memory_order_relaxed);
+        if (diag_batch_) {
+            diag_wake_.store(~uint64_t{0},std::memory_order_relaxed);
+            diag_begin_.store(diag_start,std::memory_order_relaxed);
+            diag_wake_.store((g<<32)|0xffffffffu,std::memory_order_release);
+        }
         gen_.store(g, std::memory_order_release);
         // (store -> load: without the fence x86 may read sleeping_ before gen_ is visible, and a worker going to sleep
         // at that instant - its fetch_add, then gen_ - misses both the generation and the notify)
@@ -74,29 +85,84 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             cv_.notify_all();
         }
+        if(diag_batch_) legacy_diag_add(diag_h_quant_?LegacyMetric::HPoolSubmit:LegacyMetric::PoolSubmit,
+                                         legacy_clock_ns()-diag_start,(uint64_t)n);
     }
     void help() {
-        if (n_ > 0) work(gen_.load(std::memory_order_acquire));
+        if (n_ > 0) work<false>(gen_.load(std::memory_order_acquire));
     }
     void wait() {
         if (n_ <= 0) return;
+        const uint64_t t=diag_batch_?legacy_clock_ns():0;
         for (int sp = 0; done_.load(std::memory_order_acquire) < n_; ++sp) { if (sp < 2048) cpu_relax(); else std::this_thread::yield(); }
+        if(diag_batch_){
+            legacy_diag_add(diag_h_quant_?LegacyMetric::HPoolWait:LegacyMetric::PoolWait,legacy_clock_ns()-t,(uint64_t)n_);
+            // Collect only this completed batch. Late workers cannot publish
+            // into a future request: their CAS sees the invalidated ticket.
+            const uint64_t wake=diag_wake_.exchange(~uint64_t{0},std::memory_order_acq_rel);
+            if((uint32_t)wake!=0xffffffffu)
+                legacy_diag_add(diag_h_quant_?LegacyMetric::HPoolClaim:LegacyMetric::PoolClaim,(uint32_t)wake,(uint64_t)n_);
+            diag_batch_=false;
+        }
         n_ = 0;
     }
 
 private:
+    template<bool ObserveWorker>
     void work(uint64_t g) {
+        bool first=true;
         for (;;) {
             uint64_t t = ticket_.load(std::memory_order_acquire);
             if ((t >> 32) != g) return;
             const int n = total_.load(std::memory_order_acquire);
             if ((int) (t & 0xffffffffu) >= n) return;
             if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
+            if constexpr(ObserveWorker) {
+                if(first) {
+                    first=false;
+                    diag_observe(g);
+                    if(legacy_spin_ && legacy_eval_gen_.load(std::memory_order_relaxed)==g) legacy_decode_note(2);
+                }
+            }
             (*fn_)((int) (t & 0xffffffffu));
             done_.fetch_add(1, std::memory_order_acq_rel);
         }
     }
+    void diag_observe(uint64_t g) {
+        if(!diag_enabled_ || g==0xffffffffu)return; // all-ones is the invalid claim tag
+        uint64_t tag=(g<<32)|0xffffffffu;
+        if(diag_wake_.load(std::memory_order_acquire)!=tag)return;
+        const uint64_t begin=diag_begin_.load(std::memory_order_relaxed);
+        const uint64_t now=legacy_clock_ns();
+        if(now<begin)return;
+        const uint64_t dt=now-begin;
+        const uint64_t val=(g<<32)|(dt<0xfffffffeu?dt:0xfffffffeu);
+        diag_wake_.compare_exchange_strong(tag,val,std::memory_order_acq_rel);
+    }
+    void loop_legacy() {
+        // d307e9a worker wait loop: clock on every spin, same ticket/CV protocol.
+        uint64_t seen = 0;
+        for (;;) {
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t g;
+            for (;;) {
+                g = gen_.load(std::memory_order_acquire);
+                if (g != seen || quit_.load(std::memory_order_relaxed)) break;
+                cpu_relax();
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    sleeping_.fetch_add(1);
+                    cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });
+                    sleeping_.fetch_sub(1);
+                }
+            }
+            if (quit_.load()) return;
+            seen = g;
+            work<true>(g);
+        }
+    }
     void loop() {
+        if (legacy_spin_) return loop_legacy();
         uint64_t seen = 0;   // (gen_ at construction: a batch start()ed before this thread first ran is still new)
         for (;;) {
             uint64_t g = gen_.load(std::memory_order_acquire);
@@ -127,12 +193,16 @@ private:
             }
             if (quit_.load()) return;
             seen = g;
-            work(g);
+            if(diag_enabled_) work<true>(g); else work<false>(g);
         }
     }
 
     std::vector<std::thread> th_;
     int spin_us_;
+    const bool legacy_spin_, diag_enabled_;
+    bool diag_batch_=false,diag_h_quant_=false;
+    std::atomic<uint64_t> diag_begin_{0},diag_wake_{~uint64_t{0}};
+    std::atomic<uint64_t> legacy_eval_gen_{~uint64_t{0}};
     int n_ = 0;   // the current batch's size (the caller's side)
     const std::function<void(int)>* fn_ = nullptr;
     alignas(64) std::atomic<uint64_t> ticket_{0};
@@ -144,6 +214,22 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
 };
+
+// Host activation quantization scheduling (same row kernel in either branch).
+// d307e9a only dispatched the pool for Q1_0 LUT work; 0.2.47 dispatches for all.
+template<class Fn>
+inline void quantize_h_rows(Pool* pool, int n, bool dn_q10, bool legacy, bool evaluation, const Fn& fn) {
+    const bool eligible=n>=2 && pool && !dn_q10;
+    const bool pooled=n>=2 && pool && (!legacy || dn_q10);
+    LegacyDiagSpan wall(pooled?LegacyMetric::HQuantPooled:LegacyMetric::HQuantSerial,evaluation,(uint64_t)n);
+    LegacyDiagSpan comparable(LegacyMetric::HQuantEligible,evaluation&&eligible,(uint64_t)n);
+    if(pooled) {
+        pool->run(n,fn,evaluation,true);
+    } else {
+        for(int j=0;j<n;++j)fn(j);
+        if(legacy && evaluation && eligible)legacy_decode_note(1);
+    }
+}
 
 /// File reads on threads of their own, in the order they were pushed, the pusher never waiting: the prompt path's
 /// streamed experts (each part of an expert a job), unbuffered where the job has a direct descriptor and its range is

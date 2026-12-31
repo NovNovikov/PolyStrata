@@ -9,7 +9,39 @@
 namespace sc=strata::ds4::semantic;
 namespace ck=sc::ck;
 
+// The exact process environment hash used by the native server.
+static void set_env(const char* name,const char* value){
+#ifdef _WIN32
+    assert(SetEnvironmentVariableA(name,value)!=0 || (!value && GetLastError()==ERROR_ENVVAR_NOT_FOUND));
+#else
+    assert((value?setenv(name,value,1):unsetenv(name))==0);
+#endif
+}
+static void legacy_environment_identity(){
+    const char* keys[]={"DS4_LEGACY_EVICTION","DS4_LEGACY_H_QUANT_SERIAL","DS4_LEGACY_POOL_SPIN","DS4_LEGACY_DIAG"};
+    for(auto k:keys)set_env(k,nullptr);
+    const auto base=sc::environment();
+    for(auto k:keys)set_env(k,"0");
+    assert(sc::environment()==base);
+    for(auto k:keys)set_env(k,"invalid");
+    assert(sc::environment()==base);
+    set_env(keys[3],"1");
+    assert(sc::environment()==base);
+    std::set<std::string> identities;
+    for(unsigned mask=0;mask<8;++mask){
+        for(int i=0;i<3;++i)set_env(keys[i],(mask&(1u<<i))?"1":"0");
+        const auto id=sc::environment();
+        assert(identities.insert(id).second);
+        set_env(keys[3],nullptr);
+        assert(sc::environment()==id);
+        set_env(keys[3],"1");
+    }
+    assert(identities.size()==8);
+    for(auto k:keys)set_env(k,nullptr);
+    assert(sc::environment()==base);
+}
 int main(){
+    legacy_environment_identity();
     const uint64_t gb=1ull<<30;
     assert(sc::payload_fits(3*gb,32*gb,10*gb,30*gb));
     assert(!sc::payload_fits(5*gb,32*gb,10*gb,30*gb));

@@ -1924,7 +1924,7 @@ struct Model::Impl {
     const int recent_need = std::max(1, (int) env_f("DS4_RECENT_NEED", 2.0f));
     const int recent_win = std::max(1, (int) env_f("DS4_RECENT_WIN", 8.0f));
     // heat-protected VRAM eviction for recent slots
-    static constexpr int hp_evict = 1;
+    const bool hp_evict = !legacy_decode_flags().eviction;
     static constexpr float hp_decay = 0.98f;
     static constexpr int hp_protect = 8;
     std::atomic<unsigned> hp_clock{1u};
@@ -5293,7 +5293,7 @@ struct Model::Impl {
                                                                   l0.region_bytes[(size_t) e],
                                                                   sb + (size_t) i * c.stage_stride))
                         bad.store(true);
-                });
+                }, iq_evaluation);
                 c.dbg_stage_ms += now_ms() - t_st;
                 if (bad.load()) {
                     err = "reading layer " + std::to_string(l0.il) + "'s experts from the model's files failed";
@@ -5767,8 +5767,9 @@ struct Model::Impl {
                     return false;
             }
             if (!want_land.empty()) {
+                LegacyHeatCount hp_updates(LegacyMetric::HeatAdoptUpdates,iq_evaluation&&hp_evict);
                 const unsigned now = rc_clock.fetch_add(1, std::memory_order_relaxed) + 1;
-                const unsigned hp_now = hp_clock.load(std::memory_order_relaxed);
+                const unsigned hp_now = hp_evict ? hp_clock.load(std::memory_order_relaxed) : 0u;
                 for (size_t i = i0; i < i1; ++i) {
                     const int e = fit(c, i).e;
                     if (e < 0 || e >= L0.n_exp || !want_land[(size_t) e] || L0.slot[(size_t) e] >= 0 || e == L0.sw_in)
@@ -5810,6 +5811,7 @@ struct Model::Impl {
                     if (hp_evict > 0 && (size_t) e < L0.hp_heat.size()) {
                         L0.hp_heat[(size_t) e] += 1.0f;
                         L0.hp_last[(size_t) e] = hp_now;
+                        hp_updates.add();
                     }
                     if (!L0.zc.empty() && L0.zc[(size_t) e]) {
                         L0.zc[(size_t) e] = 0;
@@ -6715,8 +6717,10 @@ struct Model::Impl {
                 x.vram_base = (uint8_t*) v;
             }
             l.heat.assign((size_t) l.n_exp, 0.0f);
-            l.hp_heat.assign((size_t) l.n_exp, 0.0f);
-            l.hp_last.assign((size_t) l.n_exp, 0u);
+            if (hp_evict) {
+                l.hp_heat.assign((size_t) l.n_exp, 0.0f);
+                l.hp_last.assign((size_t) l.n_exp, 0u);
+            }
             {   // the profile as the starting heat: its counts scaled to ~512 hits a layer
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += p[e];
@@ -9886,7 +9890,7 @@ struct Model::Impl {
         return l.lay.fmt == gg::kFmtMXFP4 && !gg::mx_experts(l.lay) ? kEntMax : kc::kExl3CpuMaxN;
     }
     void run_nodes(int n, const std::function<void(int)>* f) {
-        for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X]);
+        for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X], iq_evaluation);
         pools[0]->help();
         for (int X = 0; X < NH; ++X) pools[(size_t) X]->wait();
     }
@@ -10187,23 +10191,16 @@ struct Model::Impl {
             int hq_slots[kSlots];
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) hq_slots[n_hq++] = en.slot0 + i;
-            if (n_hq >= 2 && !pools.empty()) {
-                // Run once on pool 0 only (avoids duplicate writes and cross-socket cache-line ping-pong when NH > 1).
-                auto fq0 = [&](int j) {
-                    const int sl = hq_slots[j];
-                    uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
-                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, hdst);
-                    if (dn_q10) gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
-                };
-                pools[0]->run(n_hq, fq0);
-            } else {
-                for (int j = 0; j < n_hq; ++j) {
-                    const int sl = hq_slots[j];
-                    uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
-                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, hdst);
-                    if (dn_q10) gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
-                }
-            }
+            // Same row kernels and row addresses; only whether pool 0 schedules
+            // non-Q1_0 rows is the experimental difference.
+            auto fq0 = [&](int j) {
+                const int sl = hq_slots[j];
+                uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
+                gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, hdst);
+                if (dn_q10) gg::q10_prepare_act_lut(hdst, FF, lut_base + (size_t) (kWin + sl) * lut_stride);
+            };
+            quantize_h_rows(pools.empty()?nullptr:pools[0].get(), n_hq, dn_q10,
+                            legacy_decode_flags().h_quant_serial, iq_evaluation, fq0);
         }
         double tq2 = now_ms(); if (cpulog) t_q2 += tq2 - tr1;
         for (int X = 0; X < NH; ++X)
@@ -10749,11 +10746,8 @@ struct Model::Impl {
                          (long long) (st.swaps - s0), now_ms() - t0, cancel.load() ? 1 : 0);
     }
     void cache_tick(int T) {
-        if (hp_evict > 0) {
-            hp_clock.fetch_add(1u, std::memory_order_relaxed);
-            for (Layer& l : L)
-                for (float& h : l.hp_heat) h *= hp_decay;
-        }
+        LegacyDiagSpan tick(LegacyMetric::CacheTick,iq_evaluation,(uint64_t)std::max(T,0));
+        hot_history_tick(hp_evict, hp_clock, L, hp_decay, iq_evaluation);
         tick_begin();
         rc_tick();
         cache_tick_swaps(T);
@@ -10907,13 +10901,14 @@ struct Model::Impl {
         }
     }
     // expert e into recent slot i: VRAM's now (not the store's to compute any more)
-    void rc_adopt(Layer& l, int e, int i, unsigned now) {
+    void rc_adopt(Layer& l, int e, int i, unsigned now, LegacyHeatCount& hp_updates) {
         l.slot[(size_t) e] = l.rc_base + i;
         l.rc_exp[(size_t) i] = e;
         l.rc_stamp[(size_t) i] = now;
         if (hp_evict > 0 && (size_t) e < l.hp_heat.size()) {
             l.hp_heat[(size_t) e] += 1.0f;
             l.hp_last[(size_t) e] = hp_clock.load(std::memory_order_relaxed);
+            hp_updates.add();
         }
         if (l.nm == 1) set_vm(l, e, l.rc_base + i);
         if (!l.zc.empty() && l.zc[(size_t) e]) {
@@ -10931,6 +10926,7 @@ struct Model::Impl {
     void rc_map(unsigned now) {
         for (Layer& l : L) {
             if (l.rc_n == 0) continue;
+            LegacyHeatCount hp_updates(LegacyMetric::HeatAdoptUpdates,iq_evaluation&&hp_evict);
             const int nm = l.nm;
             for (int i = 0; i < l.rc_n; ++i) {   // the landings: the slot's old expert out, the new in
                 const int e = l.rc_land[(size_t) i];
@@ -10947,7 +10943,7 @@ struct Model::Impl {
                 if (*(volatile const unsigned*) &Pu->done != l.rc_lseq[(size_t) i] || Pu->bad[q] != 0u ||
                     l.slot[(size_t) e] >= 0)
                     continue;
-                rc_adopt(l, e, i, now);
+                rc_adopt(l, e, i, now, hp_updates);
                 rc_lands.fetch_add(1, std::memory_order_relaxed);
                 if (check_swaps && l.lay.fmt == gg::kFmtMXFP4) {   // DS4_CHECK_SWAPS: the landed slot against the model file
                     std::vector<uint8_t> want(l.blob), dev(l.blob);
@@ -10966,7 +10962,7 @@ struct Model::Impl {
                 if (e < 0 || rc_done[(size_t) (l.rc_off + i)].load(std::memory_order_acquire) != l.rc_gen[(size_t) i]) continue;
                 l.rc_fill[(size_t) i] = -1;
                 if (l.slot[(size_t) e] >= 0) continue;
-                rc_adopt(l, e, i, now);
+                rc_adopt(l, e, i, now, hp_updates);
                 ++rc_fills_done;
                 if (check_swaps && l.lay.fmt == gg::kFmtMXFP4 && nm == 1) {   // DS4_CHECK_SWAPS: the slot against the model file
                     std::vector<uint8_t> want(l.blob, 0), dev(l.blob);
@@ -11090,27 +11086,34 @@ struct Model::Impl {
                 bool filling = false;
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 if (filling) continue;
-                int v = -1;   // empty slot, else heat-protected coldest (DS4_HP_EVICT) or LRU fallback
-                for (int i = 0; i < l.rc_n && v < 0; ++i)
-                    if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && l.rc_exp[(size_t) i] < 0) v = i;
-                if (v < 0 && hp_evict > 0 && !l.hp_heat.empty()) {
-                    const unsigned hp_now = hp_clock.load(std::memory_order_relaxed);
-                    for (int i = 0; i < l.rc_n; ++i) {
-                        if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0) continue;
-                        const int old = l.rc_exp[(size_t) i];
-                        if (old < 0) continue;
-                        if (l.hp_last[(size_t) old] != 0u && (int) (hp_now - l.hp_last[(size_t) old]) < hp_protect) continue;
-                        if (v < 0 || l.hp_heat[(size_t) old] < l.hp_heat[(size_t) l.rc_exp[(size_t) v]] ||
-                            (l.hp_heat[(size_t) old] == l.hp_heat[(size_t) l.rc_exp[(size_t) v]] &&
-                             l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
-                            v = i;
+                LegacyDiagSpan victim(LegacyMetric::RecentVictim,iq_evaluation,(uint64_t)l.rc_n);
+                int v = -1;
+                if (!hp_evict) {
+                    v = legacy_recent_victim(l, [](int){return true;});
+                } else {
+                    // empty slot, else heat-protected coldest or LRU fallback
+                    for (int i = 0; i < l.rc_n && v < 0; ++i)
+                        if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && l.rc_exp[(size_t) i] < 0) v = i;
+                    if (v < 0 && hp_evict > 0 && !l.hp_heat.empty()) {
+                        const unsigned hp_now = hp_clock.load(std::memory_order_relaxed);
+                        for (int i = 0; i < l.rc_n; ++i) {
+                            if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0) continue;
+                            const int old = l.rc_exp[(size_t) i];
+                            if (old < 0) continue;
+                            if (l.hp_last[(size_t) old] != 0u && (int) (hp_now - l.hp_last[(size_t) old]) < hp_protect) continue;
+                            if (v < 0 || l.hp_heat[(size_t) old] < l.hp_heat[(size_t) l.rc_exp[(size_t) v]] ||
+                                (l.hp_heat[(size_t) old] == l.hp_heat[(size_t) l.rc_exp[(size_t) v]] &&
+                                 l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
+                                v = i;
+                        }
                     }
+                    if (v < 0)
+                        for (int i = 0; i < l.rc_n; ++i)
+                            if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 &&
+                                (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
+                                v = i;
                 }
-                if (v < 0)
-                    for (int i = 0; i < l.rc_n; ++i)
-                        if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 &&
-                            (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
-                            v = i;
+                victim.finish();
                 if (v < 0) break;
                 if (l.rc_exp[(size_t) v] >= 0) {   // (out: its table entry, before the next window)
                     const int old = l.rc_exp[(size_t) v];
@@ -11244,6 +11247,7 @@ struct Model::Impl {
                 if (!filling && l.slot[(size_t) e] < 0 && (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best])) best = e;
             }
             if (best >= 0 && l.spare_vram >= 0 && !l.swap_pending && sw_inflight < c_inflight) {   // VRAM: the hottest in
+                LegacyDiagSpan victim(LegacyMetric::PermanentVictim,iq_evaluation,(uint64_t)l.n_exp);
                 int cold = -1;   // (of the layer's own slots: a recent slot's expert stays)
                 if (hp_evict > 0 && !l.hp_last.empty()) {
                     const unsigned hp_now = hp_clock.load(std::memory_order_relaxed);
@@ -11255,13 +11259,8 @@ struct Model::Impl {
                             cold = e;
                     }
                 }
-                if (cold < 0)
-                    for (int e = 0; e < l.n_exp; ++e) {
-                        const int sl = l.slot[(size_t) e];
-                        if (sl >= 0 && !(l.rc_n > 0 && sl >= l.rc_base && sl < l.rc_base + l.rc_n) &&
-                            (cold < 0 || l.heat[(size_t) e] < l.heat[(size_t) cold]))
-                            cold = e;
-                    }
+                if (cold < 0) cold = legacy_permanent_victim(l);
+                victim.finish();
                 if (cold >= 0 && l.heat[(size_t) best] > l.heat[(size_t) cold] * c_margin + c_bonus) {
                     l.swap_pending = true;
                     l.sw_in = best;
@@ -11455,6 +11454,8 @@ struct Model::Impl {
                 const bool dsk = dsk_rule && (!disk_skip_auto || aon);
                 const bool rsk = ram_skip_w > 0.0f && !l.mtp && li >= disk_skip_from && li < g.nl;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
+                {
+                LegacyHeatCount hp_updates(LegacyMetric::HeatRouteUpdates,iq_evaluation&&hp_evict);
                 for (int t = 0; t < T; ++t) {
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
                     if (dsk || rsk)
@@ -11468,6 +11469,7 @@ struct Model::Impl {
                         if (hp_evict > 0 && !l.hp_heat.empty()) {
                             l.hp_heat[(size_t) e] += 1.0f;
                             l.hp_last[(size_t) e] = hp_clock.load(std::memory_order_relaxed);
+                            hp_updates.add();
                         }
                         if (fl != nullptr) {
                             ++st.ahead_picks;
@@ -11502,6 +11504,7 @@ struct Model::Impl {
                             picks.push_back({e, t * kPicks + i});
                         }
                     }
+                }
                 }
                 if (aon) skip_auto_tick(li, T, heavy, cold, heavy_cpu);
                 if (disk_skip_auto && dsk_rule && !picks.empty()) {   // (the experts this answer leaves in RAM)
@@ -11739,8 +11742,8 @@ struct Model::Impl {
             prop.name[0] = 0;
         }
         const std::string& src_id = !o.pack.empty() ? o.pack : o.model;
-        return pcie::cal_iq_key(std::string(STRATA_VERSION) + " " + __DATE__ + " " + __TIME__ + " | " + src_id + " | " + bus + " " +
-               prop.name + " | g" + std::to_string(devs.size()), gg::gg_cpu_iq_experiment_mask());
+        return legacy_decode_key(pcie::cal_iq_key(std::string(STRATA_VERSION) + " " + __DATE__ + " " + __TIME__ + " | " + src_id + " | " + bus + " " +
+               prop.name + " | g" + std::to_string(devs.size()), gg::gg_cpu_iq_experiment_mask()), legacy_decode_flags().mask());
     }
     void lane_put(const std::string& key, const std::string& vals) {
         if (!ln_file.empty())
@@ -11876,7 +11879,7 @@ struct Model::Impl {
         J.t0 = now_ms();
         J.t_done = 0;
         J.t_dev = 0;
-        if (n > 0) ln_pool->start(n, ln_fn);
+        if (n > 0) ln_pool->start(n, ln_fn, iq_evaluation);
     }
     unsigned lane_wait() {
         if (ln_job.n > 0) ln_pool->wait();
@@ -11992,29 +11995,40 @@ struct Model::Impl {
         // A pending swap already owns this expert's destination. Landing it too would leave two owners and
         // publish two different vram_tab[e] values in one unordered tab_set batch.
         if (!ln_land || l.rc_n == 0 || l.nm != 1 || e == l.sw_in) return 0ull;
-        int v = -1, v_lru = -1;
-        const bool use_hp = hp_evict > 0 && !l.hp_heat.empty();
-        const unsigned hp_now = use_hp ? hp_clock.load(std::memory_order_relaxed) : 0u;
-        for (int i = 0; i < l.rc_n; ++i) {
-            if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0) continue;
-            const int old = l.rc_exp[(size_t) i];
-            bool used = false;
-            for (int t = 0; t < T && !used && old >= 0; ++t)
-                for (int j = 0; j < l.k_exp && !used; ++j) used = ids[t][j] == old;
-            if (used) continue;
-            if (old < 0) {
-                v = i;
-                break;
-            }
-            if (v_lru < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v_lru]) v_lru = i;
-            if (use_hp && (l.hp_last[(size_t) old] == 0u || (int) (hp_now - l.hp_last[(size_t) old]) >= hp_protect)) {
-                if (v < 0 || l.hp_heat[(size_t) old] < l.hp_heat[(size_t) l.rc_exp[(size_t) v]] ||
-                    (l.hp_heat[(size_t) old] == l.hp_heat[(size_t) l.rc_exp[(size_t) v]] &&
-                     l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
+        LegacyDiagSpan victim(LegacyMetric::LandingVictim,iq_evaluation,(uint64_t)l.rc_n);
+        int v = -1;
+        if (!hp_evict) {
+            v = legacy_recent_victim(l,[&](int old){
+                for (int t=0;t<T && old>=0;++t)
+                    for (int j=0;j<l.k_exp;++j) if (ids[t][j]==old) return false;
+                return true;
+            });
+        } else {
+            int v_lru = -1;
+            const bool use_hp = hp_evict > 0 && !l.hp_heat.empty();
+            const unsigned hp_now = use_hp ? hp_clock.load(std::memory_order_relaxed) : 0u;
+            for (int i = 0; i < l.rc_n; ++i) {
+                if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0) continue;
+                const int old = l.rc_exp[(size_t) i];
+                bool used = false;
+                for (int t = 0; t < T && !used && old >= 0; ++t)
+                    for (int j = 0; j < l.k_exp && !used; ++j) used = ids[t][j] == old;
+                if (used) continue;
+                if (old < 0) {
                     v = i;
+                    break;
+                }
+                if (v_lru < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v_lru]) v_lru = i;
+                if (use_hp && (l.hp_last[(size_t) old] == 0u || (int) (hp_now - l.hp_last[(size_t) old]) >= hp_protect)) {
+                    if (v < 0 || l.hp_heat[(size_t) old] < l.hp_heat[(size_t) l.rc_exp[(size_t) v]] ||
+                        (l.hp_heat[(size_t) old] == l.hp_heat[(size_t) l.rc_exp[(size_t) v]] &&
+                         l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
+                        v = i;
+                }
             }
+            if (v < 0) v = v_lru;
         }
-        if (v < 0) v = v_lru;
+        victim.finish();
         if (v < 0) return 0ull;
         if (l.rc_base + v >= l.n_main) tail_bak_invalidate(l.dev, l.rc_base + v - l.n_main);
         l.rc_land[(size_t) v] = e;
@@ -17085,6 +17099,8 @@ struct Model::Impl {
         std::vector<int> peer_nrows(peer_devs.size(), 0);
         std::vector<std::vector<std::pair<int, float>>> peer_rows(peer_devs.size());
         std::vector<std::vector<std::pair<int, int>>> per((size_t) l.n_exp);   // expert -> (token, pick)
+        {
+        LegacyHeatCount hp_updates(LegacyMetric::HeatRouteUpdates,iq_evaluation&&hp_evict);
         for (int t = 0; t < T; ++t) {
             cm.n[t] = 0;
             cm.cpu[t] = 0;
@@ -17105,10 +17121,12 @@ struct Model::Impl {
                 if (hp_evict > 0 && !l.hp_heat.empty()) {
                     l.hp_heat[(size_t) e] += 1.0f;
                     l.hp_last[(size_t) e] = hp_clock.load(std::memory_order_relaxed);
+                    hp_updates.add();
                 }
                 if (l.slot[(size_t) e] < 0 && l.peer_dev[(size_t) e] < 0) l.cpu_hits.push_back(e);
                 per[(size_t) e].push_back({t, i});
             }
+        }
         }
         int nslots = 0;
         for (int e = 0; e < l.n_exp; ++e) {
