@@ -10,6 +10,9 @@
 #endif
 #include "ds4_numerics.cuh"
 #include "ds4_experts_rule.hpp"
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+#include "ds4_iq2_mma.cuh"
+#endif
 
 #include <cuda_fp16.h>
 #if !defined(STRATA_USE_HIP)
@@ -1236,25 +1239,6 @@ __device__ __forceinline__ uint4 mma_pack_w8_h2(const float* w8) {
     v.y = *reinterpret_cast<const uint32_t*>(&h1);
     v.z = *reinterpret_cast<const uint32_t*>(&h2);
     v.w = *reinterpret_cast<const uint32_t*>(&h3);
-    return v;
-}
-__device__ __forceinline__ uint4 mma_iq2_g_to_h2(uint2 g, uint32_t sg, float dl) {
-    // Exact uint8 -> FP16 via 0x6400 (1024.0 + b - 1024.0), FP16x2 scale multiply, and branchless sign-bit XOR.
-    const __half2 h1024 = __float2half2_rn(1024.0f);
-    const __half2 dl2 = __float2half2_rn(dl);
-    const uint32_t r0 = __byte_perm(g.x, 0x6400u, 0x5150u);
-    const uint32_t r1 = __byte_perm(g.x, 0x6400u, 0x5352u);
-    const uint32_t r2 = __byte_perm(g.y, 0x6400u, 0x5150u);
-    const uint32_t r3 = __byte_perm(g.y, 0x6400u, 0x5352u);
-    const __half2 p0 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&r0), h1024), dl2);
-    const __half2 p1 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&r1), h1024), dl2);
-    const __half2 p2 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&r2), h1024), dl2);
-    const __half2 p3 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&r3), h1024), dl2);
-    uint4 v;
-    v.x = (*reinterpret_cast<const uint32_t*>(&p0)) ^ (((sg & 3u) * 0x40008000u) & 0x80008000u);
-    v.y = (*reinterpret_cast<const uint32_t*>(&p1)) ^ ((((sg >> 2) & 3u) * 0x40008000u) & 0x80008000u);
-    v.z = (*reinterpret_cast<const uint32_t*>(&p2)) ^ ((((sg >> 4) & 3u) * 0x40008000u) & 0x80008000u);
-    v.w = (*reinterpret_cast<const uint32_t*>(&p3)) ^ ((((sg >> 6) & 3u) * 0x40008000u) & 0x80008000u);
     return v;
 }
 template <int T>

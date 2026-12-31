@@ -13,6 +13,12 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+#include "ds4_iq2_mma.cuh"
+#define GGML_COMMON_IMPL_CPP
+#include "strata/quant/strata-quant-common.h"
+#undef GGML_COMMON_IMPL_CPP
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -20,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <iterator>
 #include <utility>
 #include <vector>
 
@@ -58,6 +65,83 @@ double ref_bf16_to_f64(uint16_t b) {
     std::memcpy(&f, &u, 4);
     return (double) f;
 }
+
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+// Compare the actual shared BM64/BM128 operand loader with the old scalar
+// deq8<T> + F16 packing, not just another implementation of the new formula.
+__device__ bool iq2_rounding_mismatch(uint2 grid, uint32_t mask, float dl) {
+    const uint4 got = strata::ds4::gguf::iq::mma_iq2_g_to_h2(grid, mask, dl);
+    const uint32_t words[4] = {got.x, got.y, got.z, got.w};
+    for (int j = 0; j < 8; ++j) {
+        const float gv = (float)((j < 4 ? grid.x >> (8 * j) : grid.y >> (8 * (j - 4))) & 255u);
+        const float w = (mask >> j) & 1u ? -(dl * gv) : dl * gv;
+        const uint16_t expected = __half_as_ushort(__float2half_rn(w));
+        if (((words[j / 2] >> (16 * (j & 1))) & 65535u) != expected) return true;
+    }
+    return false;
+}
+
+__global__ void iq2_all_scales(const uint8_t* magnitudes, int nmag, unsigned int* errors) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 65536u * 16u * (unsigned)nmag) return;
+    const unsigned dh = i / (16u * (unsigned)nmag);
+    if ((dh & 0x7c00u) == 0x7c00u) return; // finite scales only
+    const unsigned scale = (i / (unsigned)nmag) & 15u;
+    const uint32_t g = (uint32_t)magnitudes[i % (unsigned)nmag] * 0x01010101u;
+    const float dl = __half2float(__ushort_as_half((uint16_t)dh)) * (float)(2 * scale + 1) * 0.125f;
+    // Each magnitude is independently decoded in each lane with both signs.
+    if (iq2_rounding_mismatch(make_uint2(g, g), 0x55u, dl) ||
+        iq2_rounding_mismatch(make_uint2(g, g), 0xaau, dl)) atomicAdd(errors, 1u);
+}
+
+__global__ void iq2_all_grids_and_signs(const uint64_t* grids, unsigned n, unsigned int* errors) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * 256u * 3u) return;
+    const unsigned gi = i / (256u * 3u);
+    const unsigned mask = (i / 3u) & 255u;
+    const unsigned kind = i % 3u;
+    // Explicit subnormal, signed zero, and nontrivial normal cases; normal
+    // overflow is covered in iq2_all_scales. All masks include every legal
+    // sign combination of XXS/XS and every unrestricted S combination.
+    const uint16_t dh = kind == 0 ? 1u : kind == 1 ? 0x8000u : (uint16_t)(0xb555u);
+    const float dl = __half2float(__ushort_as_half(dh)) * (float)(2 * ((gi + mask) & 15u) + 1) * 0.125f;
+    const uint64_t bits = grids[gi];
+    if (iq2_rounding_mismatch(make_uint2((uint32_t)bits, (uint32_t)(bits >> 32)), mask, dl)) atomicAdd(errors, 1u);
+}
+
+void test_iq2_mma_rounding() {
+    std::vector<uint64_t> grids;
+    grids.insert(grids.end(), std::begin(iq2xxs_grid), std::end(iq2xxs_grid));
+    grids.insert(grids.end(), std::begin(iq2xs_grid), std::end(iq2xs_grid));
+    grids.insert(grids.end(), std::begin(iq2s_grid), std::end(iq2s_grid));
+    bool present[256] = {};
+    for (uint64_t g : grids)
+        for (int j = 0; j < 8; ++j) present[(g >> (j * 8)) & 255u] = true;
+    std::vector<uint8_t> magnitudes;
+    for (unsigned j = 0; j < 256; ++j) if (present[j]) magnitudes.push_back((uint8_t)j);
+    CHECK(present[43], "IQ2 grids must include the underflow regression magnitude 43");
+    uint8_t* dm = nullptr;
+    uint64_t* dg = nullptr;
+    unsigned int* de = nullptr;
+    CK(cudaMalloc(&dm, magnitudes.size()));
+    CK(cudaMalloc(&dg, grids.size() * sizeof(uint64_t)));
+    CK(cudaMalloc(&de, sizeof(unsigned int)));
+    CK(cudaMemcpy(dm, magnitudes.data(), magnitudes.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dg, grids.data(), grids.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    CK(cudaMemset(de, 0, sizeof(unsigned int)));
+    const unsigned nscale = 65536u * 16u * (unsigned)magnitudes.size();
+    iq2_all_scales<<<(nscale + 255u) / 256u, 256>>>(dm, (int)magnitudes.size(), de);
+    CK(cudaGetLastError());
+    const unsigned ngrid = (unsigned)grids.size() * 256u * 3u;
+    iq2_all_grids_and_signs<<<(ngrid + 255u) / 256u, 256>>>(dg, (unsigned)grids.size(), de);
+    CK(cudaGetLastError());
+    unsigned int errors = 0;
+    CK(cudaMemcpy(&errors, de, sizeof(errors), cudaMemcpyDeviceToHost));
+    CHECK(errors == 0, "IQ2 MMA loader differs from scalar F32-then-F16, %u failing cases", errors);
+    CK(cudaFree(dm)); CK(cudaFree(dg)); CK(cudaFree(de));
+    std::printf("  [IQ2 MMA] %zu grid magnitudes x 63488 finite d x 16 scales x both signs in every lane; %zu grids x 256 masks x 3 scale patterns\n", magnitudes.size(), grids.size());
+}
+#endif
 
 void test_cuda_q10() {
     namespace iq = strata::ds4::gguf::iq;
@@ -1083,6 +1167,7 @@ int main(int argc, char** argv) {
     test_cuda_q5k_and_wmma();
     test_sparse_attn_partial_tile_finite();
 #if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+    test_iq2_mma_rounding();
     test_draft_head_prefix();
 #endif
     if (g_failures > 0) {
