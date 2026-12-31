@@ -34,6 +34,7 @@
 #include "ds4_path_policy.hpp"
 #include "ds4_pool.hpp"
 #include "ds4_tail_ram.hpp"
+#include "ds4_host_pin.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
 #if defined(STRATA_GPU_METAL)
@@ -85,6 +86,13 @@ extern "C" void ds4_busy_end();
 #endif
 
 namespace strata::ds4 {
+// WDDM can refuse a required pinned allocation after optional expert
+// registrations succeed. Other backends keep their original startup order.
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+static constexpr bool kPrioritizeHostPins = true;
+#else
+static constexpr bool kPrioritizeHostPins = false;
+#endif
 namespace x3 = strata::dsv41k::exl3;
 namespace kc = strata::dsv41k::cpu;
 namespace gf = strata::dsv41k::glmf;
@@ -1537,6 +1545,7 @@ struct Model::Impl {
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     static constexpr int kPenCap = 4096;
     int32_t* h_pen = nullptr;
+    std::vector<int32_t> h_pen_pageable; // exact fallback if Windows cannot page-lock the small rows
     int32_t* d_pen = nullptr;
     // (tests) DS4_DSPARK_SAMPLE=1: a sampled request's drafts drawn from the drafter's distribution through the
     // request's chain, as DeepSeek's reference does (else its argmax: the same acceptance on Uranus, 31-32% of 5
@@ -1704,6 +1713,8 @@ struct Model::Impl {
     };
     std::vector<uint8_t*> ram_slots, ram_chunks;
     std::vector<size_t> ram_chunk_bytes;
+    bool copy_pin_requested = false;
+    std::vector<char> copy_pin_owned; // registration ownership, including partial rollback failure
     bool ram_pinned = false;   // the slots are pinned memory (the prompt path DMAs them from where they lie)
     bool ln_zc = false;        // the stream lane pulls the CPU lane's copied experts in place (zc_pin)
     // the one-GPU decode path (one_gpu_path, at load): the copies pulled in place (DS4_STREAM_ZC), a verify window's
@@ -2331,6 +2342,12 @@ struct Model::Impl {
                          (double) rc_fills_done / rc_ticks, (double) rc_lands.load(std::memory_order_relaxed) / rc_ticks);
         for (std::thread& t : cache_ths)
             if (t.joinable()) t.join();
+        for(size_t di=0;di<rc_go.size();++di)if(rc_go[di]) {
+            cudaSetDevice(devs[di].id);cudaEventDestroy(rc_go[di]);
+        }
+        for(size_t di=0;di<rc_cs.size();++di)if(rc_cs[di]) {
+            cudaSetDevice(devs[di].id);cudaStreamDestroy(rc_cs[di]);
+        }
         for (PeerDev& pd : peer_devs) {
             cudaSetDevice(pd.d.id);
             for (void* p : pd.d.allocs) cudaFree(p);
@@ -2341,7 +2358,8 @@ struct Model::Impl {
         }
         if (ram_th.joinable()) ram_th.join();
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
-            if (ram_pinned || (i < zc_chunk.size() && zc_chunk[i] == 1)) (void) cudaHostUnregister(ram_chunks[i]);
+            if (ram_pinned || (i < copy_pin_owned.size() && copy_pin_owned[i]) ||
+                (i < zc_chunk.size() && zc_chunk[i] == 1)) (void) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
         }
         for (size_t di = 0; di < prof_pool.size(); ++di) {
@@ -2364,12 +2382,14 @@ struct Model::Impl {
                 if (b != nullptr) {
                     (void) b;   // host blobs live in one mapping per layer, unmapped below
                 }
-        for (auto& m : host_maps) {
-            if (host_pinned) cudaHostUnregister(m.first);
+        for (size_t i=0;i<host_maps.size();++i) {
+            const auto& m=host_maps[i];
+            if (host_pinned || (i<host_map_owned.size() && host_map_owned[i])) cudaHostUnregister(m.first);
             os::anon_free(m.first, m.second);
         }
     }
     std::vector<std::pair<void*, size_t>> host_maps;
+    std::vector<char> host_map_owned;
     bool host_pinned = false;   // host_maps page-locked (chunk > 0, when the OS let them all be: #521)
 
     template <class T>
@@ -4314,35 +4334,7 @@ struct Model::Impl {
         if(!finalize_strict_tail_chunk(err))return false;
         if (pk.gguf) make_pools();
         if (chunk > 0) {
-            // the CPU lane's parts pinned (the chunks stream them to the GPUs by DMA), each layer's virtual slots
-            // An OS that will not lock them all keeps them unpinned (#521: Windows counts page-locked memory against its
-            // commit limit and refuses nearly all of the RAM - one layer's 4.7 GB failed with 175 GB free): the chunks
-            // copy them through the driver's staging instead, the same bytes, slower; the ones pinned before the failure
-            // are given back too, so the pinned buffers allocated after this still find room.  (DS4_TEST_PIN_FAIL=N,
-            // tests: part N's pin fails)
-            const double tr = now_ms();
-            const char* tf = std::getenv("DS4_TEST_PIN_FAIL");
-            const long fail_at = tf != nullptr ? std::atol(tf) : -1;
-            size_t n_pin = 0;
-            for (; n_pin < host_maps.size(); ++n_pin)
-                if ((long) n_pin == fail_at || cudaHostRegister(host_maps[n_pin].first, host_maps[n_pin].second,
-                                                                cudaHostRegisterPortable) != cudaSuccess)
-                    break;
-            host_pinned = n_pin == host_maps.size();
-            if (!host_pinned) {
-                cudaGetLastError();
-                double gb = 0;
-                for (const auto& m : host_maps) gb += (double) m.second / 1e9;
-                for (size_t i = 0; i < n_pin; ++i) cudaHostUnregister(host_maps[i].first);
-                cudaGetLastError();
-                std::fprintf(stderr,
-                             "ds4: WARNING: pinning the CPU lane's experts in RAM failed at part %zu of %zu (%.1f GB in "
-                             "all: the OS locks no more) - they stay in RAM unpinned: the answers are the same, prompts "
-                             "copy them through the driver's staging (slower); --mmap-experts on reads them in place "
-                             "from the files instead\n",
-                             n_pin + 1, host_maps.size(), gb);
-            } else if (o.verbose)
-                std::fprintf(stderr, "ds4: CPU lane's experts pinned in %.1f s\n", (now_ms() - tr) / 1000.0);
+            if (!kPrioritizeHostPins && !pin_host_maps(err))return false;
             if (file_experts) {   // in place: each device's staging for its ring, and its readers (DS4_READERS, 8)
                 size_t mr = 0;
                 for (const Layer& l : L)
@@ -4475,6 +4467,13 @@ struct Model::Impl {
                 workers.push_back(std::make_unique<Worker>());
                 workers.back()->start();
             }
+        if(kPrioritizeHostPins && !host_pin_priority(
+            [&]{return prepare_late_host_buffers(err);},
+            [&]{
+                for(Dev& d:devs)pin_tail_backup(d);
+                if(chunk>0 && !pin_host_maps(err))return false;
+                return pin_copied_experts(err);
+            }))return false;
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
         calibrate_paths();
         lane_setup();
@@ -4522,6 +4521,90 @@ struct Model::Impl {
         return true;
     }
 
+
+    bool prepare_late_host_buffers(std::string& err) {
+        // Mandatory runtime buffers precede optional registrations; no live
+        // expert is ever unregistered to reclaim space during inference.
+        std::string optional_err;
+        if(!halloc(h_pen,(size_t)kWin*kPenCap,optional_err)) {
+            (void)cudaGetLastError();
+            std::fprintf(stderr,"ds4: pinned penalty rows unavailable before optional expert pins; exact pageable rows can be used if requested\n");
+        }
+        if(g.n_mtp>0 && dump_d &&
+           (!halloc(h_dump,(size_t)g.n_mtp*kWin*g.hc*g.dim,err) ||
+            !halloc(h_dump_ring,(size_t)g.n_mtp*g.win*g.hd,err)))return false;
+        if(std::any_of(L.begin(),L.end(),[](const Layer& l){return l.rc_n>0;}) && !tab_bufs(true)) {
+            if(full_expert_copy_required()) {
+                err="recent table buffers could not be allocated before optional expert pins";return false;
+            }
+            std::fprintf(stderr,"ds4: recent table buffers unavailable at startup; ordinary mode retains its lazy retry\n");
+        }
+        (void)lane_stage_prepare(); // optional streaming lane, but its own staging has priority
+        if(!full_expert_copy_required()) {
+            int jobs=0;
+            size_t maxb=0;
+            for(const Layer& l:L) {
+                maxb=std::max(maxb,l.blob);
+                if(l.dev<0 || (size_t)l.dev>=devs.size())continue;
+                const Dev& d=devs[(size_t)l.dev];
+                // A fully backed normal prompt has no anticipated file
+                // restore. The ordinary picture lender may invalidate it.
+                if(d.tail && (d.tail_bak_cap<d.tail_bytes ||
+                             (l.dev==0 && img_tok>=0 && vt.lazy())))
+                    jobs=std::min(8,jobs+std::max(0,l.n_slots-l.n_main));
+            }
+            if(maxb && jobs) {
+                rf_bytes=maxb;
+                const size_t n=pin_best_effort((size_t)jobs,[&]{
+                    uint8_t* p=nullptr;
+                    if(!halloc(p,rf_bytes,optional_err)){(void)cudaGetLastError();return false;}
+                    rf_stage.push_back(p);return true;
+                });
+                std::fprintf(stderr,"ds4: ordinary file restore: %zu / %d optional pinned staging workers reserved before expert pins (lazy retry/fallback retained)\n",n,jobs);
+            }
+        }
+        std::fprintf(stderr,"ds4: required pinned host buffers allocated before optional expert registration\n");
+        return true;
+    }
+
+    bool pin_host_maps(std::string& err) {
+        // the CPU lane's parts pinned (the chunks stream them to the GPUs by DMA), each layer's virtual slots
+        // An OS that will not lock them all keeps them unpinned (#521: Windows counts page-locked memory against its
+        // commit limit and refuses nearly all of the RAM - one layer's 4.7 GB failed with 175 GB free): the chunks
+        // copy them through the driver's staging instead, the same bytes, slower; the ones pinned before the failure
+        // are given back too, so the pinned buffers allocated after this still find room.  (DS4_TEST_PIN_FAIL=N,
+        // tests: part N's pin fails)
+        const double tr = now_ms();
+        const char* tf = std::getenv("DS4_TEST_PIN_FAIL");
+        const long fail_at = tf != nullptr ? std::atol(tf) : -1;
+        size_t n_pin = 0;
+        host_map_owned.assign(host_maps.size(),0);
+        for (; n_pin < host_maps.size(); ++n_pin) {
+            if ((long) n_pin == fail_at || cudaHostRegister(host_maps[n_pin].first, host_maps[n_pin].second,
+                                                            cudaHostRegisterPortable) != cudaSuccess)
+                break;
+            host_map_owned[n_pin]=1;
+        }
+        host_pinned = n_pin == host_maps.size();
+        if (!host_pinned) {
+            cudaGetLastError();
+            double gb = 0;
+            for (const auto& m : host_maps) gb += (double) m.second / 1e9;
+            if(!rollback_pins(host_map_owned,[&](size_t i){
+                const bool ok=cudaHostUnregister(host_maps[i].first)==cudaSuccess;
+                if(!ok)(void)cudaGetLastError();
+                return ok;
+            })) {err="could not roll back failed legacy host expert registration";return false;}
+            std::fprintf(stderr,
+                         "ds4: WARNING: pinning the CPU lane's experts in RAM failed at part %zu of %zu (%.1f GB in "
+                         "all: the OS locks no more) - they stay in RAM unpinned: the answers are the same, prompts "
+                         "copy them through the driver's staging (slower); --mmap-experts on reads them in place "
+                         "from the files instead\n",
+                         n_pin + 1, host_maps.size(), gb);
+        } else if (o.verbose)
+            std::fprintf(stderr, "ds4: CPU lane's experts pinned in %.1f s\n", (now_ms() - tr) / 1000.0);
+        return true;
+    }
 
     // the caches' row bytes, packed as DeepSeek keeps them (ds4_kernels.cuh): the window ring's (FP8), the compressed
     // KV's (FP4 + E4M3 scales), the index keys' (FP4 + power-of-two scales)
@@ -6482,18 +6565,23 @@ struct Model::Impl {
         d.tail_bak = p;
         d.tail_bak_cap = cap;
         d.tail_step_clean.assign((size_t) std::max(0, d.tail_k), 0);
-#if !defined(STRATA_USE_HIP)
-        if (cap <= (4096ULL << 20)) {
-            cudaSetDevice(d.id);
-            if (cudaHostRegister(p, cap, cudaHostRegisterPortable) == cudaSuccess)
-                d.tail_bak_pinned = true;
-            else
-                (void) cudaGetLastError();
-        }
-#endif
+        if (!kPrioritizeHostPins) pin_tail_backup(d);
 #else
         (void) d;
         (void) cap;
+#endif
+    }
+
+    void pin_tail_backup(Dev& d) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (d.tail_bak && !d.tail_bak_pinned && d.tail_bak_cap <= (4096ULL << 20)) {
+            if (cudaSetDevice(d.id)==cudaSuccess &&
+                cudaHostRegister(d.tail_bak,d.tail_bak_cap,cudaHostRegisterPortable)==cudaSuccess)
+                d.tail_bak_pinned=true;
+            else (void)cudaGetLastError();
+        }
+#else
+        (void)d;
 #endif
     }
 
@@ -7598,34 +7686,49 @@ struct Model::Impl {
         // THP arena registers 4 KB pages and the DMA rate was erratic on the 12 GB cell: 11.9 s one prompt, 30.4 s the next), or (b) the
         // cards hold at least half the routed experts on RDNA4 (4 x R9700: the pin was reliable in 4/4 runs there, see above).  =0 is the off
         // switch, =1 pins any arena.
-        const bool pin_copies = strata::ds4::copy_pin_default(env_tri("DS4_COPY_PIN"), arena_all_huge, rdna4(), gpu_expert_share(),
-                                                              !ram_chunks.empty(), defaults_026());
-        if (pin_copies) {
-            size_t total_copy_bytes = 0;
-            for (size_t b : ram_chunk_bytes) total_copy_bytes += b;
-            const uint64_t pin_lim = hip_pin_limit_bytes();
-            if (pin_lim != ~uint64_t{0} && total_copy_bytes > pin_lim) {
-                std::fprintf(stderr,
-                             "ds4: keeping %.1f GiB copied experts pageable (HIP pin ceiling %.1f GiB: safe overflow)\n",
-                             (double) total_copy_bytes / (double) (1ull << 30), (double) pin_lim / (double) (1ull << 30));
+        copy_pin_requested = strata::ds4::copy_pin_default(env_tri("DS4_COPY_PIN"), arena_all_huge, rdna4(), gpu_expert_share(),
+                                                          !ram_chunks.empty(), defaults_026());
+        return kPrioritizeHostPins || pin_copied_experts(err);
+    }
+
+    bool pin_copied_experts(std::string& err) {
+        if (!copy_mode || ram_chunks.empty()) return true;
+        if (copy_pin_requested) {
+            size_t total_copy_bytes=0;
+            for(size_t b:ram_chunk_bytes)total_copy_bytes+=b;
+            const uint64_t pin_lim=hip_pin_limit_bytes();
+            if ((pin_lim!=~uint64_t{0} && total_copy_bytes>pin_lim) ||
+                (kPrioritizeHostPins && !pin_within_cap(pin_cap_gb,0,total_copy_bytes))) {
+                std::fprintf(stderr,"ds4: keeping copied experts pageable for the prompt path (the requested whole-arena pin exceeds the pin ceiling)\n");
             } else {
-                const bool ro = std::getenv("DS4_COPY_PIN_RO") != nullptr && std::atoi(std::getenv("DS4_COPY_PIN_RO")) != 0;
-                const double tr = now_ms();
-                bool ok = true;
-                for (size_t i = 0; i < ram_chunks.size() && ok; ++i)
-                    ok = cudaHostRegister(ram_chunks[i], ram_chunk_bytes[i],
-                                          ro ? cudaHostRegisterReadOnly : cudaHostRegisterPortable) == cudaSuccess;
-                if (ok) {
-                    ram_pinned = true;
-                    std::fprintf(stderr, "ds4: the copied experts pinned in %.1f s (%s): the prompt path DMAs them in place\n",
-                                 (now_ms() - tr) / 1000.0, ro ? "read-only" : "read-write");
+                const bool ro=std::getenv("DS4_COPY_PIN_RO")!=nullptr && std::atoi(std::getenv("DS4_COPY_PIN_RO"))!=0;
+                const double tr=now_ms();
+                copy_pin_owned.assign(ram_chunks.size(),0);
+                bool ok=true;
+                for(size_t i=0;i<ram_chunks.size();++i) {
+                    if(cudaHostRegister(ram_chunks[i],ram_chunk_bytes[i],
+                       ro ? cudaHostRegisterReadOnly : cudaHostRegisterPortable)!=cudaSuccess) {
+                        (void)cudaGetLastError();ok=false;break;
+                    }
+                    copy_pin_owned[i]=1;
+                }
+                if(ok) {
+                    ram_pinned=true;
+                    std::fprintf(stderr,"ds4: the copied experts pinned in %.1f s (%s): the prompt path DMAs them in place\n",
+                                 (now_ms()-tr)/1000.0,ro?"read-only":"read-write");
                 } else {
-                    std::fprintf(stderr, "ds4: pinning the copied experts failed: the prompt path stages them\n");
+                    if(!rollback_pins(copy_pin_owned,[&](size_t i){
+                        const bool success=cudaHostUnregister(ram_chunks[i])==cudaSuccess;
+                        if(!success)(void)cudaGetLastError();
+                        return success;
+                    })) {
+                        err="could not roll back failed optional expert registration";return false;
+                    }
+                    std::fprintf(stderr,"ds4: pinning the copied experts failed: the prompt path stages them\n");
                 }
             }
         }
-        zc_pin();
-        return true;
+        return zc_pin(err);
     }
 
     // the stream lane in place (DS4_STREAM_ZC, on by default): the CPU lane's copies (copy_mode, one part: each copy is
@@ -7831,8 +7934,23 @@ struct Model::Impl {
             if (l.rc_n > 0) maxb = std::max(maxb, l.blob);
         if (maxb == 0) return;
         uint8_t *stage = nullptr, *stage2 = nullptr;
-        if (cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable) != cudaSuccess) {
+        bool own=true;
+        if(kPrioritizeHostPins) {
+            // This is a startup-only operation, before any request. Use the
+            // already allocated swap or flow buffers instead of competing
+            // with optional pins for a second staging arena.
+            if(!sw_bufs.empty() && sw_bufs[0].a && sw_bufs[0].b) {
+                stage=sw_bufs[0].a;stage2=sw_bufs[0].b;
+            } else if(ln_host && (size_t)(ln_win?pcie::kSlots:kPicks)*ln_stride>=2*maxb) {
+                stage=ln_host;stage2=ln_host+maxb;
+            } else for(const auto& cp:chunks)
+                if(cp && cp->stage && (size_t)cp->S*cp->stage_stride>=2*maxb) {
+                    stage=cp->stage;stage2=cp->stage+maxb;break;
+                }
+            own=stage==nullptr;
+        }
+        if (own && (cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable) != cudaSuccess)) {
             if (stage) cudaFreeHost(stage);
             if (stage2) cudaFreeHost(stage2);
             cudaGetLastError();
@@ -7886,8 +8004,7 @@ struct Model::Impl {
                 total_reclaimed += filled;
             }
         }
-        cudaFreeHost(stage);
-        cudaFreeHost(stage2);
+        if(own){cudaFreeHost(stage);cudaFreeHost(stage2);}
         cudaGetLastError();
         if (total_reclaimed > 0) {
             recent_n = 0;
@@ -7917,19 +8034,21 @@ struct Model::Impl {
         if (env_tri("DS4_STREAM_WIN") < 0) ln_win = false;
         if (env_tri("DS4_LAND") < 0) ln_land = false;
         gg::iq_cpu_iq1s_rows(false);
-        reclaim_recent_slots_to_vram();
+        if(!kPrioritizeHostPins)reclaim_recent_slots_to_vram();
         double gb = 0;
         if (ln_zc && env_tri("DS4_STREAM_ZC") < 0) {   // (nothing pulls them: the RAM unlocked again)
             for (size_t c = 0; c < zc_chunk.size() && c < ram_chunks.size(); ++c)
                 if (zc_chunk[c] == 1) {
-                    cudaHostUnregister(ram_chunks[c]);
-                    zc_chunk[c] = 0;
-                    gb += (double) ram_chunk_bytes[c] / 1e9;
+                    if(cudaHostUnregister(ram_chunks[c])==cudaSuccess) {
+                        zc_chunk[c]=0;
+                        gb+=(double)ram_chunk_bytes[c]/1e9;
+                    }
                 }
             cudaGetLastError();
             std::fill(zc_slot.begin(), zc_slot.end(), 0);
             ln_zc = false;
         }
+        if(kPrioritizeHostPins)reclaim_recent_slots_to_vram();
         if (pk.gguf)
             std::fprintf(stderr, "ds4: the one-GPU decode path: off - the PCIe lane's plan streams nothing on this GPU "
                                  "(its CPU lane is as fast or there is no lane); v1.1.27's path%s\n",
@@ -7944,8 +8063,8 @@ struct Model::Impl {
             if (D.integrated) return false;
         return zc_host_ptr() || (pin_by_need() && devs.size() == 1);
     }
-    void zc_pin() {   // (copy_mode)
-        if (NH != 1 || ram_chunks.empty() || !zc_allowed()) return;
+    bool zc_pin(std::string& err) {   // (copy_mode)
+        if (NH != 1 || ram_chunks.empty() || !zc_allowed()) return true;
         const double t0 = now_ms();
         const size_t nc = ram_chunks.size();
         // each chunk's need a byte: its copies' routes in the profile (pin by need's order; else file order)
@@ -7986,7 +8105,13 @@ struct Model::Impl {
                 return need[x] / (double) ram_chunk_bytes[x] > need[y] / (double) ram_chunk_bytes[y];
             });
         }
-        std::vector<char> done(nc, 0);
+        zc_chunk.assign(nc,0);
+        auto& done=zc_chunk;
+        if (kPrioritizeHostPins && !by_need && !ram_pinned &&
+            !pin_within_cap(eff_cap_gb,0,total_chunk_b)) {
+            std::fprintf(stderr,"ds4: PCIe lane: explicit pin ceiling does not allow an all-arena pin; staging kept\n");
+            return true;
+        }
         if (ram_pinned) {   // (DS4_COPY_PIN pinned them already: mapped to the devices at their host addresses)
             for (size_t c = 0; c < nc; ++c) done[c] = 2;
         } else if (by_need) {   // (in order, until one fails or the cap: one at a time)
@@ -7995,18 +8120,11 @@ struct Model::Impl {
                 const double hgb = (double) hip_lim / 1e9;
                 eff_cap_gb = eff_cap_gb > 0 ? std::min(eff_cap_gb, hgb) : hgb;
             }
-            double gb = 0;
-            for (size_t k = 0; k < nc; ++k) {
-                const size_t c = order[k];
-                if (eff_cap_gb > 0 && gb + (double) ram_chunk_bytes[c] / 1e9 > eff_cap_gb) break;
-                if (cudaHostRegister(ram_chunks[c], ram_chunk_bytes[c], cudaHostRegisterPortable | cudaHostRegisterMapped) !=
-                    cudaSuccess) {
-                    cudaGetLastError();
-                    break;
-                }
-                done[c] = 1;
-                gb += (double) ram_chunk_bytes[c] / 1e9;
-            }
+            pin_ranked(order,ram_chunk_bytes,eff_cap_gb,done,[&](size_t c){
+                const bool ok=cudaHostRegister(ram_chunks[c],ram_chunk_bytes[c],cudaHostRegisterPortable|cudaHostRegisterMapped)==cudaSuccess;
+                if(!ok)(void)cudaGetLastError();
+                return ok;
+            });
         } else {
             // (a few threads: pinning is the kernel's walk of the pages, ~0.6 GB/s a thread)
             std::atomic<size_t> next{0};
@@ -8020,11 +8138,14 @@ struct Model::Impl {
             for (auto& t : th) t.join();
             if (std::find(done.begin(), done.end(), 0) != done.end()) {
                 cudaGetLastError();
-                for (size_t c = 0; c < nc; ++c)
-                    if (done[c]) cudaHostUnregister(ram_chunks[c]);
+                if(!rollback_pins(done,[&](size_t c){
+                    const bool ok=cudaHostUnregister(ram_chunks[c])==cudaSuccess;
+                    if(!ok)(void)cudaGetLastError();
+                    return ok;
+                })) {err="could not roll back failed PCIe expert registration";return false;}
                 std::fprintf(stderr, "ds4: PCIe lane: pinning the copied experts failed - streamed ones pass the staging "
                                      "(STRATA_DS4_PIN_BY_NEED=1 pins the ones it can)\n");
-                return;
+                return true;
             }
         }
         const bool same = zc_host_ptr();
@@ -8036,7 +8157,11 @@ struct Model::Impl {
             void* dp = nullptr;
             if (cudaHostGetDevicePointer(&dp, ram_chunks[c], 0) != cudaSuccess || dp == nullptr) {
                 cudaGetLastError();
-                cudaHostUnregister(ram_chunks[c]);
+                // A whole-arena DS4_COPY_PIN registration is still valid for
+                // DMA even if its device mapping was unavailable. Do not unpin it.
+                if(done[c]==1 && cudaHostUnregister(ram_chunks[c])!=cudaSuccess) {
+                    (void)cudaGetLastError();err="could not release unmappable optional expert pin";return false;
+                }
                 done[c] = 0;
                 continue;
             }
@@ -8052,7 +8177,6 @@ struct Model::Impl {
                 zc_slot[sl] = 1;
                 zc_delta[sl] = cdelta[(size_t) chunk_of[sl]];
             }
-        zc_chunk = std::move(done);
         ln_zc = gb > 0;
         if (by_need)
             std::fprintf(stderr, "ds4: PCIe lane: pin by need: %.1f of the copies' %.1f GB pinned, the most-used layers first "
@@ -8061,6 +8185,7 @@ struct Model::Impl {
         else
             std::fprintf(stderr, "ds4: PCIe lane: the copied experts pinned (%.1f GB in %.1f s): streamed ones pulled in "
                                  "place\n", gb, (now_ms() - t0) / 1000.0);
+        return true;
     }
     std::vector<char> zc_chunk;   // ram_chunks -> pinned (zc_pin)
     bool zc_ok(const Layer& l, int e) const {   // expert e pulled in place: it has a pinned copy
@@ -11020,18 +11145,26 @@ struct Model::Impl {
         cache_queue();
     }
     // ---- the recent slots (Project Maya #344)
-    bool tab_bufs() {
+    bool tab_bufs(bool startup=false) {
         if (!rc_upd.empty()) return true;
         std::string e0;
         rc_go.assign(devs.size(), nullptr);
         rc_upd.assign(devs.size(), nullptr);
         for (size_t di = 0; di < devs.size(); ++di) {
-            cudaSetDevice(devs[di].id);
-            if(cudaEventCreateWithFlags(&rc_go[di],cudaEventDisableTiming)!=cudaSuccess && strict_no_disk())
-                strict_tail_fatal("recent table event allocation failed");
-            if (!hmap(rc_upd[di], (size_t) 2 * kRcUpd, e0)) {
-                rc_upd.clear();
-                return false;
+            if(cudaSetDevice(devs[di].id)!=cudaSuccess ||
+               cudaEventCreateWithFlags(&rc_go[di],cudaEventDisableTiming)!=cudaSuccess ||
+               !hmap(rc_upd[di],(size_t)2*kRcUpd,e0)) {
+                if(!startup && strict_no_disk())strict_tail_fatal("recent table event/buffer allocation failed");
+                for(size_t j=0;j<=di;++j) {
+                    cudaSetDevice(devs[j].id);
+                    if(rc_go[j])cudaEventDestroy(rc_go[j]);
+                    if(rc_upd[j]) {
+                        cudaFreeHost(rc_upd[j]);
+                        auto it=std::find(host_allocs.begin(),host_allocs.end(),(void*)rc_upd[j]);
+                        if(it!=host_allocs.end())host_allocs.erase(it);
+                    }
+                }
+                rc_go.clear();rc_upd.clear();(void)cudaGetLastError();return false;
             }
         }
         return true;
@@ -12741,6 +12874,50 @@ struct Model::Impl {
         return true;
     }
 
+    bool lane_stage_prepare() {
+        if(ln_host && ln_pull && ln_cal_pull)
+            return std::any_of(ln_dev.begin(),ln_dev.end(),[](const LaneDev& D){return D.vram && D.host_dev;});
+        bool any=false;
+        for(const Layer& l:L)
+            if(l.dev>=0 && (size_t)l.dev<ln_dev.size() && lane_layer_ok(l) &&
+               ln_dev[(size_t)l.dev].vram && l.n_vram<l.n_exp){any=true;break;}
+        if(!any)return false;
+        std::string err;
+        if(hmap(ln_host,(size_t)(ln_win?pcie::kSlots:kPicks)*ln_stride,err) &&
+           hmap(ln_pull,(size_t)kRing,err) && hmap(ln_cal_pull,1,err)) {
+            int prev=0;
+            const bool have_prev=cudaGetDevice(&prev)==cudaSuccess;
+            if(!have_prev)(void)cudaGetLastError();
+            bool mapped=false;
+            for(size_t di=0;di<ln_dev.size();++di) {
+                LaneDev& D=ln_dev[di];
+                if(!D.vram)continue;
+                void* hd=nullptr;
+                if(cudaSetDevice(devs[di].id)!=cudaSuccess ||
+                   cudaHostGetDevicePointer(&hd,ln_host,0)!=cudaSuccess || !hd) {
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr,"ds4: PCIe lane: CUDA%d cannot address the pinned slots - its CPU lane alone\n",devs[di].id);
+                    lane_free((int)di);continue;
+                }
+                D.host_dev=(uint8_t*)hd;D.hstride=ln_stride;mapped=true;
+            }
+            if(have_prev)cudaSetDevice(prev);
+            if(mapped)return true;
+        } else std::fprintf(stderr,"ds4: PCIe lane off: %s\n",err.c_str());
+        // No GPU can be using these yet. Release only the partial allocations
+        // made here, so optional pins cannot crowd even a failed lane's memory.
+        for(void* p:{(void*)ln_host,(void*)ln_pull,(void*)ln_cal_pull})if(p) {
+            if(cudaFreeHost(p)==cudaSuccess) {
+                auto it=std::find(host_allocs.begin(),host_allocs.end(),p);
+                if(it!=host_allocs.end())host_allocs.erase(it);
+            } // if freeing fails, host_allocs retains the ownership for teardown
+        }
+        ln_host=nullptr;ln_pull=nullptr;ln_cal_pull=nullptr;
+        (void)cudaGetLastError();
+        for(size_t di=0;di<ln_dev.size();++di)lane_free((int)di);
+        return false;
+    }
+
     // after the load: the classes (each GPU's layers by their experts' format), their costs (the times file's after a
     // cheap re-check, else timed), the split's plan; a GPU whose split never streams gives its slots back
     void lane_setup() {
@@ -12783,30 +12960,13 @@ struct Model::Impl {
         const char* rv = std::getenv("DS4_STREAM_THREADS");
         ln_readers = std::max(1, std::min(8, rv != nullptr ? std::atoi(rv) : 2));
         // (a window's streamed experts need kSlots of pinned staging; a token's alone, kPicks as before)
-        if (ln_cls.empty() || !hmap(ln_host, (size_t) (ln_win ? pcie::kSlots : kPicks) * ln_stride, err) ||
-            !hmap(ln_pull, (size_t) kRing, err) ||
-            !hmap(ln_cal_pull, 1, err)) {
-            if (!err.empty()) std::fprintf(stderr, "ds4: PCIe lane off: %s\n", err.c_str());
+        if (ln_cls.empty() || !lane_stage_prepare()) {
             for (size_t di = 0; di < ln_dev.size(); ++di) lane_free((int) di);
             return;
         }
         ln_pool = std::make_unique<Pool>(ln_readers, std::vector<int>{}, 2000);
         ln_fn = [this](int j) { lane_copy(j); };
-        for (size_t di = 0; di < ln_dev.size(); ++di) {
-            LaneDev& D = ln_dev[di];
-            if (D.vram == nullptr) continue;
-            void* hd = nullptr;
-            cudaSetDevice(devs[di].id);
-            if (cudaHostGetDevicePointer(&hd, ln_host, 0) != cudaSuccess || hd == nullptr) {
-                cudaGetLastError();
-                std::fprintf(stderr, "ds4: PCIe lane: CUDA%d cannot address the pinned slots - its CPU lane alone\n",
-                             devs[di].id);
-                lane_free((int) di);
-                continue;
-            }
-            D.host_dev = (uint8_t*) hd;
-            D.hstride = ln_stride;
-        }
+
         // each class: its layer's CPU-lane experts (up to 8, in RAM first - read once, so both lanes time warm ones)
         std::vector<std::pair<std::string, pcie::Costs>> cpu_done;   // (a format's CPU lane: timed once)
         std::string report;
@@ -13560,7 +13720,16 @@ struct Model::Impl {
         Dev& d = devs[(size_t) head_dev];
         if (d_pen == nullptr) {
             std::string e;
-            if (!halloc(h_pen, (size_t) kWin * kPenCap, e) || !dalloc(d, d_pen, (size_t) kWin * kPenCap, e)) {
+            if(!h_pen && !halloc(h_pen,(size_t)kWin*kPenCap,e) && kPrioritizeHostPins) {
+                (void)cudaGetLastError();
+                try {
+                    h_pen_pageable.resize((size_t)kWin*kPenCap);
+                    h_pen=h_pen_pageable.data();
+                    e.clear();
+                    std::fprintf(stderr,"ds4: using exact pageable penalty rows (pinned capacity unavailable)\n");
+                } catch(const std::bad_alloc&) {}
+            }
+            if (!h_pen || !dalloc(d, d_pen, (size_t) kWin * kPenCap, e)) {
                 std::fprintf(stderr, "ds4: the penalty rows: %s - picks without the penalties\n", e.c_str());
                 pen_n = 0;
                 return nullptr;

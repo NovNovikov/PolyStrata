@@ -5,6 +5,7 @@
 //   - #11373: Windows commit-aware auto RAM-store sizing & ExpertStore::grow() commit guard
 //   - #11284: tune_lane() multi-token probe, half hysteresis margin & sm_86 >= 20 GiB fat_rows_def
 #include "ds4_experts_rule.hpp"
+#include "ds4_host_pin.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_slotmeta.hpp"
 #include "ds4_sm120_bridge.cuh"
@@ -29,6 +30,74 @@ int g_fail = 0;
             ++g_fail;                                                                                \
         }                                                                                            \
     } while (0)
+
+void test_host_pin_priority() {
+    using namespace strata::ds4;
+    struct Fake {
+        uint64_t cap=105000000000ull, used=0;
+        bool alloc(uint64_t n) {if(n>cap-used)return false;used+=n;return true;}
+        bool release(uint64_t n){if(n>used)return false;used-=n;return true;}
+    };
+    constexpr uint64_t stage=(1356ull<<20)+64, route_swap=128ull<<20, lane=128ull<<20;
+    // Synthetic capacity/chunks reproduce the observed rounded 104.7/107.3
+    // decimal GB registrations and failed 1356 MiB staging without claiming
+    // knowledge of the driver's actual page-lock ceiling.
+    std::vector<size_t> bytes(40,2617500000ull);
+    bytes.push_back(2600000000ull);
+    std::vector<size_t> order(bytes.size());
+    for(size_t i=0;i<order.size();++i)order[i]=i;
+    std::vector<char> owned(bytes.size(),0);
+    Fake old;
+    pin_ranked(order,bytes,0,owned,[&](size_t c){return old.alloc(bytes[c]);});
+    CHECK(old.used==104700000000ull,"reproduce early optional registration");
+    CHECK(!old.alloc(stage),"old ordering starves mandatory stage");
+
+    for(double cap:{0.0,96.0})for(bool tail:{false,true})for(bool whole:{false,true}) {
+        Fake m;std::fill(owned.begin(),owned.end(),0);
+        const uint64_t mandatory=stage+route_swap+lane;
+        bool required_done=false,optional_called=false;
+        CHECK(host_pin_priority([&]{
+            required_done=m.alloc(stage)&&m.alloc(route_swap)&&m.alloc(lane);return required_done;
+        },[&]{
+            optional_called=true;
+            CHECK(required_done && m.used==mandatory,"all required allocations before optional pins");
+            if(tail)CHECK(m.alloc(3000000000ull),"existing optional tail pin fits");
+            const uint64_t before=m.used;
+            if(whole && pin_within_cap(cap,0,107300000000ull)) {
+                // All-arena COPY_PIN may fail part way. Production rollback
+                // keeps successful ownership until the unregister succeeded.
+                for(size_t c:order) {if(!m.alloc(bytes[c]))break;owned[c]=1;}
+                CHECK(rollback_pins(owned,[&](size_t c){return m.release(bytes[c]);}),"all-pin failure rollback");
+                CHECK(m.used==before,"no leaked copied-arena pins");
+            }
+            pin_ranked(order,bytes,cap,owned,[&](size_t c){return m.alloc(bytes[c]);});
+            CHECK(m.used>before && m.used<=m.cap,"max useful pin subset retained");
+            CHECK(cap==0 || double(m.used-before)/1e9<=cap,"explicit cap96 honored");
+            CHECK(rollback_pins(owned,[&](size_t c){return m.release(bytes[c]);}),"release staged registrations on shutdown");
+            CHECK(m.used==before,"optional cleanup retains required buffers");
+            return true;
+        }),"corrected startup succeeds");
+        CHECK(optional_called,"optional path not disabled to fake success");
+    }
+    for(size_t quota:{0u,1u,7u,8u}) {
+        size_t used=0;bool following=false;
+        CHECK(host_pin_priority([&]{
+            const size_t n=pin_best_effort(8,[&]{if(used>=quota)return false;++used;return true;});
+            CHECK(n==quota && used==quota,"file restore staging preserves 0/1/7/8 workers");
+            return true;
+        },[&]{following=true;return true;}),"ordinary restore shortfall is never startup fatal");
+        CHECK(following,"optional pin phase still runs after partial file restore staging");
+    }
+    Fake too_small;too_small.cap=stage-1;
+    CHECK(!host_pin_priority([&]{return too_small.alloc(stage);},[&]{
+        CHECK(false,"mandatory failure must not attempt optional registration");return true;
+    }),"required allocation failure propagates");
+    owned.assign(3,1);
+    CHECK(!rollback_pins(owned,[](size_t c){return c!=1;}),"failed unregister reported");
+    CHECK(owned==std::vector<char>({0,1,0}),"failed unregister still owned for cleanup");
+    CHECK(pin_within_cap(96,95,1000000000),"exact cap boundary");
+    CHECK(!pin_within_cap(96,95,1000000001),"one byte beyond cap");
+}
 
 void test_physical_expert_copy_margin() {
     using namespace strata::ds4;
@@ -473,6 +542,7 @@ void test_dspark_head_prefix_width() {
 }  // namespace
 
 int main() {
+    test_host_pin_priority();
     test_physical_expert_copy_margin();
     test_semantic_read_tail();
     test_11671_partial_wmma_tile_zero_fill();

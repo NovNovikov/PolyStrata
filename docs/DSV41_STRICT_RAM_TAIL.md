@@ -15,6 +15,31 @@ use actual available RAM; Windows commit remains independently capped
 with its original reserve of max(8 GiB, 10% of physical RAM). The separate
 demand-store pressure policy and its floors are unchanged.
 
+### Windows CUDA pinned host memory
+
+The page-lock capacity is separate from available physical RAM. Expert copies
+remain complete in RAM; their optional registration is deferred until the
+engine has allocated its operational host buffers (prompt ring staging,
+route/response, swaps, PCIe staging, recent table updates, penalty rows and
+explicit DSpark dump). GPU vision host weights are loaded earlier. For
+ordinary file-backed borrowing, anticipated file-restore staging also gets
+best-effort priority, preserving zero/partial-worker and lazy fallback.
+Optional penalty rows are reserved early when possible, and exact pageable
+rows remain available if page-locking fails; non-strict recent table
+allocations retain their ordinary lazy retry. Expert pinning is not disabled
+merely because the decode lane is off: prefill can still use those host pins.
+A partial registration is kept for profile-ranked in-place expert pulls; the
+remaining copies still use the existing staging. There is no new percentage
+cap. A positive `STRATA_DS4_PIN_GB` continues to cap copied expert registration,
+including the whole-arena `DS4_COPY_PIN` attempt; explicit
+`STRATA_DS4_PIN_BY_NEED=0` keeps the all-or-none behavior. An unsuccessful
+whole-arena registration rolls back already registered chunks before optional
+partial registration. The final borrowed-tail RAM buffer can still be pinned
+under its existing size rule, after the operational buffers. No additional
+expert copies are created and no live experts are unregistered during
+inference to satisfy another allocation. Calibration still measures the
+actual staged/mapped paths after this registration phase.
+
 The prefill and vision paths can borrow the expert tail's VRAM. All bytes
 needed for a loan, including a partially covered slot's complete step, must
 have a verified host backup before any GPU slot is overwritten. When the exact
