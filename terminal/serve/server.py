@@ -13925,6 +13925,21 @@ def thinking_level_line(config_effort: str | None, inkling: bool, source: str | 
     return None
 
 
+def dsv41_first_think_end_from_config(cfg: dict, family: str | None) -> bool:
+    """Only the selected DeepSeek family interprets this server parser option."""
+    if family != "deepseek41":
+        return False
+    if "dsv41_first_think_end" in cfg:
+        value = cfg["dsv41_first_think_end"]
+        if not isinstance(value, bool):
+            raise SystemExit(f'[strata] config "dsv41_first_think_end" must be true or false, not {value!r}')
+        return value
+    value = os.environ.get("DS4_FIRST_THINK_END", "").strip()
+    if value not in ("", "0", "1"):
+        raise SystemExit(f"[strata] DS4_FIRST_THINK_END must be 0 or 1, not {value!r}")
+    return value == "1"
+
+
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     try:                                               # files made by a run as administrator still belong to the user
         from strata_control import private_files as _pf
@@ -14084,17 +14099,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             config_bytes = Path(a.config).read_bytes()
             cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
     split_joined_args(cfg)
-    # Server option, not a native engine knob: read the inherited shell environment before loading the model.
-    # An explicit JSON boolean overrides even an invalid environment value (including explicit false).
-    if "dsv41_first_think_end" in cfg:
-        dsv41_first_think_end = cfg["dsv41_first_think_end"]
-        if not isinstance(dsv41_first_think_end, bool):
-            raise SystemExit(f"[strata] config \"dsv41_first_think_end\" must be true or false, not {dsv41_first_think_end!r}")
-    else:
-        first_end_env = os.environ.get("DS4_FIRST_THINK_END", "").strip()
-        if first_end_env not in ("", "0", "1"):
-            raise SystemExit(f"[strata] DS4_FIRST_THINK_END must be 0 or 1, not {first_end_env!r}")
-        dsv41_first_think_end = first_end_env == "1"
     if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not nemochonk_kind.is_nemochonk(cfg) and not muse_kind.is_muse(cfg) and not dsv41_kind.is_dsv41(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
@@ -14509,7 +14513,19 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config \"inkling_budget_cap\" must be true or false, not {cfg['inkling_budget_cap']!r}")
         svc.inkling_budget_cap = cfg["inkling_budget_cap"]
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
-    svc.dsv41_first_think_end = dsv41_first_think_end
+    try:
+        svc.dsv41_first_think_end = dsv41_first_think_end_from_config(cfg, svc.family)
+    except SystemExit:
+        # Family is authoritative only after engine selection. Release any resources loaded before the validation.
+        for close in (getattr(engine, "close", None), getattr(svc.vision, "shutdown", None),
+                      hub.close if hub is not None else None):
+            if close is not None:
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - preserve the original configuration error
+                    pass
+        finished.set()
+        raise
     if svc.family == "deepseek41" and svc.dsv41_first_think_end:
         print("[strata] DeepSeek first-think-end mode: on (literal </think> ends reasoning; no reasoning-as-answer fallback)", flush=True)
     if cfg.get("think_eos_ban") is not None and not isinstance(cfg["think_eos_ban"], bool):
