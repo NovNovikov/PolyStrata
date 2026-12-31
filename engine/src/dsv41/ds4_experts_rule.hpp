@@ -365,6 +365,70 @@ struct DsparkCliState {
     }
 };
 
+// A landing slot and a permanent expert use the same GPU allocation.
+// Turning one landing into a permanent expert removes one complete host
+// copy, with no change to GPU bytes, the swap spare, or the prefill tail.
+struct RecentCopyLayer {
+    int experts = 0, permanent = 0, recent = 0, host_spare = 0;
+    uint64_t host_slot_bytes = 0;
+};
+// Charge exactly one swap spare when a layer has any CPU experts.
+inline bool add_host_expert_copy_bytes(uint64_t& total, uint64_t cold, bool spare, uint64_t slot_bytes) {
+    if (cold == 0) return true;
+    if (spare && cold == UINT64_MAX) return false;
+    const uint64_t n=cold+uint64_t(spare);
+    if (slot_bytes && n>(UINT64_MAX-total)/slot_bytes) return false;
+    total+=n*slot_bytes;
+    return true;
+}
+struct RecentCopyPlan {
+    std::vector<int> retained;
+    uint64_t before = 0, after = 0;
+    size_t reclaimed = 0;
+    bool fits = false;
+};
+inline bool require_full_recent_copy(bool gguf, int mmap_experts, bool explicit_copy_budget, bool ram_tier) {
+    return gguf && mmap_experts == 0 && !explicit_copy_budget && !ram_tier;
+}
+inline RecentCopyPlan plan_recent_for_full_copy(const std::vector<RecentCopyLayer>& layers, uint64_t budget,
+                                                 bool enabled, bool explicit_recent) {
+    RecentCopyPlan p;
+    p.retained.reserve(layers.size());
+    for (const auto& l : layers) {
+        const uint64_t host = static_cast<uint64_t>(std::max(0, l.experts - l.permanent));
+        if (!add_host_expert_copy_bytes(p.before,host,l.host_spare>0,l.host_slot_bytes)) {
+            p.before = p.after = UINT64_MAX;
+            return p;
+        }
+        p.retained.push_back(std::max(0, l.recent));
+    }
+    p.after = p.before;
+    if (enabled && !explicit_recent) {
+        while (p.after > budget) {
+            size_t best = layers.size();
+            uint64_t saving = 0;
+            for (size_t i = 0; i < layers.size(); ++i) {
+                const auto& l = layers[i];
+                if (p.retained[i] <= 0 || !l.host_slot_bytes) continue;
+                const int already = l.recent-p.retained[i];
+                const int cold = l.experts-l.permanent-already;
+                if (cold <= 0) continue;
+                // A helper GPU can leave fewer cold experts than
+                // landing slots. Once the last cold expert moves, the
+                // layer no longer needs a host copy-spare at all.
+                const uint64_t bytes = l.host_slot_bytes * (cold==1 && l.host_spare>0 ? 2 : 1);
+                if (bytes > saving || (bytes == saving && p.retained[i] > p.retained[best])) {
+                    best=i;saving=bytes;
+                }
+            }
+            if (best==layers.size()) break;
+            --p.retained[best];++p.reclaimed;p.after-=saving;
+        }
+    }
+    p.fits = p.after <= budget;
+    return p;
+}
+
 // Host + cgroup memory budget snapshot used for automatic RAM-store sizing and #11375 diagnostics.
 struct RamBudgetInfo {
     uint64_t host_avail = ~uint64_t{0};
@@ -453,6 +517,15 @@ inline int tune_lane_probe_tokens(bool dspark_active, int max_drafts, int ent_ca
 // fat_rows=64 (+9-13% 16K-64K prefill, 0 decode regression, +74 MiB VRAM; #11284); keep <20 GiB at 0.
 inline int sm86_fat_rows_default(uint64_t total_vram_bytes) {
     return total_vram_bytes >= (20ull << 30) ? 64 : 0;
+}
+
+// #11365: Lightweight CPU-vs-PCIe pre-probe decision before allocating streaming staging VRAM or
+// shrinking hot VRAM expert slots for recent landing slots when DS4_STREAM=1 is opted in.
+// Returns true when even a single PCIe H2D blob transfer takes longer than reading all `k_exp`
+// picks from host RAM (with 1.15x safety margin so borderline hosts proceed to full lane_setup()).
+inline bool stream_preprobe_loses(double pcie_h2d_ms, double cpu_ram_read_ms, int k_exp) noexcept {
+    if (pcie_h2d_ms <= 0.0 || cpu_ram_read_ms <= 0.0 || k_exp <= 0) return false;
+    return pcie_h2d_ms > (double) k_exp * cpu_ram_read_ms * 1.15;
 }
 
 }  // namespace strata::ds4

@@ -25,6 +25,7 @@ namespace {
 std::atomic<std::uint64_t> g_sam128k_queries{0};
 std::atomic<std::uint64_t> g_sam128k_hits{0};
 std::atomic<std::uint64_t> g_cost_learner_rounds{0};
+std::atomic<std::uint64_t> g_dfly_t_cal_updates{0};
 
 constexpr int32_t kHy4ThinkOpenId = 120029;   // <think:opensource>
 constexpr int32_t kHy4ThinkCloseId = 120030;  // </think:opensource>
@@ -220,9 +221,16 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         return DflyFinish::error;
     }
     rt.trusted = true;
-    if (N + req.max_new > cache.max_tokens) {
+    if (N >= cache.max_tokens) {
         err = "dfly: prompt + max_new exceeds the " + std::to_string(cache.max_tokens) + " reserved positions";
         return DflyFinish::error;
+    }
+    int eff_max_new = req.max_new;
+    if (N + eff_max_new > cache.max_tokens) {
+        const int clamped = cache.max_tokens - N;
+        std::fprintf(stderr, "HY4_FLASH_DFLY clamped max_new %d -> %d to fit %d reserved positions (prompt=%d)\n",
+                     eff_max_new, clamped, cache.max_tokens, N);
+        eff_max_new = clamped;
     }
     const int64_t vocab = g.vocab_size;
     const auto is_stop = [&](int32_t t) {
@@ -275,15 +283,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         }
         req.on_system_checkpoint(sys_end);
     }
-    // P10: Absorb a tiny tail (<= 256 tokens beyond a >= 4096 superchunk) into the superchunk
-    // instead of triggering a whole second 41-layer weight streaming pass!
-    const int tail_merge_pad = (req.picture == nullptr && chunk >= 4096) ? 256 : 0;
-    while (N - done > chunk + tail_merge_pad ||
-           (req.prompt_chunk_end && req.prompt_chunk_end(done,N)<N)) {
-        const int natural=std::min(N,done+chunk);
+    // P10: use the same natural tile as plain serve, then cut only at a
+    // requested missing checkpoint. In particular a mark in the <=256 token
+    // tail must not force a redundant sweep first at the ordinary chunk end.
+    while (done < N) {
+        const int natural=prefill_natural_end(done,N,chunk,req.picture!=nullptr);
         const int next=req.prompt_chunk_end?req.prompt_chunk_end(done,natural):natural;
-        const int take=next-done;
-        if(take<=0||next>=N){break;}
+        if(next<=done||next>natural)return fail("dfly: invalid prefill checkpoint boundary");
+        if(next>=N)break;
 
         if (req.should_stop && req.should_stop()) return DflyFinish::cancel;   // the cache holds [0, done)
         const std::vector<int32_t> part(prompt.begin() + done, prompt.begin() + next);
@@ -335,7 +342,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     if (req.on_prefill_done) req.on_prefill_done(N);
     st.prefill_ms = ms_since(t_pf);
     const float* first_row = row_of(tail_one_row ? 0 : rest.size() - 1);
-    if(req.on_prompt_tail) {
+    if(req.on_prompt_tail && (!req.prompt_tail_needs_validation || req.prompt_tail_needs_validation())) {
         // Semantic disk publication must not bless a failed/nonfinite prefill.
         std::vector<float> checked_row;
         const float* row=first_row;
@@ -347,8 +354,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         }
         if(!row||!std::all_of(row,row+vocab,[](float x){return std::isfinite(x);}))
             return DflyFinish::nonfinite;
-        req.on_prompt_tail(N);
     }
+    if(req.on_prompt_tail)req.on_prompt_tail(N);
 
     // ---- the drafter, once the target is warm: the expert tier has been sized from the VRAM that was free.
     // C8: If drafter load/bind/offload-window fails, log a clear warning and continue in plain decode
@@ -388,12 +395,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     // the drafter is bound: device logits are only valid until the next device work on the target.
     const int64_t first = pick(first_row, history);
     if (first < 0) { err = "dfly: the prompt's logits are not all finite"; return DflyFinish::nonfinite; }
+    if(req.on_validated_prompt)req.on_validated_prompt(N);
+    if(req.should_stop&&req.should_stop())return DflyFinish::cancel;
     int32_t xa = (int32_t) first;
     history.push_back(xa);
     produced.push_back(xa);
     if (req.emit && !req.emit(xa, first_row)) return DflyFinish::cancel;
     if (is_stop(xa)) return DflyFinish::stop;
-    if ((int) produced.size() >= req.max_new) return DflyFinish::length;
+    if ((int) produced.size() >= eff_max_new) return DflyFinish::length;
     if (have_dfly && !rt.drafter.bound()) {
         std::string berr;
         if (!rt.drafter.bind(dense, cache, berr)) {
@@ -431,6 +440,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         else if (tok == kHy4ThinkCloseId) in_think = false;
     }
     gate.set_thinking(in_think);
+    const float sampled_temp = req.sampler.greedy() ? 0.0f : (req.sampler.temperature <= 0.0f ? 1.0f : req.sampler.temperature);
+    gate.set_sampling_temp(sampled_temp);
     uint64_t local_suffix_bypass_rounds = 0;
     const int capture_blocks_n = (int) rt.win.sel_blocks.size();
     struct V3StatsFlush {
@@ -484,20 +495,28 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
     int pause_left = 0;
     int pause_len = 16;
     int suffix_bypass_cooldown = 0;
+    double ema_suffix_acc = 0.75;
     bool need_dfly_resync = false;
 
-    // C6: Match-length cost pricer for suffix proposals (prevents unpriced short matches hurting prose,
-    // while preserving full C11 wide_verify burst speed on long verbatim matches mlen >= 10!).
+    // C6 + E9: Match-length + empirical acceptance cost pricer for suffix proposals (prevents unpriced
+    // short/noisy collisions hurting prose or --kv-resident overflow, while preserving full E9 W=24..32
+    // wide_verify burst speed on genuine long verbatim copy matches mlen >= 16 or high acceptance!).
     const auto price_suffix_k = [&](int mlen, int raw_k, int base_kv, SuffixSource src) -> int {
         if (raw_k <= 0) return 0;
         const bool structured = (src == SuffixSource::Numeric || src == SuffixSource::LineCodeShadow ||
                                  src == SuffixSource::JsonShadow || src == SuffixSource::DiffShadow);
-        // On full-resident cards, C11 wide_verify processes extra matched suffix tokens at ~0.5 ms/tok,
-        // so high-confidence long verbatim matches (mlen >= 10) should keep full raw_k unclipped!
-        if (!offload_verify && (mlen >= 10 || (structured && mlen >= 8))) return raw_k;
+        const bool kv_overflow = cache.resident_streaming && (a + base_kv + raw_k) > cache.resident_cells;
+        // On full-resident cards (outside --kv-resident overflow), E9 wide_verify processes matched suffix
+        // tokens at ~0.4 ms/tok, so genuine long copy matches (mlen >= 16, or mlen >= 10 with >=55% accept)
+        // keep full raw_k unclipped!
+        if (!offload_verify && !kv_overflow &&
+            (mlen >= 16 || ((mlen >= 10 || (structured && mlen >= 8)) && ema_suffix_acc >= 0.55))) {
+            return raw_k;
+        }
         const double p_s = structured
             ? std::clamp(0.78 + 0.025 * static_cast<double>(mlen), 0.80, 0.985)
             : std::clamp(0.45 + 0.045 * static_cast<double>(mlen), 0.45, 0.985);
+        const double eff_p = kv_overflow ? std::min(p_s, std::max(0.20, ema_suffix_acc)) : p_s;
         const auto est_cost = [&](int k_tot) -> double {
             if (k_tot <= kDflyPolicySlots) return std::max(0.05, rt.verify_costs.estimate(gcfg.costs, k_tot));
             const double c8 = std::max(0.05, rt.verify_costs.estimate(gcfg.costs, kDflyPolicySlots));
@@ -511,8 +530,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         int best_j = 0;
         double tau = base_tau;
         double surv = 1.0;
-        for (int j = 1; j <= raw_k; ++j) {
-            surv *= p_s;
+        const int cap_j = kv_overflow ? std::min(raw_k, std::max(0, DflyDrafter::kMaxK - base_kv)) : raw_k;
+        for (int j = 1; j <= cap_j; ++j) {
+            surv *= eff_p;
             tau += surv;
             const double rate = tau / est_cost(base_kv + j);
             if (rate > best_rate * 1.02) {
@@ -526,18 +546,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         const char* e = std::getenv("STRATA_HY4_FLASH_WIDE_VERIFY_W32");
         return e == nullptr || std::atoi(e) != 0;
     }() && dense_experts_complete(dense);
-    const int copy_max = [&] (int req_max) {
-        const char* e = std::getenv("STRATA_HY4_FLASH_COPY_WINDOW_MAX");
-        const int base_max = (c11_wide_default && req_max == 16) ? (own::kWideMaxTokens - 1) : req_max;
-        const int v = e ? std::atoi(e) : base_max;
-        return std::clamp(v, 1, SuffixSamDrafter::kMaxDraftTokens);
-    }(req.suffix_copy_max);
+    const int copy_max = resolve_suffix_copy_max(req, c11_wide_default,
+        std::getenv("STRATA_HY4_FLASH_COPY_WINDOW_MAX"));
     for (;;) {
         if (req.should_stop && req.should_stop()) { st.decode_ms = ms_since(t_dec); return DflyFinish::cancel; }
         if (cache.len != a || (int) history.size() != a + 1 || (have_dfly && !need_dfly_resync && ctx.source_pos != a - 1))
             return fail("dfly: internal state out of step at " + std::to_string(a));
         const auto t_round = std::chrono::steady_clock::now();
-        const int remaining = req.max_new - (int) produced.size();
+        const int remaining = eff_max_new - (int) produced.size();
         const int eff_max = (offload_verify && req.window == DflyWindow::fixed) ? std::min(hw_k_cap, backoff_cap) : hw_k_cap;
         int cap = std::min(eff_max, remaining - 1);
         // C3: Trigger one quick 2-step plain AR timing probe on ANY card (including full-resident!)
@@ -576,12 +592,14 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         // target verify so the next non-matching round stays warm with 0 resync cost.
         if (suffix_bypass_cooldown > 0) --suffix_bypass_cooldown;
         if (have_dfly && use_suffix && k > 0 && !need_dfly_resync && suffix_bypass_cooldown == 0 &&
-            kseq.ks.empty() && kvseq.ks.empty() && remaining > 1) {
+            kseq.ks.empty() && kvseq.ks.empty() && remaining > 1 &&
+            !(cache.resident_streaming && (a + DflyDrafter::kMaxK + 1) > cache.resident_cells)) {
             int max_bypass = std::min(remaining - 1, std::max(DflyDrafter::kMaxK, copy_max));
             if (ssd_active) max_bypass = std::min(max_bypass, 2);
             SamProposal sp{};
             if (rt.suffix.propose_sam(max_bypass, sp) && sp.n_branches > 0 && sp.branches[0].cont_len > 0) {
-                const bool high_conf = (sp.match_len >= 10 && sp.branches[0].step_prob[0] >= 0.90f);
+                const bool high_conf = (sp.match_len >= 16 || (sp.match_len >= 10 && ema_suffix_acc >= 0.55)) &&
+                                       sp.branches[0].step_prob[0] >= 0.90f;
                 if (high_conf) {
                     int legal = std::min(max_bypass, (int) sp.branches[0].cont_len);
                     if (offload_verify && sp.match_len < 16)
@@ -692,7 +710,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             return e == nullptr || std::atoi(e) != 0;
         }();
         int max_chunk_drafts = DflyDrafter::kMaxK; // 7 drafts + 1 anchor = 8 rows per GPU verify graph
-        if (c11_wide_on && total_drafts > DflyDrafter::kMaxK && dense_experts_complete(dense)) {
+        const bool kv_res_overflow = cache.resident_streaming && (a + total_drafts + 1) > cache.resident_cells;
+        if (c11_wide_on && !kv_res_overflow && total_drafts > DflyDrafter::kMaxK && dense_experts_complete(dense)) {
             const int kv_headroom = std::max(0, cache.max_tokens - a);
             const own::WideWindowDecision wd = own::choose_wide_verify_window(
                 suffix_k >= 10 ? suffix_k : total_drafts,
@@ -754,7 +773,9 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             co.dfly = want_capture ? &rt.win : nullptr;
             co.speculative = (offload_verify && (w > 1 || want_capture)) || (!want_capture && w > 1);
             co.decode_equivalent = (offload_verify && (w > 1 || want_capture)) || is_wide_chunk;
-            co.exact_columns = (w > 1) || want_capture;
+            // Always keep exact_columns=true inside dfly_generate (including w==1 fallback steps) so
+            // mw.verify_exact stays uniform Rule-E Q8_1 even if STRATA_HY4_FLASH_SM120_V3_XL=1 is set manually.
+            co.exact_columns = true;
             co.wide_verify = is_wide_chunk;
             if (want_capture) rt.win.mode = DflyCapture::Mode::verify_window;
             dlg = nullptr;
@@ -792,7 +813,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                     ++m;
                     if (match) { ++cr; ++r; }
                     if (is_stop(y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
-                    if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
+                    if ((int) produced.size() + m >= eff_max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
                     if (!match) { all_matched = false; break; }
                 }
                 if (is_wide_chunk && cr > 0) own::wide_verify_w32_record_accepted((std::uint64_t) cr);
@@ -824,7 +845,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                             ++m;
                             if (match) { ++cr; ++r; }
                             if (is_stop(y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
-                            if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
+                            if ((int) produced.size() + m >= eff_max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
                             if (!match) { all_matched = false; break; }
                         }
                         if (!finished && hv.nonfinite) {
@@ -855,7 +876,7 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                     ++m;
                     if (match) { ++cr; ++r; }
                     if (is_stop((int32_t) y)) { fin = DflyFinish::stop; finished = true; all_matched = false; break; }
-                    if ((int) produced.size() + m >= req.max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
+                    if ((int) produced.size() + m >= eff_max_new) { fin = DflyFinish::length; finished = true; all_matched = false; break; }
                     if (!match) { all_matched = false; break; }
                 }
                 if (is_wide_chunk && cr > 0) own::wide_verify_w32_record_accepted((std::uint64_t) cr);
@@ -902,6 +923,8 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
             if (suffix_k > 0) {
                 st.suffix_proposed += suffix_k;
                 st.suffix_accepted += suffix_r;
+                const double inst_sacc = static_cast<double>(suffix_r) / static_cast<double>(suffix_k);
+                ema_suffix_acc = 0.70 * ema_suffix_acc + 0.30 * inst_sacc;
                 rt.suffix.observe(suffix_k, suffix_r, suffix_bypass ? bypass_src : SuffixSource::None);
                 if (suffix_bypass && suffix_r == 0) suffix_bypass_cooldown = 2;
             }
@@ -962,7 +985,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
         if (have_dfly && req.window == DflyWindow::confidence && dfly_k > 0 && !fell_back &&
             kseq.ks.empty() && kvseq.ks.empty() && suffix_k == 0) {
             gate.set_thinking(in_think);
+            gate.set_sampling_temp(sampled_temp);
+            const long prev_samp = gate.sampled_updates();
             gate.observe(conf, kv, m, dfly_r, round_ms - propose_ms, round_ms);
+            if (gate.sampled_updates() > prev_samp) {
+                g_dfly_t_cal_updates.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         // T2.3: Advance `<think:opensource>` / `</think:opensource>` state across committed output tokens.
         for (int32_t tok : out) {
@@ -1060,6 +1088,7 @@ DflyV2Telemetry dfly_v2_telemetry() noexcept {
     t.sam128k_queries = g_sam128k_queries.load(std::memory_order_relaxed);
     t.sam128k_hits = g_sam128k_hits.load(std::memory_order_relaxed);
     t.cost_learner_rounds = g_cost_learner_rounds.load(std::memory_order_relaxed);
+    t.t_cal_updates = g_dfly_t_cal_updates.load(std::memory_order_relaxed);
     return t;
 }
 

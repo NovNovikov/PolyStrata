@@ -676,23 +676,12 @@ class Hy4Serve(unittest.TestCase):
         image_msgs=[*msgs[:-1],{"role":"user","content":[{"type":"text","text":"Describe"},photo]}]
         self.assertIsNone(call(image_msgs)[0])
 
-    def test_dfly_deferred_promotion_opt_in_and_old_worker_rejection(self):
+    def test_dfly_deferred_promotion_cannot_silently_run_on_upstream_worker(self):
         for exe in ("strata", "strata-hy4"):
-            directory = self.start_native(exe=exe, defer_promotion=True)
-            log = (directory / "engine.log").read_text(encoding="utf-8", errors="replace")
-            started = [line for line in log.splitlines() if "engine started" in line][-1]
-            self.assertIn("--draft dfly --draft-model draft.gguf --draft-max 3 --dfly-defer-expert-promotion", started)
-            status, data = self.get("/metrics")
-            self.assertEqual(status, 200, data)
-            self.assertEqual(json.loads(data)["engine"]["hy4_dfly_deferred_promotion"], 1)
-        self.stop()
-        config = self.dir / "test-hy4-native.json"
-        result = subprocess.run([sys.executable, str(SERVER), "--engine", "strata", "--config", str(config),
-                                 "--port", str(self.port)],
-                                cwd=self.dir, env=clean_env({"HY4_MOCK_CAPS":"native=old"}), capture_output=True,
-                                text=True, timeout=30)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("did not enable deferred DFly expert promotion", result.stdout + result.stderr)
+            with self.subTest(exe=exe):
+                with self.assertRaisesRegex(AssertionError, "experimental cache flags are retired"):
+                    self.start_native(exe=exe, defer_promotion=True)
+                self.stop()
 
     def test_control_vector_startup_profile_and_rejected_request_toggle(self):
         old = self.cfg_path.read_text(encoding="utf-8")

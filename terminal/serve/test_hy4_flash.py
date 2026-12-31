@@ -16,7 +16,7 @@ except ImportError:  # the minimal serving runtime check runs unittest with the 
 
 from serve import frontend, hytk
 from serve.hy4_flash_pictures import Hy4FlashPictures
-from serve.server import ByteTokenizer, MockEngine, Service, arch_from_tokenizer, engine_args
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, arch_from_tokenizer, engine_args
 from tools.strata_tokenizer import Tokenizer
 
 FIXTURE = Path(__file__).parent / "fixtures" / "hy4_flash" / "chat_template.jinja"
@@ -387,6 +387,22 @@ def test_hy4_flash_does_not_run_qwen_argument_rewriters():
         # Plan-2 G1: multi-slot hy4-flash configs are accepted (no stale single-slot ValueError)
         # and still bypass Qwen argument rewriters.
         assert engine_args({**cfg, "parallel": 2})[:2] == cfg["args"]
+
+
+@pytest.mark.parametrize("draft", [
+    ["--draft", "dfly", "--draft-model", "dfly.gguf", "--draft-window", "confidence"],
+    ["--draft", "dfly+suffix", "--draft-model", "dfly.gguf", "--draft-max", "3"],
+    ["--mtp", "--draft-tokens", "3"],
+])
+def test_hy4_flash_cautious_restart_disables_drafting(service, draft):
+    model = ["--native", "hy4.gguf", "--context", "131072", "--vision-mode", "cpu"]
+    cache = ["--session-cache-dir", "cache", "--conversation-cache-mib", "2816"]
+    service.engine = StrataEngine("strata-hy4", model + draft + cache, lazy=True)
+    service._apply_cautious_fallback(1)
+    assert service.engine.spawn[1] == model + draft + cache
+    for deaths in (2, 3):
+        service._apply_cautious_fallback(deaths)
+        assert service.engine.spawn[1] == model + cache + ["--draft", "off"]
 
 
 def png(size, color):

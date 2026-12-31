@@ -14,9 +14,14 @@ namespace strata::glimmer::checkpoint { class Store; }
 namespace strata::hy4_flash {
 
 enum class VisionMode : int {
-    Auto = 0,   // GPU only when live free VRAM covers the encoder; otherwise CPU
+    Auto = 0,   // GPU when live or borrowable VRAM covers the encoder; otherwise CPU
     Cpu  = 1,   // Always run SigLIP2 vision encoder on CPU (0 VRAM for weights & ViT)
     Gpu  = 2,   // Always run SigLIP2 vision encoder on GPU
+};
+
+struct VisionLendHooks {
+    std::function<bool(size_t)> borrow;
+    std::function<void()> restore;
 };
 
 const char* vision_mode_name(VisionMode m);
@@ -85,7 +90,7 @@ struct VisionPrompt {
 };
 
 bool probe_vision(const std::string& shard, std::string& error);
-std::unique_ptr<VisionPrompt> encode_pictures(const std::string&,const std::string&,const std::vector<int32_t>&,std::string&,VisionMode=VisionMode::Auto, std::size_t headroom=0, const VisionPoll& poll={}, bool retain=true, const std::string& context={}, const std::string& disk_dir={},uint64_t disk_bytes=0,strata::glimmer::checkpoint::Store* borrowed=nullptr);
+std::unique_ptr<VisionPrompt> encode_pictures(const std::string&,const std::string&,const std::vector<int32_t>&,std::string&,VisionMode=VisionMode::Auto, std::size_t headroom=0, const VisionPoll& poll={}, bool retain=true, const std::string& context={}, const std::string& disk_dir={},uint64_t disk_bytes=0,strata::glimmer::checkpoint::Store* borrowed=nullptr,const VisionLendHooks& lend={});
 
 class VisionCache {
 public:
@@ -95,7 +100,7 @@ public:
     std::unique_ptr<VisionPrompt> prepare(const std::string& shard,const std::string& file,
         const std::vector<int32_t>& ids,const std::string& context,std::string& error,VisionMode,
         std::size_t headroom,const std::string& disk_dir,uint64_t disk_bytes,size_t disk_count,
-        strata::glimmer::checkpoint::Store* borrowed,const VisionPoll&,bool retain);
+        strata::glimmer::checkpoint::Store* borrowed,const VisionPoll&,bool retain,const VisionLendHooks& lend={});
 private:
     struct Impl;std::unique_ptr<Impl> impl_;
 };

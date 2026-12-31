@@ -1,5 +1,6 @@
 // tests/hy4flash_gguf/dfly_policy_test.cpp - the confidence-gated Dfly window, host only (no device, no model).
 #include "strata/hy4flash_gguf/dfly_policy.hpp"
+#include "strata/hy4flash_gguf/dfly_loop.hpp"
 #include "strata/hy4flash_gguf/suffix_drafter.hpp"
 
 #include <cmath>
@@ -22,6 +23,43 @@ void check(bool ok, const char* what) {
 int main() {
     using namespace strata::hy4_flash;
 
+    // Stock and semantic serve use an independent default DflyRequest copy
+    // window. Check a real long SAM match, including the suffix-only variant,
+    // a reconstructed request after a checkpoint, and explicit override bounds.
+    {
+        std::vector<int32_t> block;
+        for (int i = 0; i < 80; ++i) block.push_back(9000 + i);
+        auto long_match = [&](int cap) {
+            SuffixSamDrafter sam;
+            sam.append(block.data(), block.size());
+            sam.append(block.data(), 20);
+            int32_t result[SuffixSamDrafter::kMaxDraftTokens]{};
+            const int n = sam.propose(cap, result);
+            check(n == cap, "long exact suffix fills independently selected copy cap");
+            for (int i = 0; i < n; ++i)
+                check(result[i] == block[20+i], "exact copied continuation token");
+        };
+        for (bool neural : {false,true}) for (int k : {3,7}) {
+            DflyRequest stock;
+            stock.k_max = k; stock.enable_suffix = true;
+            if (neural) stock.draft_path = "draft.gguf";
+            DflyRequest resumed;
+            resumed.k_max = k; resumed.enable_suffix = true; resumed.draft_path = stock.draft_path;
+            for (const DflyRequest* req : {&stock,&resumed}) {
+                check(resolve_suffix_copy_max(*req,true,nullptr)==31,"resident auto-wide copy independent of neural k");
+                check(resolve_suffix_copy_max(*req,false,nullptr)==16,"nonresident or wide disabled keeps stock copy default");
+                check(resolve_suffix_copy_max(*req,true,"16")==16,"explicit 16 is not automatic W32");
+                check(resolve_suffix_copy_max(*req,true,"12")==12,"explicit smaller copy span");
+                check(resolve_suffix_copy_max(*req,true,"0")==1,"explicit copy lower bound");
+                check(resolve_suffix_copy_max(*req,true,"100")==32,"explicit copy upper bound");
+                long_match(resolve_suffix_copy_max(*req,true,nullptr));
+                long_match(resolve_suffix_copy_max(*req,true,"12"));
+            }
+        }
+        DflyRequest custom;
+        custom.suffix_copy_max = 5;
+        check(resolve_suffix_copy_max(custom,true,nullptr)==5,"non-default programmatic copy limit preserved");
+    }
     // --draft-window's names.
     {
         DflyWindow w = DflyWindow::fixed;

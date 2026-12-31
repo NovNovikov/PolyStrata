@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -18,6 +19,30 @@ namespace strata::ds4 {
 
 // the restore points a conversation keeps besides its three, at most (MAYA_DS4_RESTORE_POINTS is clamped to it)
 constexpr int kMarksMax = 16;
+
+// Semantic historical DSpark and publication need the strict last window;
+// a read-only request with no loaded drafter has exactly the stock state.
+inline bool semantic_read_only_tail(bool semantic,bool has_marks,bool has_drafter) {
+    return semantic && !has_marks && !has_drafter;
+}
+
+template<class Model>
+bool feed_prompt_tail(Model& m,const int* ids,int n,bool last_window,
+                      size_t& took,std::string& err) {
+    if(!last_window) {
+        const bool ok=m.feed_mark(ids,n,1,1,err);
+        if(ok)took=size_t(m.fed());
+        return ok;
+    }
+    bool ok=n<2||m.feed(ids,n-1,0,err);
+    if(ok&&n>=2&&size_t(m.fed())<size_t(n-1))took=size_t(m.fed());
+    else {
+        if(ok)m.checkpoint(1);
+        ok=ok&&m.feed(ids+n-1,1,1,err);
+    }
+    return ok;
+}
+
 
 // the latest of the points `at` (positions; -1: none) at or before `limit` - where the state's tokens still agree with
 // the new prompt - and at or before the state's own position `pos`; the first of equal ones; -1: none

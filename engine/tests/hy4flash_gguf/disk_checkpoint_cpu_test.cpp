@@ -52,6 +52,22 @@ bool indexer_cache_rewind(IndexerCache& c,int n) {
     c.valid_pos=n;c.n_pool=n/c.kpool;c.carry=n%c.kpool;
     const int pair[]={c.carry,c.n_pool};std::memcpy(c.counters,pair,sizeof(pair));return true;
 }
+// Model the CUDA rebuild as a reproducible fingerprint of authoritative FP32 rows.
+bool indexer_rebuild_derived(IndexerCache& c,int pos,void*) {
+    if(pos==0 || (!c.cert132_enabled && !c.legacy_hmma_enabled))return true;
+    if(pos<0||pos%c.kpool||pos/c.kpool>c.max_pool)return false;
+    for(size_t layer=0;layer<c.pooled.size();++layer) {
+        const auto* exact=static_cast<const float*>(c.pooled[layer]);
+        if(c.cert132_enabled) {
+            if(c.pooled.size()!=c.pooled_132.size())return false;
+            auto* cert=static_cast<float*>(c.pooled_132[layer]);
+            for(int p=0;p<pos/c.kpool;++p)cert[p]=exact[p*c.key_dim];
+        }
+        if(c.legacy_hmma_enabled && c.legacy_env[layer].pool_l2)
+            for(int p=0;p<pos/c.kpool;++p)c.legacy_env[layer].pool_l2[p]=exact[p*c.key_dim];
+    }
+    return true;
+}
 bool kv_cache_ensure_mapped(KvCache&,int,std::string&){return true;}
 bool kv_cache_reset(KvCache& c,void*) {
     c.len=0;c.rb_base=-1;c.rb_count=0;
@@ -64,8 +80,13 @@ KvCache& Mtp::kv_cache(){throw std::runtime_error("unexpected MTP in CPU oracle"
 IndexerCache& Mtp::indexer_cache(){throw std::runtime_error("unexpected MTP in CPU oracle");}
 void Mtp::forget_speculation(){throw std::runtime_error("unexpected MTP in CPU oracle");}
 bool kv_cache_swa_truncate(KvCache& c,int n,void*) {
-    for(int b=0;b<c.n_blocks;++b)if(c.block_is_ring(b))
-        for(int i=0;i<c.capacity_of(b);++i) if(c.ring_kv_pos[b][i]>=n)c.ring_kv_pos[b][i]=KvCache::kInvalidPos;
+    for(int b=0;b<c.n_blocks;++b) {
+        if(c.block_is_ring(b)) {
+            for(int i=0;i<c.capacity_of(b);++i) if(c.ring_kv_pos[b][i]>=n)c.ring_kv_pos[b][i]=KvCache::kInvalidPos;
+        } else if(c.resident_streaming && b<int(c.res_l1_pos.size()) && c.res_l1_pos[b]) {
+            for(int i=0;i<c.res_l1_cells;++i) if(c.res_l1_pos[b][i]>=n)c.res_l1_pos[b][i]=KvCache::kInvalidPos;
+        }
+    }
     return true;
 }
 DflyResetResult dfly_abort_reset(DenseResidency&,KvCache& k,std::string&) {
@@ -217,7 +238,7 @@ void semantic_pass(OnePassOracle& o,DiskCheckpoints& disk,const std::vector<int3
     disk.begin_prompt();
     for(int done=begin;done<limit;) {
         PrefillCheckpointCapture c;
-        const int natural=std::min(limit,done+16384);
+        const int natural=prefill_natural_end(done,limit,16384,false);
         const int end=disk.plan_prefill(o.s,ids,done,natural,marks,c,d);
         require(done<end&&end<=natural,"valid split boundary");
         o.pass(done,end,c);
@@ -225,6 +246,110 @@ void semantic_pass(OnePassOracle& o,DiskCheckpoints& disk,const std::vector<int3
         disk.save_prefill(o.s,ids,end,marks,c,poll,d);
         done=end;
     }
+}
+// Use the real planner around stock P10 natural-width decisions. Test
+// required and existing semantic marks both before the natural end and in
+// the absorbed tail, with a restart after saving the previously missing mark.
+void tail_merge_case(const std::filesystem::path& root,const std::string& model) {
+    constexpr int n=16500, chunk=16384;
+    require(prefill_natural_end(0,n,chunk,false)==n,"P10 116-token tail merged");
+    require(prefill_natural_end(0,16640,chunk,false)==16640,"P10 inclusive 256-token tail");
+    require(prefill_natural_end(0,16641,chunk,false)==chunk,"P10 >256 splits");
+    require(prefill_natural_end(0,4100,4096,false)==4100,"P10 threshold");
+    require(prefill_natural_end(0,2100,2048,false)==2048,"P10 below threshold splits");
+    require(prefill_natural_end(0,513,512,true)==512,"vision strict cap");
+    require(prefill_natural_end(0,4200,4096,true)==4096,"vision never pads");
+    require(prefill_natural_end(128,n+128,chunk,false)==n+128,"resume near tail");
+    std::vector<int32_t> ids(n);
+    for(int i=0;i<n;++i)ids[i]=i+123;
+    for(bool dfly:{false,true}) {
+        OnePassOracle o(root/(dfly?"dfly":"plain"),model,dfly);
+        {
+            DiskCheckpoints disk(o.s);
+            require(disk.enabled(),"P10 semantic disk ready");
+            PrefillCheckpointCapture empty_capture;
+            require(!disk.needs_tail_publication(empty_capture),"text read-only/no-write does not need final logits D2H");
+            o.initial(0);
+            PrefillCheckpointCapture c;
+            const int natural=prefill_natural_end(0,n,chunk,false);
+            require(disk.plan_prefill(o.s,ids,0,natural,{},c)==n,"no required marks: one sweep");
+            const std::vector<int> marks{16488,16380};
+            require(disk.plan_prefill(o.s,ids,0,natural,marks,c)==16380,"required mark before chunk end divides exactly");
+            require(disk.plan_prefill(o.s,ids,0,natural,{16488},c)==16488,"required mark in merged tail divides exactly once");
+            const int next=prefill_natural_end(16380,n,chunk,false);
+            require(disk.plan_prefill(o.s,ids,16380,next,marks,c)==16488,"second mark inside tail stays exact");
+            semantic_pass(o,disk,ids,0,n,marks,[]{return true;});
+            require(disk.plan_prefill(o.s,ids,0,natural,marks,c)==n,"existing marks do not disable P10");
+        }
+        DiskCheckpoints restart(o.s);
+        o.cold();
+        require(restart.restore(o.s,ids,0,[]{return true;})==16488,"P10 exact tail checkpoint restart");
+        o.check(16488);
+    }
+    std::puts("Hy4 P10 stock/semantic no-drafter and DFly natural tail, existing/required marks and restart oracle passed");
+}
+void light_ring_case(const std::filesystem::path& root,const std::string& model) {
+    using K=SemanticConversationCache::RingKind;
+    OnePassOracle o(root,model,false);
+    std::vector<int32_t> live(1128);for(int i=0;i<1128;++i)live[i]=100+i;
+    auto prompt=live;prompt.resize(1000);
+    // Exact prompt-end ring snapshot recovers the stock swipe after generation
+    // has overwritten all 128 physical ring rows needed at prompt end.
+    SemanticConversationCache ram(0,0);
+    o.initial(300);
+    require(ram.checkpoint_rings(o.s,300,live,{},K::system),"capture system light rings");
+    o.initial(1000);
+    require(ram.checkpoint_rings(o.s,1000,prompt,{},K::prompt),"capture prompt light rings without RAM parking");
+    o.initial(1128);
+    require(ram.checkpoint_rings(o.s,1128,live,{},K::turn_end),"capture turn-end light rings");
+    CacheDiagnostics diag;
+    require(ram.resume(o.s,nullptr,live,prompt,true,{},{},&diag)==996,"long answer swipe restores light prompt ring to last-token replay");
+    require(o.kv.len==996&&o.idx.valid_pos==996&&diag.live_best==0&&std::string(diag.source)=="live","exact light donor updates cursor and diagnostics");
+    for(int b=0;b<o.kv.n_blocks;++b)if(o.kv.block_is_ring(b))
+        for(int p=485;p<996;++p)require(o.tags[b][p%o.kCap]==p,"light donor restores every physically required predecessor");
+    SemanticConversationCache turns(0,0);
+    o.initial(1000);
+    require(turns.checkpoint_rings(o.s,1000,prompt,{},K::turn_end),"retain previous turn-end rings");
+    o.initial(1128);
+    require(turns.resume(o.s,nullptr,live,prompt,true)==996,"prior turn-end ring restores after later overwrite");
+    // A second swipe after another response must use the same donor.
+    o.initial(1128);
+    require(ram.resume(o.s,nullptr,live,prompt,true)==996,"repeated long answer swipe");
+    o.initial(1128);
+    auto edited=prompt;edited[302]=9999;
+    require(ram.resume(o.s,nullptr,live,edited,true)==300,"edited user after system uses exact system rings");
+    // Switching the live sparse ancestor must reject the old prompt ring.
+    auto other=live;other[10]=99999;o.initial(1128);
+    require(ram.resume(o.s,nullptr,other,prompt,true)==0,"ring-only donor cannot restore into different sparse ancestor");
+    // Same placeholder/geometry but different image identity must clip or
+    // reject a snapshot; an identical image permits exact replay.
+    ImageSpan image{400,440,{}};image.digest[0]=1;
+    ImageSpan changed=image;changed.digest[31]=2;
+    SemanticConversationCache vision(0,0);
+    o.initial(1000);
+    require(vision.checkpoint_rings(o.s,1000,prompt,{image},K::prompt),"capture exact image prompt ring");
+    o.initial(1128);
+    require(vision.resume(o.s,nullptr,live,prompt,true,{image},{image})==996,"same SHA image permits ring reuse");
+    o.initial(1128);
+    require(vision.resume(o.s,nullptr,live,prompt,true,{changed},{image})==0,"changed live SHA cannot reuse ring-only sparse ancestor");
+    o.initial(1128);
+    require(vision.resume(o.s,nullptr,live,prompt,true,{image},{changed})==0,"changed requested image cannot graft old ring");
+    o.initial(420);
+    require(!vision.checkpoint_rings(o.s,420,prompt,{image},K::prompt),"partial image snapshot refused");
+    // Missing physical tag in any block invalidates the snapshot; after clear
+    // it must not be used, e.g. after a nonfinite/cancelled request.
+    ram.clear();o.initial(1000);o.tags[1][985%o.kCap]=KvCache::kInvalidPos;
+    require(!ram.checkpoint_rings(o.s,1000,prompt,{},K::prompt),"corrupt ring coverage cannot be saved");
+    o.initial(1128);
+    require(ram.resume(o.s,nullptr,live,prompt,true)==0,"no rejected ring donor after overwrite");
+    // Long sparse prefix stays in place. Only bounded SWA rings are moved.
+    std::vector<int32_t> longlive(180145);for(int i=0;i<int(longlive.size());++i)longlive[i]=i+100;
+    auto longprompt=longlive;longprompt.resize(180017);
+    o.initial(180017);
+    require(ram.checkpoint_rings(o.s,180017,longprompt,{},K::prompt),"capture long prompt ring");
+    o.initial(180145);
+    require(ram.resume(o.s,nullptr,longlive,longprompt,true)==180016,"long-context aligned ring reuse");
+    std::puts("Hy4 semantic prompt/system/turn light SWA exact ancestry, swipe, images, corruption, long context, zero RAM quota PASS");
 }
 void one_pass_case(const std::filesystem::path& root, const std::string& model, bool dfly,
                    int prior, int n, const std::vector<int>& marks, int expect_legacy_heavy) {
@@ -662,7 +787,9 @@ int main() try {
     kv.kv_cmpr={global.data(),ring.data()};kv.k_pe={rotary.data(),ring_rot.data()};kv.ring_kv_pos={nullptr,pos.data()};
     IndexerCache idx;idx.key_dim=2;idx.kpool=4;idx.max_pool=16;idx.n_layers=1;
     std::array<float,32> pools{};std::array<int,2> counters{};
-    idx.pooled={pools.data()};idx.counters=counters.data();fake_idx=&idx;
+    std::array<float,16> rebuilt{};
+    idx.pooled={pools.data()};idx.pooled_132={rebuilt.data()};idx.cert132_enabled=true;
+    idx.counters=counters.data();fake_idx=&idx;
     Geometry g;g.idx_key_dim=2;g.idx_kpool=4;
     DenseResidency dense; ForwardOptions fo;fo.cache=&kv;fo.dense=&dense;
     const std::string empty;
@@ -781,6 +908,7 @@ int main() try {
                 restart.restore_line().find(s.checkpoint_identity)==std::string::npos &&
                 restart.restore_line().find(s.checkpoint_dir)==std::string::npos,"numeric-only diagnostic output");
         require(kv.len==24 && idx.valid_pos==24 && counters[1]==6,"committed positions");
+        for(int i=0;i<6;++i)require(rebuilt[i]==pools[2*i],"derived certified indexer refreshed after disk read");
         for(int i=0;i<24;i++)require(global[i*2]==i+0.25f && rotary[i]==i+0.75f,"exact global");
         for(int i=16;i<24;i++)require(pos[i%8]==i && ring[(i%8)*2]==i+2.f,"exact wrapped ring");
         for(int i=0;i<12;i++)require(pools[i]==i+123.f,"exact pooled");
@@ -905,7 +1033,44 @@ int main() try {
         auto request=original;request.push_back(1);
         require(stock.resume(ls,nullptr,original,request,true,{b},{a})==0,"stock rejects A rings mixed with B sparse state despite same truncated hash");
     }
-    std::puts("Hy4 stock live/RAM parking repeated edit physical SWA and mixed-image ring oracle passed");
+    reset_live();{
+        // Stock Tier-2 A -> B -> edit A: B has the same absolute key positions, but
+        // different KV values and legacy summaries. Neither may survive restoring A.
+        std::vector<float> legacy_bounds(limit/4,-7.0f);
+        std::vector<float> host_lat(2*limit,31.0f),host_pe(limit,43.0f);
+        std::array<int32_t,4> old_l1={8,9,10,11};
+        livekv.resident_streaming=true;
+        livekv.res_l1_cells=4;livekv.res_l1_pos={old_l1.data(),nullptr,nullptr};
+        livekv.host_kv_cmpr={host_lat.data(),nullptr,nullptr};livekv.host_k_pe={host_pe.data(),nullptr,nullptr};
+        li.legacy_hmma_enabled=true;li.legacy_env.resize(1);li.legacy_env[0].pool_l2=legacy_bounds.data();
+        // Keep cert132 off: these are specifically the legacy derived bounds on SM70/75.
+        for(int p=0;p<250;++p)idx_rows[2*p]=float(p+79);
+        ConversationCache stock(2,2);
+        require(stock.resume(ls,nullptr,original,{999999,999998},true)==0,"park donor A with resident host KV");
+        std::fill(idx_rows.begin(),idx_rows.end(),-7.0f);
+        std::fill(host_lat.begin(),host_lat.end(),-8.0f);
+        std::fill(host_pe.begin(),host_pe.end(),-9.0f);
+        li.valid_pos=0;
+        require(stock.resume(ls,nullptr,{},next,true)==988,"restore exact donor A from Tier-2 into B's device");
+        require(host_lat[400]==31.0f && host_pe[200]==43.0f,"load exact resident host backing, not a CUDA alias");
+        require(legacy_bounds[245]==324.0f,"legacy envelope rebuilt from exact restored keys");
+        for(int tag:old_l1)require(tag==KvCache::kInvalidPos,"donor swap discards prior branch's cached L1 tags");
+        li.legacy_hmma_enabled=false;li.legacy_env.clear();
+        livekv.resident_streaming=false;livekv.res_l1_cells=0;livekv.res_l1_pos.clear();
+        livekv.host_kv_cmpr.clear();livekv.host_k_pe.clear();
+    }
+    reset_live();{
+        // E12 has only a compact resident host ring, not a linear archive of all sparse rows.
+        // Tier 2/3 must not take it, while an in-place continuation remains reusable.
+        livekv.ssd_spill=true;
+        ConversationCache stock(2,2);
+        require(stock.resume(ls,nullptr,original,next,true)==988,"SSD spill keeps valid live SWA reuse");
+        require(stock.resume(ls,nullptr,original,{999999,999998},true)==0,"SSD spill never parks compact sparse rows");
+        li.valid_pos=0;
+        require(stock.resume(ls,nullptr,{},next,true)==0,"no incomplete SSD-spill donor exists");
+        livekv.ssd_spill=false;
+    }
+    std::puts("Hy4 stock live/RAM parking repeated edit physical SWA, mixed-image and SSD spill ring oracle passed");
     std::puts("Hy4 production RAM adapter: repeated edits/live/parked/holes/per-block tags/checked stream completion passed");
     std::puts("Hy4 production disk adapter: append/edit/truncate/restart/ring/indexer/lock/identity/cancel/corruption/live carry/file replacement passed");
     one_pass_case(root/"one-pass-13k",model,false,0,13013,{13012,12984,11932,8332},3);
@@ -913,6 +1078,8 @@ int main() try {
     one_pass_case(root/"one-pass-76k",model,true,0,75901,{75900,75824,61616},0);
     one_pass_case(root/"one-pass-180k",model,false,160000,180017,{180016,180000,176384,174008,160532},0);
     one_pass_case(root/"one-pass-262k",model,true,180000,262129,{262128,260128,247296,220532,180012},0);
+    tail_merge_case(root/"tail-merge",model);
+    light_ring_case(root/"light-rings",model);
     cancelled_text_transaction(root/"text-transaction-cancel",model);
     cancelled_capture(root/"one-pass-cancel",model);
     vision_case(root/"vision-wide",model,96);

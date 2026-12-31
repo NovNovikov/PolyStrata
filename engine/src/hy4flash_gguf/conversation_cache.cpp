@@ -52,6 +52,7 @@ struct Region {
     void* resident_mirror = nullptr; ///< non-null when --kv-resident hot VRAM window mirrors sparse rows
     size_t row_bytes = 0;
     size_t bytes_per_group = 0;
+    void* host_backing = nullptr;  // pinned RAM for resident KV and exact host indexer keys
 };
 
 struct RingRegion {
@@ -98,6 +99,9 @@ int ring_min_for(const ServeState& s,const SwaCoverage& coverage,int depth) {
 bool planar_no_park(const ServeState& s) {
     return s.cache->sm120_planar_q8||(s.mtp&&s.mtp->kv_cache().sm120_planar_q8);
 }
+bool full_parking_unavailable(const ServeState& s) {
+    return planar_no_park(s) || s.cache->ssd_spill || (s.mtp && s.mtp->kv_cache().ssd_spill);
+}
 bool swa_can_reuse(const ServeState& s,int ring_min_pos,int stored_len,int target_len) {
     if((!s.cache->has_rings()&&(!s.mtp||!s.mtp->kv_cache().has_rings()))||target_len<=0)return true;
     return target_len<=stored_len&&ring_min_pos<=std::max(0,target_len-std::max(0,ring_window(s)-1));
@@ -138,21 +142,28 @@ void append_regions(std::vector<Region>& out, std::vector<RingRegion>& rings, Kv
                 ? kv.res_kv_cmpr[size_t(b)] : nullptr;
             void* res_pe = (kv.resident_streaming && size_t(b) < kv.res_k_pe.size())
                 ? kv.res_k_pe[size_t(b)] : nullptr;
-            out.push_back({kv.kv_cmpr[size_t(b)], res_lat, lat_rb, size_t(group) * lat_rb});
-            out.push_back({kv.k_pe[size_t(b)], res_pe, pe_rb, size_t(group) * pe_rb});
+            const auto i=size_t(b);
+            out.push_back({kv.kv_cmpr[i], res_lat, lat_rb, size_t(group) * lat_rb,
+                kv.resident_streaming && i<kv.host_kv_cmpr.size() ? kv.host_kv_cmpr[i] : nullptr});
+            out.push_back({kv.k_pe[i], res_pe, pe_rb, size_t(group) * pe_rb,
+                kv.resident_streaming && i<kv.host_k_pe.size() ? kv.host_k_pe[i] : nullptr});
         }
     }
     if (idx) {
         if (group != idx->kpool) throw std::logic_error("incompatible hy4-flash indexer pool size");
-        for (void* p : idx->pooled) out.push_back({p, nullptr, 0, size_t(idx->key_dim) * sizeof(float)});
+        for (size_t i=0;i<idx->pooled.size();++i)
+            out.push_back({idx->pooled[i], nullptr, 0, size_t(idx->key_dim) * sizeof(float),
+                idx->cert132_host_exact && i<idx->pooled_host.size() ? idx->pooled_host[i] : nullptr});
     }
 }
 
-void set_position(KvCache& kv, IndexerCache* idx, int position) {
+void set_position(KvCache& kv, IndexerCache* idx, int position, bool restored_pools = false) {
     kv.len = position;
     kv.rb_base = -1;
     kv.rb_count = 0;
     if (!idx) return;
+    if (restored_pools && !indexer_rebuild_derived(*idx, position, nullptr))
+        throw std::runtime_error("parked session derived indexer rebuild failed");
     idx->valid_pos = position;
     idx->n_pool = position / idx->kpool;
     idx->carry = 0;
@@ -250,7 +261,8 @@ void capture_device_payload(const ServeState& s, const std::vector<Region>& regi
         auto* dst = out.rows.data();
         for (const auto& region : regions) {
             const size_t n = groups * region.bytes_per_group;
-            checked(cudaMemcpy(dst, region.device, n, cudaMemcpyDeviceToHost));
+            if (region.host_backing) std::memcpy(dst,region.host_backing,n);
+            else checked(cudaMemcpy(dst, region.device, n, cudaMemcpyDeviceToHost));
             dst += n;
         }
     }
@@ -298,14 +310,20 @@ bool restore_device_payload(const ServeState& s, const SessionPayload& payload,
         }
     }
 
-    const int res_cells = s.cache->resident_streaming ? std::min(best, s.cache->resident_cells) : 0;
+    const int res_cells = s.cache->resident_streaming ? std::min(best, s.cache->res_l0_cells) : 0;
     try {
+        // A Tier-2/3 donor can replace any prefix. Its positional tags must
+        // never hit the prior conversation's sparse L1 or DFly gather slabs.
+        if (!kv_cache_swa_truncate(*s.cache,0,nullptr) ||
+            (s.mtp && !kv_cache_swa_truncate(s.mtp->kv_cache(),0,nullptr))) return false;
+        checked(cudaStreamSynchronize(nullptr));
         if (!payload.rows.empty()) {
             const auto* src = payload.rows.data();
             for (const auto& region : regions) {
                 const size_t restore_bytes = size_t(best / group) * region.bytes_per_group;
                 if (restore_bytes > 0) {
-                    checked(cudaMemcpy(region.device, src, restore_bytes, cudaMemcpyHostToDevice));
+                    if (region.host_backing) std::memcpy(region.host_backing,src,restore_bytes);
+                    else checked(cudaMemcpy(region.device, src, restore_bytes, cudaMemcpyHostToDevice));
                     if (region.resident_mirror != nullptr && res_cells > 0 && region.row_bytes > 0) {
                         const size_t res_bytes = std::min(restore_bytes, size_t(res_cells) * region.row_bytes);
                         checked(cudaMemcpy(region.resident_mirror, src, res_bytes, cudaMemcpyHostToDevice));
@@ -330,9 +348,10 @@ bool restore_device_payload(const ServeState& s, const SessionPayload& payload,
         }
         if (s.fo && s.fo->dense && !payload.heat.empty())
             forward_import_heat(*s.fo->dense, payload.heat);
-        set_position(*s.cache, target_idx, best);
+        s.cache->ring_valid_lo=std::max(0,payload.ring_min_pos);
+        set_position(*s.cache, target_idx, best, true);
         if (s.mtp) {
-            set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), best);
+            set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), best, true);
             s.mtp->forget_speculation();
         }
     } catch (const std::exception& e) {
@@ -555,6 +574,11 @@ bool ConversationCache::checkpoint_system_rings(const ServeState& s, int pos, co
     return capture_ring_checkpoint(s, pos, ids, images, rope_delta, system_ckpt_);
 }
 
+bool ConversationCache::checkpoint_turn_end_rings(const ServeState& s, int pos, const std::vector<int32_t>& ids,
+                                                  const std::vector<ImageSpanHash>& images, int32_t rope_delta) {
+    return capture_ring_checkpoint(s, pos, ids, images, rope_delta, turn_end_ckpt_);
+}
+
 bool ConversationCache::has_system_checkpoint_for(const std::vector<int32_t>& ids, int pos) const {
     if (!system_ckpt_.valid() || pos <= 0 || system_ckpt_.pos != pos || static_cast<int>(ids.size()) < pos)
         return false;
@@ -586,8 +610,8 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     const uint32_t kvfmt = static_cast<uint32_t>(kv_format(*s.cache));
     const RingCheckpoint* chosen_ckpt = nullptr;
     int ckpt_best = best;
-    if (has_rings && available > 0&&!planar_no_park(s)) {
-        const RingCheckpoint* cands[2] = {&prompt_ckpt_, &system_ckpt_};
+    if (has_rings && available > 0 && !planar_no_park(s)) {
+        const RingCheckpoint* cands[3] = {&turn_end_ckpt_, &prompt_ckpt_, &system_ckpt_};
         for (const RingCheckpoint* ck : cands) {
             if (!ck->valid() || ck->pos > available) continue;
             if (ck->model_key != mkey || ck->geometry_key != gkey || ck->kv_format != kvfmt) continue;
@@ -623,13 +647,15 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
             }
             if (target < ck.pos && (!kv_cache_swa_truncate(*s.cache,target,nullptr) ||
                 (s.mtp&&!kv_cache_swa_truncate(s.mtp->kv_cache(),target,nullptr)) || cudaStreamSynchronize(nullptr)!=cudaSuccess))return false;
+            s.cache->ring_valid_lo = std::max(0, ck.ring_min_pos);
             set_position(*s.cache, target_idx, target);
             if (s.mtp) {
                 set_position(s.mtp->kv_cache(), &s.mtp->indexer_cache(), target);
                 s.mtp->forget_speculation();
             }
             std::fprintf(stderr, "HY4_FLASH_SWA_CKPT_RESTORE kind=%s pos=%d->%d ring_mib=%.2f\n",
-                         (&ck == &prompt_ckpt_) ? "prompt" : "system", ck.pos, target,
+                         (&ck == &turn_end_ckpt_) ? "turn_end" : ((&ck == &prompt_ckpt_) ? "prompt" : "system"),
+                         ck.pos, target,
                          static_cast<double>(ring_bytes) / (1024.0 * 1024.0));
             return true;
         } catch (const std::exception& e) {
@@ -655,7 +681,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
     };
 
     const bool tier_is_enabled = [&] {
-        if(planar_no_park(s))return false;
+        if(full_parking_unavailable(s))return false;
         std::lock_guard<std::mutex> tlk(tier_mu_);
         return tier_.enabled();
     }();
@@ -831,7 +857,7 @@ int ConversationCache::resume(const ServeState& s, float* hidden, const std::vec
 bool ConversationCache::park_live_to_disk(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
                                           const std::vector<ImageSpanHash>& live_images,
                                           int32_t live_rope_delta) {
-    if (!disk_enabled() || !s.cache || !s.g || planar_no_park(s) || live.empty()) return false;
+    if (!disk_enabled() || !s.cache || !s.g || full_parking_unavailable(s) || live.empty()) return false;
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     auto aligned = [&](int n) { return std::max(0, (n / group) * group); };
     const int available = std::min(int(live.size()), s.cache->len);
@@ -877,7 +903,7 @@ bool ConversationCache::schedule_background_disk_save(const ServeState& s, float
                                                       const std::vector<int32_t>& live,
                                                       const std::vector<ImageSpanHash>& live_images,
                                                       int32_t live_rope_delta) {
-    if (!bg_thread_.joinable() || !disk_enabled() || !s.cache || !s.g || planar_no_park(s) || live.empty()) return false;
+    if (!bg_thread_.joinable() || !disk_enabled() || !s.cache || !s.g || full_parking_unavailable(s) || live.empty()) return false;
     const int group = std::max(1, s.g->idx_key_dim > 0 ? s.g->idx_kpool : 1);
     auto aligned = [&](int n) { return std::max(0, (n / group) * group); };
     const int available = std::min(int(live.size()), s.cache->len);

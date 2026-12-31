@@ -368,7 +368,7 @@ VisionCache::~VisionCache()=default;
 std::unique_ptr<VisionPrompt> VisionCache::prepare(const std::string& shard,const std::string& path,
     const std::vector<int32_t>& ids,const std::string& context,std::string& error,VisionMode mode,
     size_t headroom,const std::string& disk_dir,uint64_t disk_bytes,size_t disk_count,
-    cp::Store* borrowed,const VisionPoll& poll,bool retain) {
+    cp::Store* borrowed,const VisionPoll& poll,bool retain,const VisionLendHooks& lend) {
     try {
         std::ifstream in(std::filesystem::u8path(path),std::ios::binary);
         auto images=picture_bundle::pictures(in,ids,poll);
@@ -379,7 +379,22 @@ std::unique_ptr<VisionPrompt> VisionCache::prepare(const std::string& shard,cons
         for(const auto& p:images)required=std::max(required,gpu_need(p));
         std::size_t free=0,all=0;
         const bool room=own::mem_info(&free,&all)==cudaSuccess&&free>=headroom&&free-headroom>=required;
-        VisionMode resolved=mode==VisionMode::Auto?(room?VisionMode::Gpu:VisionMode::Cpu):mode;
+        const bool can_lend=bool(lend.borrow)&&bool(lend.restore);
+        struct VisionLoan {
+            const VisionLendHooks& hooks;
+            bool active=false;
+            void release() {
+                if (!active) return;
+                active=false;
+                hooks.restore();
+            }
+            ~VisionLoan() noexcept {
+                if (active) {
+                    try { release(); } catch (...) { std::terminate(); }
+                }
+            }
+        } loan{lend};
+        VisionMode resolved=mode==VisionMode::Auto?(room||can_lend?VisionMode::Gpu:VisionMode::Cpu):mode;
         std::unique_ptr<Weights> gpu_weights;
         std::unique_ptr<Encoder> gpu;
         std::unique_ptr<CpuVisionEncoder> cpu;
@@ -394,6 +409,8 @@ std::unique_ptr<VisionPrompt> VisionCache::prepare(const std::string& shard,cons
             if(resolved==VisionMode::Gpu) {
                 try {
                     if(!gpu_weights) {
+                        if (!room && can_lend && required <= SIZE_MAX-headroom)
+                            loan.active=lend.borrow(size_t(required)+headroom-std::min(free,size_t(required)+headroom));
                         gpu_weights=std::make_unique<Weights>(shard,true);
                         gpu.reset(new Encoder{*gpu_weights,{}});
                     }
@@ -404,7 +421,7 @@ std::unique_ptr<VisionPrompt> VisionCache::prepare(const std::string& shard,cons
                     ++encoded_gpu;return true;
                 } catch(const VisionAllocationError&) {
                     if(mode!=VisionMode::Auto)throw;
-                    gpu.reset();gpu_weights.reset();cudaGetLastError();
+                    gpu.reset();gpu_weights.reset();loan.release();cudaGetLastError();
                     // A fatal device error must not be hidden as CPU fallback.
                     check(own::device_sync());
                     resolved=VisionMode::Cpu;
@@ -425,7 +442,7 @@ std::unique_ptr<VisionPrompt> VisionCache::prepare(const std::string& shard,cons
         // them with a real P/L/S/F snapshot. A cancelled/uncommitted image
         // scan must not evict an existing P's dependencies.
         // Projector state is never kept beside model/DFly prefill buffers.
-        gpu.reset();gpu_weights.reset();cpu.reset();
+        gpu.reset();gpu_weights.reset();loan.release();cpu.reset();
         if(poll&&!poll()){error="cancelled";return nullptr;}
         int n=int(ids.size());
         auto layout=picture_bundle::layout(n,images,prepared);
@@ -445,12 +462,12 @@ std::unique_ptr<VisionPrompt> VisionCache::prepare(const std::string& shard,cons
     } catch(const std::exception& e){error=e.what();return nullptr;}
 }
 std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard,const std::string& file,
-        const std::vector<int32_t>& ids,std::string& error,VisionMode mode,std::size_t headroom,const VisionPoll& poll,bool retain,const std::string& context,const std::string& disk_dir,uint64_t disk_bytes,cp::Store* borrowed) {
+        const std::vector<int32_t>& ids,std::string& error,VisionMode mode,std::size_t headroom,const VisionPoll& poll,bool retain,const std::string& context,const std::string& disk_dir,uint64_t disk_bytes,cp::Store* borrowed,const VisionLendHooks& lend) {
     static thread_local VisionCache cache;
     std::unique_ptr<VisionCache> isolated;
     if(!retain)isolated=std::make_unique<VisionCache>();
     auto& chosen=isolated?*isolated:cache;
-    auto p=chosen.prepare(shard,file,ids,context.empty()?shard:context,error,mode,headroom,disk_dir,disk_bytes,disk_bytes?1:0,borrowed,poll,retain);
+    auto p=chosen.prepare(shard,file,ids,context.empty()?shard:context,error,mode,headroom,disk_dir,disk_bytes,disk_bytes?1:0,borrowed,poll,retain,lend);
     if(p)for(const auto& image:p->spans){
         uint64_t hash=0;std::memcpy(&hash,image.digest.data(),sizeof(hash));
         p->image_hashes.push_back({image.begin,image.end-image.begin,hash,image.digest});

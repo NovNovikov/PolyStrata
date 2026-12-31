@@ -25,6 +25,12 @@ public:
                const std::vector<int32_t>& prompt, bool keep_turn,
                const ImageSpans& live_images={},const ImageSpans& prompt_images={},
                CacheDiagnostics* diagnostics=nullptr);
+    enum class RingKind { system, prompt, turn_end };
+    // Small ring-only donors are independent of the full RAM cache quota.
+    // They never supply sparse KV/index rows, only those of identical live ancestry.
+    bool checkpoint_rings(const ServeState&, int pos, const std::vector<int32_t>&,
+                          const ImageSpans&, RingKind);
+    bool has_system_checkpoint_for(const std::vector<int32_t>&, int pos) const;
     void clear();
     size_t parked_count() const { return entries_.size(); }
     size_t used_bytes() const { return used_; }
@@ -39,6 +45,14 @@ private:
         std::vector<std::pair<int,int>> coverage; // exact positive prefix-depth intervals in captured SWA tags
         size_t bytes = 0;
     };
+    struct RingCheckpoint {
+        std::vector<int32_t> ids;
+        ImageSpans images;
+        std::vector<uint8_t> rings;
+        std::vector<std::pair<int,int>> coverage;
+        std::string identity;
+    };
+    RingCheckpoint system_rings_, prompt_rings_, turn_rings_;
     void event(const char* name, int tokens) const;
     std::list<Image> entries_;
     size_t budget_, slots_, used_ = 0, evictions_ = 0;
@@ -57,6 +71,7 @@ public:
     std::string projection_directory() const;
     void set_picture(const VisionPrompt*);
     void begin_prompt();
+    bool needs_tail_publication(const PrefillCheckpointCapture&) const;
     void abort_prompt(CacheDiagnostics* diagnostics=nullptr);
     void prepare_vision(const ServeState&,const std::vector<int32_t>&,
                         const std::vector<int>&,const std::function<bool()>&,CacheDiagnostics* diagnostics=nullptr);

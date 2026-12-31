@@ -1,4 +1,12 @@
-# Hy4.1 single-build performance experiment matrix
+# Hy4.1 single-build performance experiment matrix (historical)
+
+This matrix applies to PolyStrata's pre-upstream experimental Hy4 worker only.
+The upstream Strata 0.2.47 Hy4 worker does **not** implement these experiment
+switches or `--resident-experts-full-ram`. Do not reuse the archived launcher
+or feed the generated matrix to the current worker. Use the current launch
+profile and the release's native options for a new comparison. Old profiles,
+measurements and checkpoint files need not be deleted.
+
 
 All switches below are independent opt-ins (unset or `0` is the same-build
 control). The expert-bank admission source-index correctness fix is **always

@@ -6,6 +6,10 @@
 #include "strata/hy4flash_gguf/forward.hpp"
 #include "strata/hy4flash_gguf/sampler.hpp"
 #include "strata/hy4flash_gguf/suffix_sam.hpp"
+#include "strata/hy4flash_gguf/wide_verify_w32.hpp"
+
+#include <algorithm>
+#include <cstdlib>
 
 #include <cstdint>
 #include <functional>
@@ -83,7 +87,8 @@ struct DflyRequest {
     std::string draft_path;                                      ///< loaded and bound after the first prefill (empty = standalone suffix-only E2)
     /// Plan 2 E2-E4: enable zero-VRAM suffix lookup drafter (chained after DFly2.1 or standalone when draft_path is empty).
     bool enable_suffix = false;
-    /// Plan 2 E3: max copy verify span (up to 32 tokens, verified in <= 8-row GPU graph chunks).
+    /// Plan 2 E3/C11: independent copy span. The default 16 permits automatic W32
+    /// on eligible fully-resident targets; COPY_WINDOW_MAX explicitly overrides it.
     int suffix_copy_max = 16;
     /// Plan 2 E4: optional predicted output tokens (e.g. OpenAI `prediction` field) seeded into suffix drafter.
     const std::vector<int32_t>* prediction = nullptr;
@@ -111,7 +116,23 @@ struct DflyRequest {
     std::function<int(int,int)> prompt_chunk_end;
     PrefillCheckpointCapture* prompt_capture=nullptr;
     std::function<void(int)> on_prompt_tail;
+    /// Optional dynamic gate: only callbacks that may publish a disk
+    /// checkpoint require a separate prepublication full-row validation.
+    std::function<bool()> prompt_tail_needs_validation;
+    /// After the normal sampler has validated and picked the first row,
+    /// before the first output or any speculative target mutation.
+    std::function<void(int)> on_validated_prompt;
 };
+
+/// Preserve the same suffix-copy policy for stock and semantic requests. Neural k_max
+/// is intentionally not an input. An explicit environment override supersedes the
+/// auto-wide default, even when it is "16"; bounds remain those of the suffix drafter.
+inline int resolve_suffix_copy_max(const DflyRequest& req, bool auto_wide, const char* override_value) noexcept {
+    const int base = (auto_wide && req.suffix_copy_max == 16)
+        ? own::kWideMaxTokens - 1 : req.suffix_copy_max;
+    return std::clamp(override_value ? std::atoi(override_value) : base,
+                      1, SuffixSamDrafter::kMaxDraftTokens);
+}
 
 /// Reuse only a pool-aligned prefix shorter than the prompt. Replay the final prompt token to obtain its
 /// prediction.
@@ -119,11 +140,12 @@ DflyFinish dfly_generate(const std::string& gguf, const Geometry& g, const std::
                          const ForwardOptions& fo, DenseResidency& dense, KvCache& cache, DflyRuntime& rt,
                          const DflyRequest& req, std::vector<int32_t>& produced, DflyStats& st, std::string& err);
 
-/// Zero-env Stage W2 DFly telemetry counters (SuffixSamDrafter 128K + CostLearner).
+/// Zero-env Stage W2 DFly telemetry counters (SuffixSamDrafter 128K + CostLearner + T>0 survival).
 struct DflyV2Telemetry {
     std::uint64_t sam128k_queries = 0;
     std::uint64_t sam128k_hits = 0;
     std::uint64_t cost_learner_rounds = 0;
+    std::uint64_t t_cal_updates = 0;
 };
 DflyV2Telemetry dfly_v2_telemetry() noexcept;
 

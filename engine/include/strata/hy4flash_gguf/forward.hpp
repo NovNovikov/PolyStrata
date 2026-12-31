@@ -263,6 +263,18 @@ int prefill_compute_chunk();
 /// Maximum tokens accepted by one forward_prefill call.
 int prefill_chunk_max();
 
+/// Stock P10 outer scheduling: absorb the final <=256 text tokens into a
+/// superchunk >=4096. The actual compute tiles stay bounded in forward_prefill;
+/// vision uses the strict picture chunk cap. A semantic checkpoint planner may
+/// further shorten this candidate end, but must never increase it.
+constexpr int prefill_natural_end(int done, int total, int chunk, bool picture) noexcept {
+    const int remaining = total - done;
+    if (remaining <= chunk || (!picture && chunk >= 4096 && remaining - chunk <= 256))
+        return total;
+    return done + chunk;
+}
+
+
 // Borrow a device weight already owned by the target residency (embedding/head).
 const void* forward_weight(DenseResidency& dense, const std::string& name, int& type);
 struct IndexerCache* forward_indexer(DenseResidency& dense);

@@ -362,8 +362,23 @@ int serve_semantic_loop(const ServeState& s) {
         long drafts_offered = 0, drafts_accepted = 0, windows = 0;
         double draft_ms = 0, verify_ms = 0, catchup_ms = 0, device_loop_ms=0;
         PrefillCheckpointCapture capture;
+        const bool ring_keep=keep_turn&&reuse_prompt&&!no_reuse;
+        int system_pos=0;
+        if(ring_keep&&s.cache->has_rings()&&prompt_images.empty()&&reuse==0&&ids.size()>=280) {
+            for(size_t i=256;i+16<ids.size();++i)if(ids[i]==120001||ids[i]==120025) {
+                const int aligned=int((i+1)/size_t(group)*size_t(group));
+                if(aligned>=256&&aligned<int(ids.size())&&!conversations.has_system_checkpoint_for(ids,aligned))
+                    system_pos=aligned;
+                break;
+            }
+        }
         auto boundary = [&](int done,int end) {
+            if(system_pos>done&&system_pos<end)end=system_pos;
             return use_disk ? disk.plan_prefill(s,ids,done,end,priority,capture,&diag) : end;
+        };
+        auto save_prompt_rings=[&](int n) {
+            if(ring_keep&&!control())
+                (void)conversations.checkpoint_rings(s,n,ids,prompt_images,SemanticConversationCache::RingKind::prompt);
         };
         auto save_mark = [&](int n) {
             if(use_disk){
@@ -371,6 +386,8 @@ int serve_semantic_loop(const ServeState& s) {
                 disk.save_prefill(s,ids,n,priority,capture,poll,&diag);
             }
             capture.clear();
+            if(ring_keep&&n==system_pos&&!control())
+                (void)conversations.checkpoint_rings(s,n,ids,prompt_images,SemanticConversationCache::RingKind::system);
         };
         auto catchup = [&](const std::vector<int32_t>& input, int base) {
             if (!request_mtp) return;
@@ -441,7 +458,8 @@ int serve_semantic_loop(const ServeState& s) {
             req.draft_path = s.dfly_model?*s.dfly_model:std::string{};
             req.enable_suffix=suffix_enabled||!predictions.empty()||!s.dfly;
             req.prediction=predictions.empty()?nullptr:&predictions;
-            req.suffix_copy_max=std::max(1,req.k_max);
+            // Keep the stock copy-window default. The neural draft width is independent
+            // from suffix copying (including the resident W32 verifier).
             if(!vocab_table.ready() && !predictions.empty())(void)vocab_table.load_from_gguf(*s.gguf);
             if(vocab_table.ready()) {
                 req.vocab_digit0_id=vocab_table.digit0_id;req.suffix_codec=vocab_table.make_suffix_shadow_codec();req.has_suffix_codec=true;
@@ -467,10 +485,14 @@ int serve_semantic_loop(const ServeState& s) {
             req.should_stop = control;
             req.prompt_chunk_end=boundary;
             req.prompt_capture=nullptr; // exact boundary cuts preserve every upstream optimized prefill route
+            req.prompt_tail_needs_validation=[&] {
+                return use_disk&&disk.needs_tail_publication(capture);
+            };
             req.on_prompt_tail=[&](int n) {
                 save_mark(n);
                 diag.finish_prefill(ms_since(t_prompt),n==int(ids.size()));
             };
+            req.on_validated_prompt=save_prompt_rings;
             req.on_prompt_chunk = [&](int done, int total) {
                 save_mark(done);
                 const double elapsed_ms = ms_since(t_prompt);
@@ -526,7 +548,8 @@ int serve_semantic_loop(const ServeState& s) {
         // the prompt, in chunks, with only the tail producing logits
         std::size_t done = reuse;
         while (!failed && done < ids.size()) {
-            const auto end=std::size_t(boundary(int(done),int(std::min(ids.size(),done+std::size_t(request_chunk)))));
+            const int natural=prefill_natural_end(int(done),int(ids.size()),request_chunk,bool(picture));
+            const auto end=std::size_t(boundary(int(done),natural));
             if (end>=ids.size()) break;
             if (control()) { finish="cancel"; break; }
             const std::vector<std::int32_t> part(ids.begin() + (long) done,
@@ -606,7 +629,7 @@ int serve_semantic_loop(const ServeState& s) {
                 }
                 catchup(step,base);
                 if(produced==0) {
-                    if(use_disk){
+                    if(use_disk&&disk.needs_tail_publication(capture)){
                         std::vector<float> check;
                         const float* row=logits.data();
                         if(gpu_sampling){
@@ -661,7 +684,11 @@ int serve_semantic_loop(const ServeState& s) {
                 finish = "nonfinite";   // #879's reason: a window's logits held a NaN or an infinity
                 break;
             }
-            if(produced==0)diag.first_output_ms=ms_since(t_prompt);
+            if(produced==0){
+                save_prompt_rings(int(ids.size()));
+                if(control()){finish="cancel";break;}
+                diag.first_output_ms=ms_since(t_prompt);
+            }
             std::printf("T %d\n", (int) id);
             std::fflush(stdout);
             ++produced;
@@ -697,6 +724,7 @@ int serve_semantic_loop(const ServeState& s) {
             std::printf("ERR model or companion changed during request; restart worker\n");std::fflush(stdout);return 3;
         }
         const double total_ms = ms_since(t_prompt);
+        if(produced==0&&std::strcmp(finish,"nonfinite")==0)diag.prefill_complete=false;
         if(!diag.prefill_complete)diag.finish_prefill(total_ms,false);
         if(picture&&use_disk&&diag.projection_approved_marks>0&&std::strcmp(finish,"cancel")==0&&std::string_view(diag.vision_commit_status)=="not_attempted") {
             diag.vision_commit_status="cancelled_before_commit";diag.close_pending("cancelled_before_commit");
@@ -728,6 +756,8 @@ int serve_semantic_loop(const ServeState& s) {
             // A cancellation may have stopped inside an image. Keep the
             // original span as an identity bound; resume will cap before it.
             cached_images=prompt_images;
+            if(ring_keep&&std::strcmp(finish,"cancel")!=0&&!cached.empty())
+                (void)conversations.checkpoint_rings(s,int(cached.size()),cached,cached_images,SemanticConversationCache::RingKind::turn_end);
         } else {
             cached.clear();cached_images.clear();
         }

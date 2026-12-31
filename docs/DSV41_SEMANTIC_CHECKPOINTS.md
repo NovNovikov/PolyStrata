@@ -25,3 +25,25 @@ Current restrictions: Windows/Linux only, `--serve --parallel 1`. The legacy dis
 Host and HTTP synthetic tests exercise state container, semantic milestones, image identity, quotas, cancel and restarts. A physical CUDA test can use `POLY_DSV41_CHECKPOINT_NATIVE_ARGV` with the exact native executable/model and `POLY_DSV41_CHECKPOINT_NATIVE_IDS` with a legal text-token sequence; repeat with a DSpark model and without it. Real production inference, VRAM and speed remain hardware-dependent.
 
 The configured quota caps committed files. New partials and hard-linked transaction backups can temporarily retain old and new payloads, requiring additional free disk space. On an unsupported filesystem or a staging/IO failure, image-related publication is skipped or rolled back; the prior checkpoint remains available when the filesystem permits recovery. A process killed during a prepared image transaction rolls it back on the next launch. STOP before commit rolls back the transaction.
+
+
+### DeepSeek expert RAM and recent cache (Strata 0.2.47)
+
+For GGUF with explicit `--mmap-experts off`, the loader sizes the actual
+CPU expert copies, including host copy-spares, after placing primary and
+helper GPU experts and allocating the copy metadata. When that complement
+does not fit available RAM or system commit, it converts only enough automatic
+recent/PCIe landing slots to permanent GPU experts. It checks the budget
+again after freeing the temporary staging memory. It does not change allocated
+VRAM, move a peer expert, change the GPU swap spare or prefill borrow range,
+or force PCIe streaming off. The upstream fast host backup for borrowed
+prompt space is retained when the trimmed recent cache makes enough room.
+If that still cannot satisfy the full copy, an automatic backup may be
+released; an explicit `DS4_TAIL_RAM_BAK` choice is not overridden.
+
+If the host copy still cannot fit, startup names the shortage instead of
+quietly leaving part of the expert set on disk. An explicit `DS4_RECENT` is
+not modified; an incompatible explicit value fails with a message. The
+test overrides `DS4_COPY_GB` and `STRATA_DS4_RAM_TIER` continue to own their
+copy policy. Auto/on mmap modes and the DSpark layer placement rules are not
+changed.

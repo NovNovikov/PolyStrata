@@ -141,7 +141,7 @@ def pool_workers_env(cfg: dict, args: list[str] | None = None, exe: str | None =
     if pw_val is None:
         return {}
     backend = _effective_backend(cfg, exe)
-    is_gguf_cfg = cfg.get("arch") == "hy4-flash"
+    is_gguf_cfg = native_config(cfg)
     if backend == "hip":
         return {"HY4_CPU_THREADS": pw_val}
     if backend == "cuda" or (is_gguf_cfg and backend == ""):
@@ -170,7 +170,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     engram = resolve_engram_arg(cfg, args)
     if engram:
         args += ["--engram", engram]
-    is_gguf_cfg = cfg.get("arch") == "hy4-flash"
+    is_gguf_cfg = native_config(cfg)
     eff_exe = exe or cfg.get("exe")
     backend = _effective_backend(cfg, eff_exe)
     # #6497 / F11: Route `--pool-workers N` per backend so AMD HIP never crashes with `ERR unknown flag --threads`
@@ -211,7 +211,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
                     cfg.setdefault("env", {}).setdefault("HY4_CPU_THREADS", pw_val)
                 elif "--threads" not in args:
                     args += ["--threads", pw_val]
-    if is_gguf_cfg and backend in ("cuda", "metal"):
+    if is_gguf_cfg and backend in ("", "cuda", "metal"):
         # Direct GGUF CUDA/Metal strata-hy4 runs carry their own flags (--native, --engram, --pack, --context,
         # --expert-vram, --vision-shard, --draft-model, --hy4-peer-device, --session-cache-dir); honor --parallel,
         # explicit drafting=off (F13), and strip Flash-Next flags.

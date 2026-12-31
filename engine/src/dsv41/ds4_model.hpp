@@ -154,7 +154,7 @@ public:
                     const std::vector<std::pair<int64_t, bool>>& inner, std::string& err);
     bool marks_inside(int n, const std::vector<int64_t>& rel) const;
     /// The next token from the last feed's last logit row (greedy when temperature <= 0).
-    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter);
+    int sample(float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter, bool validate_logits=false);
     /// The request's repetition / frequency / presence penalties (llama.cpp's) for every pick after this - sample() and
     /// verify() alike: over the last `last_n` tokens the state has consumed (at most 4096; a verify window's row counts
     /// the drafts before it).  last_n 0 (or every penalty neutral): none, the picks exactly as without.

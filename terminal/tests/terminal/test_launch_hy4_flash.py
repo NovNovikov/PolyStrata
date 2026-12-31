@@ -677,8 +677,9 @@ def test_prefill_chunk_override_is_never_clobbered(mtp, free_mib, pool_gib, draf
     (24575 / 1024, None, 8.04),
     (24575 / 1024, "512", 9.04),
     (24575 / 1024, "2048", 5.54),
-    (32767 / 1024, None, 13.54),
-    (31.375, None, 12.92),
+    # #12199: 31-32 GiB cards use 1024-token prefill chunk (+2.50 GiB more expert pool, no rope_norm OOM); >= 47 GiB uses 2048.
+    (32767 / 1024, None, 16.04),
+    (31.375, None, 15.42),
     (32767 / 1024, "1024", 16.04),
     (48508 / 1024, None, 28.91),
     (48508 / 1024, "1024", 31.41),
@@ -735,7 +736,7 @@ def test_48g_4k_loan_budget_matches_runtime(tmp_path, extra, capable, exclusive,
     (12287, 1.48, 1.48),
     (16383, 5.48, 6.30),
     (24575, 8.04, 9.04),
-    (32767, 13.54, 17.04),
+    (32767, 16.04, 17.04),
     (48508, 28.91, 32.41),
 ])
 def test_4090_default_prefill_loans(tmp_path, free_mib, pool_off, pool_optin):
@@ -852,9 +853,10 @@ def _plan_for(gb, avail, **choices):
 
 @pytest.mark.parametrize("gb,avail,context,pool", [
     # 128K by default, 30x512 SWA ring fp16 KV (1.704 GiB at 128K instead of 5.91 GiB): +4.20 GiB more expert pool; 16 GB holds 128K!
-    (96, 95.4, 131072, 82.11),
+    # #12199: 96 GB PRO 6000 uses 2048-token chunk (79.61 GiB pool); 32 GB RTX 5090 uses 1024-token chunk (18.11 GiB pool).
+    (96, 95.4, 131072, 79.61),
     (48, 47.4, 131072, 31.61),
-    (32, 31.4, 131072, 15.61),
+    (32, 31.4, 131072, 18.11),
     (24, 23.4, 131072, 10.11),
     (16, 15.4, 131072, 3.11),
     # 12 GB cannot hold 128K + 2 GiB pool, drops to 8K with remaining pool
@@ -907,3 +909,33 @@ def test_plan_pool_fits_where_the_peak_was_measured(name, kv, context, expected_
     if "A40" in name or "A6000" in name:
         # 45.0 GiB card, SWA ring fp16 peak is ~0.63 GiB lower than full-KV 13.87 GiB: at least 0.3 GiB of slack
         assert s.expert_vram + 13.24 <= 45.0 - 0.3
+
+@pytest.mark.parametrize("arch", ["hy4-flash", "hy4flash", "hy_v4_flash", None])
+def test_native_gguf_historical_identity_uses_native_args_and_worker_env(arch):
+    from serve import hy4_kind, server
+    cfg = {
+        "backend": "cuda", "exe": "strata-hy4",
+        "args": ["--native", "model.gguf", "--pool-workers", "5"],
+        "hy4_engram": "local Engram.gguf",
+        "hy4_checkpoints": {"directory": "cache directory"},
+    }
+    if arch is not None:
+        cfg["arch"] = arch
+    actual = server.engine_args(cfg, announce=False)
+    assert "--session-reuse" not in actual
+    assert "--pool-workers" not in actual
+    assert actual[actual.index("--engram") + 1] == "local Engram.gguf"
+    assert actual[actual.index("--hy4-checkpoint-dir") + 1] == "cache directory"
+    assert hy4_kind.pool_workers_env(cfg) == {"STRATA_HY4_FLASH_CPU_WORKERS": "5"}
+
+
+def test_genuine_legacy_strata_retains_legacy_worker_env_and_protocol():
+    from serve import hy4_kind, server
+    cfg = {
+        "backend": "cuda", "exe": "strata-hy4", "arch": "hy4flash",
+        "args": ["--native", "original.strata", "--pool-workers", "5", "--draft", "off"],
+    }
+    assert not hy4_kind.native_config(cfg)
+    actual = server.engine_args(cfg, announce=False)
+    assert actual[actual.index("--session-reuse") + 1] == "1"
+    assert hy4_kind.pool_workers_env(cfg) == {"HY4_CPU_THREADS": "5"}

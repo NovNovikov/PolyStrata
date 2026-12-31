@@ -104,11 +104,38 @@ void append_regions(std::vector<Region>& out, std::vector<RingRegion>& rings, Kv
     }
 }
 
+// Validate the physical tag intervals from a private ring snapshot. This
+// is deliberately independent of the mutable device tags and handles holes
+// in any layer, rather than extrapolating from the oldest position.
+SwaCoverage ring_payload_coverage(const KvCache& kv,const std::vector<RingRegion>& regions,
+                                  const std::vector<uint8_t>& bytes,int limit) {
+    SwaCoverage coverage=limit>0?SwaCoverage{{1,limit}}:SwaCoverage{};
+    size_t off=0;
+    for(const auto& r:regions) {
+        if(off>bytes.size()||r.bytes>bytes.size()-off)return {};
+        if(r.is_pos) {
+            if(r.bytes%sizeof(int32_t))return {};
+            std::vector<int32_t> tags(r.bytes/sizeof(int32_t));
+            std::memcpy(tags.data(),bytes.data()+off,r.bytes);
+            coverage=swa_intersect(coverage,swa_tag_coverage(tags,kv.swa_window,limit));
+        }
+        off+=r.bytes;
+    }
+    if(off!=bytes.size())return {};
+    return coverage;
+}
+bool ring_checkpoint_supported(const ServeState& s) {
+    return s.cache && s.g && s.fo && s.fo->dense && !s.mtp &&
+           !s.cache->resident_streaming && !s.cache->sm120_planar_q8 &&
+           !s.fo->gpu_mode && s.cache->has_rings();
+}
 void set_position(KvCache& kv, IndexerCache* idx, int position) {
     checked(cudaStreamSynchronize(nullptr));
     kv.rb_base = -1;
     kv.rb_count = 0;
     if (!idx) {kv.len=position;return;}
+    if (!indexer_rebuild_derived(*idx, position, nullptr))
+        throw std::runtime_error("checkpoint derived indexer rebuild failed");
     idx->valid_pos = position;
     idx->n_pool = position / idx->kpool;
     idx->carry = 0;
@@ -131,7 +158,59 @@ void SemanticConversationCache::event(const char* name, int tokens) const {
 
 void SemanticConversationCache::clear() {
     entries_.clear();
+    system_rings_={};prompt_rings_={};turn_rings_={};
     used_ = 0;
+}
+
+bool SemanticConversationCache::checkpoint_rings(const ServeState& s,int pos,
+        const std::vector<int32_t>& ids,const ImageSpans& images,RingKind kind) {
+    if(!ring_checkpoint_supported(s)||pos<=0||pos>s.cache->len||pos>int(ids.size())||
+       image_boundary(pos,images)!=pos)return false;
+    auto* idx=forward_indexer(*s.fo->dense);
+    if(idx&&idx->valid_pos<pos)return false;
+    RingCheckpoint& out=kind==RingKind::system?system_rings_:kind==RingKind::prompt?prompt_rings_:turn_rings_;
+    const int group=std::max(1,s.g->idx_key_dim>0?s.g->idx_kpool:1);
+    try {
+        std::vector<Region> rows;std::vector<RingRegion> regions;
+        append_regions(rows,regions,*s.cache,nullptr,group);
+        size_t bytes=0;
+        for(const auto& r:regions)bytes+=r.bytes;
+        const size_t need=bytes+size_t(pos)*sizeof(int32_t)+images.size()*sizeof(ImageSpan);
+        if(!bytes||!strata::core::conversation_memory_admit(strata::core::available_host_bytes(),need,0))return false;
+        RingCheckpoint next;
+        next.ids.assign(ids.begin(),ids.begin()+pos);
+        next.images=completed_images(images,pos);
+        next.identity=s.checkpoint_identity;
+        next.rings.resize(bytes);
+        checked(own::device_sync());
+        size_t off=0;
+        for(const auto& r:regions) {
+            checked(cudaMemcpy(next.rings.data()+off,r.device,r.bytes,cudaMemcpyDeviceToHost));
+            if(r.is_pos)for(size_t at=0;at<r.bytes;at+=sizeof(int32_t)) {
+                int32_t tag;
+                std::memcpy(&tag,next.rings.data()+off+at,sizeof(tag));
+                if(tag>=pos) {
+                    tag=KvCache::kInvalidPos;
+                    std::memcpy(next.rings.data()+off+at,&tag,sizeof(tag));
+                }
+            }
+            off+=r.bytes;
+        }
+        next.coverage=ring_payload_coverage(*s.cache,regions,next.rings,pos);
+        if(swa_best_depth(next.coverage,pos,1)!=pos)return false;
+        out=std::move(next);
+        return true;
+    } catch(const std::exception& e) {
+        // This is an optional read-only optimization. The live KV remains
+        // untouched; do not install a partially captured snapshot.
+        std::fprintf(stderr,"semantic SWA ring capture skipped: %s\n",e.what());
+        (void)cudaGetLastError();
+        return false;
+    }
+}
+bool SemanticConversationCache::has_system_checkpoint_for(const std::vector<int32_t>& ids,int pos) const {
+    return pos>0&&system_rings_.images.empty()&&int(system_rings_.ids.size())==pos&&
+           int(ids.size())>=pos&&std::equal(system_rings_.ids.begin(),system_rings_.ids.end(),ids.begin());
 }
 
 int SemanticConversationCache::resume(const ServeState& s, float* hidden, const std::vector<int32_t>& live,
@@ -155,6 +234,49 @@ int SemanticConversationCache::resume(const ServeState& s, float* hidden, const 
         live_coverage=swa_intersect(live_coverage,draft_coverage);
     }
     int best=image_safe_depth(live_coverage,std::min(common,last),group,prompt_images);
+    const int physical_live_best=best;
+    const RingCheckpoint* ring_donor=nullptr;
+    const char* ring_kind=nullptr;
+    std::vector<RingRegion> donor_regions;
+    if(ring_checkpoint_supported(s)&&available>0) {
+        std::vector<Region> unused;
+        append_regions(unused,donor_regions,*s.cache,nullptr,group);
+        const RingCheckpoint* candidates[]={&turn_rings_,&prompt_rings_,&system_rings_};
+        const char* kinds[]={"turn_end","prompt","system"};
+        for(int i=0;i<3;++i) {
+            const auto& ck=*candidates[i];
+            const int pos=int(ck.ids.size());
+            // The ring snapshot is not a full donor. Verify that every sparse
+            // row up to pos is still living on this exact branch and image.
+            if(pos<=best||pos>available||ck.identity!=s.checkpoint_identity||
+               !std::equal(ck.ids.begin(),ck.ids.end(),live.begin())||
+               matching_image_prefix(pos,ck.images,live_images)!=pos)continue;
+            const auto coverage=ring_payload_coverage(*s.cache,donor_regions,ck.rings,pos);
+            if(coverage!=ck.coverage)continue;
+            const int lcp=matching_image_prefix(shared_prefix(ck.ids,prompt,pos),ck.images,prompt_images);
+            const int target=image_safe_depth(coverage,std::min(lcp,last),group,prompt_images);
+            if(target>best) {best=target;ring_donor=&ck;ring_kind=kinds[i];}
+        }
+    }
+    auto restore_light_rings=[&] {
+        if(!ring_donor)return false;
+        checked(own::device_sync());
+        size_t off=0;
+        for(const auto& r:donor_regions) {
+            checked(cudaMemcpy(r.device,ring_donor->rings.data()+off,r.bytes,cudaMemcpyHostToDevice));
+            off+=r.bytes;
+        }
+        // Sparse/index data stayed resident; rewind, do not rebuild all the
+        // certified INT8 pooled keys or transfer all prefix KV a second time.
+        if(!kv_cache_swa_truncate(*s.cache,best,nullptr) ||
+           (target_idx&&!indexer_cache_rewind(*target_idx,best)))
+            throw std::runtime_error("semantic light SWA restore rewind failed");
+        checked(cudaStreamSynchronize(nullptr));
+        s.cache->len=best;
+        std::fprintf(stderr,"HY4_FLASH_SWA_CKPT_RESTORE semantic=1 kind=%s pos=%zu->%d ring_mib=%.2f\n",
+                     ring_kind,ring_donor->ids.size(),best,double(ring_donor->rings.size())/(1024.0*1024.0));
+        return true;
+    };
 
     const size_t evicted_before=evictions_;
     if(d) {
@@ -167,8 +289,8 @@ int SemanticConversationCache::resume(const ServeState& s, float* hidden, const 
         d->live_swa_first=live_coverage.empty()?0:live_coverage.front().first;
         d->live_swa_last=live_coverage.empty()?0:live_coverage.back().second;
         d->live_swa_intervals=int(live_coverage.size());
-        d->live_best=best;
-        d->live_status=best>0?(best<d->live_aligned?"swa_limited":"usable"):
+        d->live_best=physical_live_best;
+        d->live_status=ring_donor?"swa_ring":best>0?(best<d->live_aligned?"swa_limited":"usable"):
             live.empty()?"no_live":available<=0?"unavailable":token_common<=0?"prefix_mismatch":
             common<=0?"image_divergence":d->live_aligned==0?(raw_aligned>0?"image_boundary":"alignment_or_last_token"):"swa_gap";
         d->ram_files=int(entries_.size());d->ram_lcp=0;d->ram_image_common=0;d->ram_best=0;
@@ -197,7 +319,7 @@ int SemanticConversationCache::resume(const ServeState& s, float* hidden, const 
 
     if (!slots_ || !budget_) {
         if(d){d->ram_status="disabled";d->ram_lcp=d->ram_best=d->ram_image_common=-1;d->park_status="disabled";d->source=best>0?"live":"none";}
-        finalize_live_rings();
+        if(!restore_light_rings())finalize_live_rings();
         return finish(best);
     }
 
@@ -221,6 +343,7 @@ int SemanticConversationCache::resume(const ServeState& s, float* hidden, const 
         if (n > best) {
             best = n;
             donor = it;
+            ring_donor=nullptr;ring_kind=nullptr;
         }
     }
     if(d) {
@@ -245,7 +368,7 @@ int SemanticConversationCache::resume(const ServeState& s, float* hidden, const 
         }
     }
     if (!capture && donor == entries_.end()) {
-        finalize_live_rings();
+        if(!restore_light_rings())finalize_live_rings();
         return finish(best);
     }
 
@@ -364,7 +487,7 @@ int SemanticConversationCache::resume(const ServeState& s, float* hidden, const 
         }
         event("restored", best);
     } else {
-        finalize_live_rings();
+        if(!restore_light_rings())finalize_live_rings();
     }
     return finish(best);
 }
@@ -1063,6 +1186,14 @@ int DiskCheckpoints::plan_prefill(const ServeState& s, const std::vector<int32_t
     // routes. Stop only at requested missing pool-aligned boundaries, so
     // all these optimized routes remain valid in a semantic request.
     return *std::min_element(interior.begin(),interior.end());
+}
+
+bool DiskCheckpoints::needs_tail_publication(const PrefillCheckpointCapture& capture) const {
+    // All text marks are < prompt.size() and are published at their exact
+    // earlier boundaries. Only a staged capture or delayed image transaction
+    // may publish at the final prompt row.
+    return enabled() && (capture.active() ||
+        (impl_->picture && !impl_->images.empty() && !impl_->approved_marks.empty()));
 }
 
 void DiskCheckpoints::save_prefill(const ServeState& s, const std::vector<int32_t>& ids, int end,
