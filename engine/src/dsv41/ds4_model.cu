@@ -7793,6 +7793,7 @@ struct Model::Impl {
         return "";
     }
     bool one_auto = false;   // the one-GPU path on by default (not by DS4_STREAM_WIN / DS4_LAND): one_gpu_plan may end it
+    bool ln_start_window_candidate = false;  // cache scope before any startup veto/probe mutates the defaults
     void one_gpu_path() {
         bool one = false;
         const char* why = "off (v1.1.27's path: not NVIDIA discrete layer-split)";
@@ -7810,6 +7811,8 @@ struct Model::Impl {
                 }
             }
         }
+#endif
+        ln_start_window_candidate = lane_window_candidate(one);
         if (one) {
             why = devs.size() == 1
                 ? "on for now (NVIDIA, one GPU: kept if the PCIe lane's plan streams experts from RAM)"
@@ -7821,7 +7824,7 @@ struct Model::Impl {
             } else if (std::getenv("DS4_STREAM_FORCE") == nullptr && !lf.empty()) {
                 bool all_off = true;
                 for (size_t di = 0; di < devs.size(); ++di)
-                    all_off = all_off && pcie::cal_get(lf, lane_dev_key((int) di) + " | lane") == "off";
+                    all_off = all_off && lane_cached_off(lf, (int) di, ln_start_window_candidate);
                 if (all_off) {
                     one = false;
                     why = "off (v1.1.27's path: PCIe lane streamed nothing at an earlier start - lane-times.txt "
@@ -7829,7 +7832,6 @@ struct Model::Impl {
                 }
             }
         }
-#endif
         ln_one = one;
         one_auto = one;
         const int w = env_tri("DS4_STREAM_WIN"), d = env_tri("DS4_LAND");
@@ -8020,13 +8022,14 @@ struct Model::Impl {
     // immediately refilled with hot VRAM experts (#11365)
     void one_gpu_plan() {
         if (!one_auto) return;
-        bool streams = false;
-        for (int c : ln_layer) streams = streams || c >= 0;
-        const bool hold = lane_env() != nullptr && std::atoi(lane_env()) == 2;   // (DS4_STREAM=2, tests: as it was)
-        if (streams || hold || std::getenv("DS4_STREAM_FORCE") != nullptr) {
+        bool eligible = false;
+        for (const LaneDev& D : ln_dev) eligible |= D.eligible;
+        const bool hold = lane_env() != nullptr && std::atoi(lane_env()) == 2;
+        if (eligible || std::getenv("DS4_STREAM_FORCE") != nullptr) {
             if (pk.gguf)
-                std::fprintf(stderr, "ds4: the one-GPU decode path: on - the PCIe lane streams CPU-lane experts from "
-                                     "RAM on this GPU\n");
+                std::fprintf(stderr, "ds4: the one-GPU decode placement: on - %s\n",
+                             hold ? "CPU-only comparison, eligible PCIe layout retained" :
+                                    "PCIe lane eligible for CPU-lane experts from RAM");
             return;
         }
         ln_one = false;
@@ -12052,6 +12055,8 @@ struct Model::Impl {
     // instead of a copy in its memory (default: whichever measured faster); DS4_LANE_CAL=<file>|none: the times kept
     // across starts (<pack>/lane-times.txt); DS4_LANE_CHECK=1: each format's expert through both lanes at load.
     struct LaneDev {
+        bool serial_off = false;  // cached whole single-token negative, not a lane capability veto
+        bool eligible = false;   // measured placement capability, identical for STREAM=1 and hold
         bool on = false;          // some of its layers stream: their decode requests take the stream wait
         bool direct = false;      // (an integrated GPU) the kernels read the pinned staging where it lies, no copy
         uint8_t* vram = nullptr;  // `slots` staging slots of `stride` bytes (a request's streamed pick i in slot i)
@@ -12091,6 +12096,7 @@ struct Model::Impl {
         std::string fmt;           // "IQ2_XXS/IQ2_XXS/IQ3_XXS 10633216 B"
         int dev = 0, il = -1;      // its device; the layer of it with the most CPU-lane experts (the calibration's)
         bool stream = false;       // its split streams for some request
+        bool measured_split = false; // a feasible plan distinct from serial profitability vetoes
         bool cold = false;         // a pick of it can be cold: some expert of its layers in neither VRAM nor the RAM tier
         pcie::Costs cost, start;   // the split's costs (decode may time them again); the start-up timing
         std::string key;           // its line in the times file
@@ -12176,7 +12182,37 @@ struct Model::Impl {
         return legacy_decode_key(pcie::cal_iq_key(std::string(STRATA_VERSION) + " " + __DATE__ + " " + __TIME__ + " | " + src_id + " | " + bus + " " +
                prop.name + " | g" + std::to_string(devs.size()), gg::gg_cpu_iq_experiment_mask()), legacy_decode_flags().mask());
     }
+    bool lane_window_candidate(bool default_windows) const {
+        const int w = env_tri("DS4_STREAM_WIN");
+        // This is a placement policy, shared by STREAM=1 and its CPU-only
+        // comparison mode STREAM=2. Dispatch for STREAM=2 is suppressed below.
+        // This is the shared window path: short prefill, suffix, DSpark and
+        // other multi-token forward callers do not require a drafter sidecar.
+        return pcie::zc_window_candidate(pk.gguf, w < 0 ? default_windows : w != 0, ln_win_max,
+                                         o.mmap_experts <= 0, env_tri("DS4_STREAM_ZC") != 0, !lane_env_off());
+    }
+    bool lane_window_kept() const { return lane_window_candidate(ln_one) && ln_win && ln_zc; }
+
+    static bool lane_serial_ab_enabled() {
+        const char* v = std::getenv("DS4_STREAM_TOKEN_AB");
+        return v == nullptr || std::atoi(v) != 0;
+    }
+    bool lane_cached_off(const std::string& file, int di, bool keep_window) const {
+        if (file.empty()) return false;
+        const std::string key = lane_dev_key(di);
+        const std::string plan = pcie::cal_get(file, pcie::lane_plan_key(key, keep_window));
+        const std::string initial_plan = keep_window == ln_start_window_candidate ? "" :
+            pcie::cal_get(file, pcie::lane_plan_key(key, ln_start_window_candidate));
+        return pcie::cached_lane_off(plan, initial_plan,
+                                    lane_serial_ab_enabled() ? pcie::cal_get(file, key + " | lane serial v2") : "",
+                                    pcie::cal_get(file, key + " | lane classes v2"),
+                                    pcie::cal_get(file, key + " | lane"), keep_window);
+    }
+
     void lane_put(const std::string& key, const std::string& vals) {
+        // CPU-only placement baseline must not contaminate the shared
+        // calibration file even if startup measures an uncached class.
+        if (lane_env() != nullptr && std::atoi(lane_env()) == 2) return;
         if (!ln_file.empty())
             pcie::cal_put(ln_file, key, vals,
                           [](const std::string& a, const std::string& b) { return os::replace_file(a, b); });
@@ -12208,7 +12244,9 @@ struct Model::Impl {
             CK(mem_info(&fr, &tot));
             const double room = std::max(0.0, (double) fr - (double) ((size_t) o.reserve_mib << 20)) * o.vram_experts;
             if (exp_b <= room) continue;   // (every expert of its layers fits)
-            if (ln_force.empty() && pcie::cal_get(ln_file, lane_dev_key((int) di) + " | lane") == "off") continue;
+            if (ln_force.empty() && lane_cached_off(ln_file, (int) di, lane_window_candidate(ln_one))) continue;
+            D.serial_off = ln_force.empty() && lane_serial_ab_enabled() &&
+                pcie::cal_get(ln_file, lane_dev_key((int) di) + " | lane serial v2") == "off";
             void* v = nullptr;
             if (cudaMalloc(&v, (size_t) D.slots * stride) != cudaSuccess) {   // (none: this GPU's CPU lane alone)
                 cudaGetLastError();
@@ -12384,7 +12422,7 @@ struct Model::Impl {
             } else {
                 m = pcie::split(C.cost, n, cold, D.slots);
                 LaneAB& A = C.ab[cold != 0 ? 1 : 0];
-                if (m != 0 && (A.verdict < 0 || tok_ab_off))   // (tok_ab_off: the whole-step check's turn, or its verdict)
+                if (m != 0 && (A.verdict < 0 || D.serial_off || tok_ab_off))   // (tok_ab_off: the whole-step check's turn, or its verdict)
                     m = 0;
                 else if (m != 0 && A.verdict == 0 && !ln_no_done.load()) {   // (the check: turn by turn)
                     lt.ab = cold != 0 ? 1 : 0;
@@ -12516,7 +12554,7 @@ struct Model::Impl {
         const LaneAB& A = C.ab[0];
         // (tok_ab_off is the whole-step check's turn of a token's step - set by step(), so a window would keep the
         // last token's turn: only its verdict, unless the lane pulls in place, which is what that check guards against)
-        const bool off = !ln_zc && (tok_ab.verdict < 0 || A.verdict < 0);
+        const bool off = !ln_zc && (D.serial_off || tok_ab.verdict < 0 || A.verdict < 0);
         if (k.ok() && !off && ln_force.empty()) {
             double bt = 1e30;
             const int top = std::min({(int) ex.size(), D.slots, ln_win_max});
@@ -12599,10 +12637,13 @@ struct Model::Impl {
                      m1, m0, -100.0 * gain,
                      A.verdict > 0 ? "it streams them" : "it no longer streams them (kept for the next start)");
         lane_put(C.key, lane_vals(C));
-        bool off = true;   // (every class of its GPU off: the next start takes no slots there)
+        bool off = true;   // (every serial class of its GPU off)
         for (const LaneCls& K : ln_cls)
-            if (K.dev == C.dev && K.stream && pcie::verdicts_allow(K.ab[0].verdict, K.ab[1].verdict, K.cold)) off = false;
-        if (off) lane_put(lane_dev_key(C.dev) + " | lane", "off");
+            if (K.dev == C.dev && (!K.cost.ok() ||
+                (K.stream && pcie::verdicts_allow(K.ab[0].verdict, K.ab[1].verdict, K.cold)))) off = false;
+        // Only serial class trials contributed to this verdict. Keep a window-capable
+        // device's plan intact. Individual class verdicts remain in C.key.
+        if (off) lane_put(lane_dev_key(C.dev) + " | lane classes v2", "off");
     }
 
     // decode's check over whole decode steps (#329): lane_ab times one layer's lanes, where the split wins - and the
@@ -12622,22 +12663,20 @@ struct Model::Impl {
                                            // read by serve_lane's thread)
     double tok_ab_t0 = 0;
     bool tok_ab_active() const {
-        static const bool on = [] {
-            const char* v = std::getenv("DS4_STREAM_TOKEN_AB");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
+        static const bool on = lane_serial_ab_enabled();
         if (!on || !ln_force.empty() || tok_ab.verdict > 0) return false;
         for (const LaneCls& C : ln_cls)
-            if (C.stream) return true;
+            if (C.stream && ln_dev[(size_t) C.dev].on && !ln_dev[(size_t) C.dev].serial_off &&
+                pcie::verdicts_allow(C.ab[0].verdict, C.ab[1].verdict, C.cold)) return true;
         return false;
     }
     void tok_ab_begin() {
         tok_ab_off = false;
-        if (!tok_ab_active()) return;
         if (tok_ab.verdict < 0) {
             tok_ab_off = true;
             return;
         }
+        if (!tok_ab_active()) return;
         if (tok_ab.left <= 0) {
             tok_ab.arm ^= 1;
             tok_ab.left = 8;
@@ -12665,16 +12704,19 @@ struct Model::Impl {
         }
         if (A.verdict == 0 && A.wins >= 9) A.verdict = -1;
         if (A.verdict == 0) return;
-        std::fprintf(stderr, "ds4: PCIe lane: decode measured whole steps with the split against the CPU lane alone: "
+        std::fprintf(stderr, "ds4: PCIe lane: single-token decode measured whole steps with the split against the CPU lane alone: "
                              "%.2f against %.2f ms a token (%+.1f%%) -> %s\n", m1, m0, -100.0 * gain,
-                     A.verdict > 0 ? "it streams" : "it no longer streams (kept for the next start)");
+                     A.verdict > 0 ? "single-token streaming kept" :
+                     ln_win && ln_zc ? "single-token streaming off (zero-copy windows unaffected)" :
+                                       "single-token streaming off");
         if (A.verdict < 0) {
             tok_ab_off = true;
             std::vector<int> seen;
             for (const LaneCls& C : ln_cls)
-                if (C.stream && std::find(seen.begin(), seen.end(), C.dev) == seen.end()) {
+                if (C.stream && ln_dev[(size_t) C.dev].on &&
+                    std::find(seen.begin(), seen.end(), C.dev) == seen.end()) {
                     seen.push_back(C.dev);
-                    lane_put(lane_dev_key(C.dev) + " | lane", "off");
+                    lane_put(lane_dev_key(C.dev) + " | lane serial v2", "off");
                 }
         }
     }
@@ -13083,8 +13125,11 @@ struct Model::Impl {
             }
             if (C.cost.ok()) {
                 if (cpu == nullptr) cpu_done.push_back({C.fmt, C.start});
-                C.stream = !ln_force.empty() || (pcie::streams_any(C.cost, D.slots, l.k_exp, C.cold) &&
-                                                 pcie::verdicts_allow(C.ab[0].verdict, C.ab[1].verdict, C.cold));
+                C.measured_split = pcie::streams_any(C.cost, D.slots, l.k_exp, C.cold);
+                C.stream = !ln_force.empty() || pcie::allow_lane_class(
+                    C.measured_split,
+                    !D.serial_off && pcie::verdicts_allow(C.ab[0].verdict, C.ab[1].verdict, C.cold),
+                    lane_window_kept());
                 if (std::getenv("DS4_LANE_CHECK") != nullptr) lane_check(C, ex, b);
             }
             for (void* p : {(void*) b.plan, (void*) b.plan2, (void*) b.w, (void*) b.x, (void*) b.h, (void*) b.sh,
@@ -13106,31 +13151,54 @@ struct Model::Impl {
                           C.cold ? vw[C.ab[1].verdict + 1] : "none can be, every expert in VRAM or RAM");
             report += line;
         }
-        // the layers that stream; the GPUs none of whose layers do give their slots back (and the times file says so).
+        // The layers that can stream on at least one path. No active path gives its slots back.
+        // Persist plan feasibility separately so serial timings cannot blacklist a window at startup.
         // (DS4_STREAM=2, tests: the slots kept, nothing streams - the CPU lane alone with the experts' placement of a
         // start that streams, the baseline a streaming run's answers compare with bit for bit)
         const bool hold = lane_env() != nullptr && std::atoi(lane_env()) == 2;
         for (const Layer& l : L) {
             const int ci = cls_of[(size_t) l.il];
-            if (ci >= 0 && ln_cls[(size_t) ci].stream && ln_cls[(size_t) ci].cost.ok() && !hold) {
-                ln_layer[(size_t) l.il] = ci;
-                ln_dev[(size_t) l.dev].on = true;
+            if (ci >= 0 && ln_cls[(size_t) ci].stream && ln_cls[(size_t) ci].cost.ok()) {
+                LaneDev& D = ln_dev[(size_t) l.dev];
+                D.eligible = true;
+                if (!hold) {
+                    ln_layer[(size_t) l.il] = ci;
+                    D.on = true;
+                }
             }
         }
         int n_on = 0;
         for (size_t di = 0; di < ln_dev.size(); ++di) {
             LaneDev& D = ln_dev[di];
-            if (D.vram == nullptr || hold) continue;
-            if (ln_force.empty()) lane_put(lane_dev_key((int) di) + " | lane", D.on ? "on" : "off");
-            if (!D.on || D.direct) lane_free((int) di);
+            if (D.vram == nullptr) continue;
+            if (ln_force.empty() && !hold) {
+                bool any_class = false, all_measured = true, any_split = false, class_allows_serial = false;
+                for (const LaneCls& C : ln_cls) if (C.dev == (int) di) {
+                    any_class = true;
+                    all_measured &= C.cost.ok();
+                    if (C.measured_split) {
+                        any_split = true;
+                        class_allows_serial |= pcie::verdicts_allow(C.ab[0].verdict, C.ab[1].verdict, C.cold);
+                    }
+                }
+                const std::string key = lane_dev_key((int) di);
+                const char* plan = pcie::measured_plan_value(any_class, all_measured, any_split);
+                if (*plan) lane_put(pcie::lane_plan_key(key, lane_window_kept()), plan);
+                if (class_allows_serial || (any_split && all_measured))
+                    lane_put(key + " | lane classes v2", class_allows_serial ? "on" : "off");
+            }
+            if (D.serial_off && D.on)
+                std::fprintf(stderr, "ds4: PCIe lane: CUDA%d cached single-token off; zero-copy windows remain eligible\n",
+                             devs[di].id);
+            if (!D.eligible || D.direct) lane_free((int) di);
             n_on += D.on;
         }
         int nl = 0;
         for (int c : ln_layer) nl += c >= 0;
-        std::fprintf(stderr, "%sds4: PCIe lane: %d layers on %d GPU(s) stream some of a token's CPU-lane experts (%d "
+        std::fprintf(stderr, "%sds4: PCIe lane: %d streaming-eligible layers on %d GPU(s) (%d "
                              "reading threads; %s, %.0f ms)%s\n",
                      report.c_str(), nl, n_on, ln_readers, timed ? "timed" : "the times file's", now_ms() - t0,
-                     hold                ? " - DS4_STREAM=2: the slots kept, nothing streams"
+                     hold                ? " - DS4_STREAM=2: CPU-only, eligible placement retained"
                      : ln_force.empty() ? ""
                                         : " - DS4_STREAM_FORCE");
     }

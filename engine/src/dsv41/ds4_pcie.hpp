@@ -92,6 +92,33 @@ inline bool streams_any(const Costs& k, int max_s, int n_max, bool cold_possible
 inline bool verdicts_allow(int warm, int cold, bool cold_possible) {
     return warm >= 0 || (cold_possible && cold >= 0);
 }
+// A negative serial measurement is not a capability failure. Before device
+// placement, the legacy unscoped "lane" entry is ambiguous: allow existing
+// DSpark zero-copy candidates to recheck it rather than disabling their lane.
+inline bool zc_window_candidate(bool gguf, bool windows, int window_slots, bool may_copy,
+                                bool zc_allowed, bool lane_allowed) {
+    return gguf && windows && window_slots > 0 && may_copy && zc_allowed && lane_allowed;
+}
+inline std::string lane_plan_key(const std::string& device, bool zc_window) {
+    return device + (zc_window ? " | lane plan v2 zc-window" : " | lane plan v2");
+}
+// Empty is inconclusive, e.g. one of the calibration scratch allocations
+// failed. Do not write a persistent veto on transient startup failures.
+inline const char* measured_plan_value(bool any_class, bool all_measured, bool any_split) {
+    return any_split ? "on" : any_class && all_measured ? "off" : "";
+}
+inline bool cached_lane_off(const std::string& plan, const std::string& initial_plan,
+                            const std::string& serial, const std::string& classes,
+                            const std::string& old, bool keep_window) {
+    // one_gpu_path() or the bandwidth probe may disable default windows.
+    // The measured veto of the original path still applies in lane_alloc().
+    return plan == "off" || initial_plan == "off" ||
+           (!keep_window && (serial == "off" || classes == "off" || (plan.empty() && old == "off")));
+}
+inline bool allow_lane_class(bool measured_split, bool serial_allowed, bool keep_window) {
+    return measured_split && (serial_allowed || keep_window);
+}
+
 /// Independent calibration namespace for CPU kernel experiments. Mask 0 preserves
 /// the legacy key exactly; formats and whole-device verdicts extend this same key.
 inline std::string cal_iq_key(std::string key, unsigned mask) {

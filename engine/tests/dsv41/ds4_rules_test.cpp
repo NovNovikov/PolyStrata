@@ -7,11 +7,14 @@
 #include "ds4_experts_rule.hpp"
 #include "ds4_host_pin.hpp"
 #include "ds4_marks.hpp"
+#include "ds4_pcie.hpp"
 #include "ds4_slotmeta.hpp"
 #include "ds4_sm120_bridge.cuh"
 #include "ds4_store.hpp"
 
+#include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -30,6 +33,63 @@ int g_fail = 0;
             ++g_fail;                                                                                \
         }                                                                                            \
     } while (0)
+
+void test_pcie_serial_verdict_restart() {
+    using namespace strata::ds4::pcie;
+    const auto tag = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto file = (std::filesystem::temp_directory_path() / ("ds4-lane-scope-" + std::to_string(tag))).string();
+    auto put = [&](const char* key, const char* v) {
+        cal_put(file, key, v, [](const std::string& src, const std::string& dst) {
+            std::error_code ec;
+            std::filesystem::rename(src, dst, ec);
+            return !ec;
+        });
+    };
+    auto start_off = [&](bool windows, bool had_default_window = false) {
+        return cached_lane_off(cal_get(file, lane_plan_key("gpu", windows)),
+                               had_default_window && !windows ? cal_get(file, lane_plan_key("gpu", true)) : "",
+                               cal_get(file, "gpu | lane serial v2"),
+                               cal_get(file, "gpu | lane classes v2"),
+                               cal_get(file, "gpu | lane"), windows);
+    };
+    for (unsigned mask = 0; mask < 64; ++mask) {
+        const auto bit = [&](int n) { return ((mask >> n) & 1u) != 0; };
+        CHECK(zc_window_candidate(bit(0), bit(1), bit(2) ? 16 : 0, bit(3), bit(4), bit(5)) ==
+              (mask == 63u), "window restart gates mask=%u", mask);
+    }
+    CHECK(!start_off(true) && !start_off(false), "fresh load");
+    put("gpu | lane", "off");
+    CHECK(!start_off(true) && start_off(false), "ambiguous old off must not veto an eligible window");
+    put(lane_plan_key("gpu", false).c_str(), "on");
+    put(lane_plan_key("gpu", true).c_str(), "on");
+    CHECK(!start_off(true) && !start_off(false), "current plans supersede ambiguous old entry");
+    put("gpu | lane serial v2", "off");
+    CHECK(!start_off(true) && start_off(false), "serial negative survives restart without vetoing eligible window");
+    CHECK(cal_get(file, "gpu | lane serial v2") == "off", "serial negative really persisted");
+    for (bool window : {false, true}) {
+        CHECK(!allow_lane_class(false, true, window), "no measured plan, no force");
+        CHECK(!allow_lane_class(false, false, window), "failed resource or timing must not start a lane");
+        CHECK(allow_lane_class(true, true, window), "measured eligible serial plan");
+        CHECK(allow_lane_class(true, false, window) == window, "no DSpark or no zero-copy remains off");
+    }
+    put("gpu | lane serial v2", "");
+    put("gpu | lane classes v2", "off");
+    CHECK(!start_off(true) && start_off(false), "all serial classes off cannot veto a window");
+    put(lane_plan_key("gpu", false).c_str(), "off");
+    put("gpu | lane classes v2", "");
+    CHECK(!start_off(true) && start_off(false), "non-ZC plan veto does not poison ZC windows");
+    put(lane_plan_key("gpu", true).c_str(), "off");
+    CHECK(start_off(true) && start_off(false), "valid window plan veto prevents allocation");
+    put(lane_plan_key("gpu", false).c_str(), "");
+    put("gpu | lane", "");
+    CHECK(!start_off(false) && start_off(false, true),
+          "window plan veto survives default window being disabled before allocation");
+    CHECK(!*measured_plan_value(false, true, false), "no classes is not measured evidence");
+    CHECK(!*measured_plan_value(true, false, false), "transient scratch/timing failure cannot persist off");
+    CHECK(std::string(measured_plan_value(true, true, false)) == "off", "all classes measured, no plan");
+    CHECK(std::string(measured_plan_value(true, false, true)) == "on", "partial failure cannot hide a valid plan");
+    std::remove(file.c_str());
+}
 
 void test_host_pin_priority() {
     using namespace strata::ds4;
@@ -542,6 +602,7 @@ void test_dspark_head_prefix_width() {
 }  // namespace
 
 int main() {
+    test_pcie_serial_verdict_restart();
     test_host_pin_priority();
     test_physical_expert_copy_margin();
     test_semantic_read_tail();
