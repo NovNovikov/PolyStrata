@@ -103,6 +103,15 @@ const DotMtKernel* dot_mt_kernel(Type w, Arith a, Isa max_isa) noexcept {
 
 const DotMtKernel* dot_mt_kernel(Type w, Arith a) noexcept { return dot_mt_kernel(w, a, best_isa()); }
 
+Ds4IqOps ds4_iq_ops(Type w, Arith a) noexcept {
+#ifdef STRATA_QUANT_X86_TIERS
+    if (a == Arith::Avx2 && isa_ok(Isa::Avx2)) return avx2_ds4_iq_ops(w);
+#else
+    (void) w; (void) a;
+#endif
+    return {};
+}
+
 const ActKernel* act_kernel(Type act, Arith a, Isa max_isa) noexcept {
     const ActKernel* v[kMaxK];
     const int n = collect_acts(act, a, v, kMaxK);

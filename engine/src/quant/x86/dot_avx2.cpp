@@ -26,6 +26,7 @@
 #include "../generic.hpp"
 #include "../registry.hpp"
 #include "strata/quant/dot.hpp"
+#include <algorithm>
 
 #if defined(__GNUC__) || defined(__clang__)
 #define D2_UNROLL4 _Pragma("GCC unroll 4")
@@ -2153,6 +2154,155 @@ void dot_iq1_m_q8_K_mt_avx2(int n, const void* w_base, size_t row_bytes, const v
         }
     }
 }
+
+// DeepSeek opt-in IQ1_M range: prepare its activation once for all rows, not once per x4 call.
+void ds4_iq1_m_rows(int n, const void* w, size_t rb, const void* const* acts, int nt,
+                   float* const* out, int r0, int r1, float scale) {
+    if (nt != 1) { dot_iq1_m_q8_K_mt_avx2(n, w, rb, acts, nt, out, r0, r1, scale); return; }
+    const int nb = n / QK_K;
+    const block_q8_K* ap[1] = {(const block_q8_K*)acts[0]};
+    alignas(32) __m256i prep[64 * 4];
+    const __m256i* qp[1] = {prep};
+    if (nb > 0 && nb <= 64 && d2_::iq1_m_prep_q4(nb, ap[0], prep))
+        d2_::iq1_m_rows_mt_T<1, true>(nb, (const uint8_t*)w, rb, ap, qp, out, r0, r1, scale);
+    else
+        d2_::iq1_m_rows_mt_T<1, false>(nb, (const uint8_t*)w, rb, ap, nullptr, out, r0, r1, scale);
+}
+
+// Hold per-token activation preprocessing across a pair of matrices, with a bounded
+// output tile. Existing per-row IQ arithmetic and token-group sizes are retained.
+template<int T, bool M>
+void ds4_iq1_gate_pair(int n, const uint8_t* g, const uint8_t* u, size_t rb,
+                       const void* const* acts, float* const* out, int r0, int r1, float limit) {
+    constexpr int tile = 16;
+    const int nb = n / QK_K;
+    const block_q8_K* ap[T];
+    for (int t = 0; t < T; ++t) ap[t] = (const block_q8_K*)acts[t];
+    alignas(32) __m256i q4[T][64 * 4];
+    const __m256i* qp[T];
+    alignas(32) int16_t bp01[64 * 16], bp23[64 * 16];
+    bool prep = nb > 0 && nb <= 64;
+    if constexpr (M) {
+        for (int t = 0; t < T; ++t) {
+            qp[t] = q4[t];
+            if (prep) prep = d2_::iq1_m_prep_q4(nb, ap[t], q4[t]);
+        }
+    } else {
+        if constexpr (T == 1) { if (prep) prep = d2_::iq1_s_prep_bp1(nb, ap[0], bp01); }
+        else {
+            if (prep) prep = d2_::iq1_s_prep_bp_pair(nb, ap[0], ap[1], bp01);
+            if constexpr (T == 3) { if (prep) prep = d2_::iq1_s_prep_bp1(nb, ap[2], bp23); }
+            if constexpr (T == 4) { if (prep) prep = d2_::iq1_s_prep_bp_pair(nb, ap[2], ap[3], bp23); }
+        }
+    }
+    float gate[T][tile], up[T][tile];
+    float* go[T]; float* uo[T];
+    for (int t=0;t<T;++t) { go[t]=gate[t]; uo[t]=up[t]; }
+    auto project = [&](const uint8_t* w, float* const* y, int count) {
+        if constexpr (M) {
+            if (prep) d2_::iq1_m_rows_mt_T<T,true>(nb,w,rb,ap,qp,y,0,count,1.0f);
+            else d2_::iq1_m_rows_mt_T<T,false>(nb,w,rb,ap,nullptr,y,0,count,1.0f);
+        } else {
+            if (prep) d2_::iq1_s_rows_mt_T<T,true>(nb,w,rb,ap,bp01,bp23,y,0,count,1.0f);
+            else d2_::iq1_s_rows_mt_T<T,false>(nb,w,rb,ap,nullptr,nullptr,y,0,count,1.0f);
+        }
+    };
+    for (int r = r0; r < r1; r += tile) {
+        const int count = std::min(tile, r1-r);
+        project(g + (size_t)r*rb, go, count);
+        project(u + (size_t)r*rb, uo, count);
+        for (int t=0;t<T;++t) for(int j=0;j<count;++j) {
+            float gv=gate[t][j], uv=up[t][j];
+            if (limit > 0.0f) {
+                gv = gv < limit ? gv : limit;
+                uv = uv < -limit ? -limit : (uv > limit ? limit : uv);
+            }
+            out[t][r+j] = gv / (1.0f + std::exp(-gv)) * uv;
+        }
+    }
+}
+template<bool M>
+void ds4_iq1_gate_up(int n, const void* gate, const void* up, size_t rb,const void* const* acts,
+                    int nt,float* const* out,int r0,int r1,float limit) {
+    if(nt<=0 || r0>=r1) return;
+    const auto* g = (const uint8_t*)gate; const auto* u=(const uint8_t*)up;
+    int t=0;
+    for (;t+4<=nt;t+=4) ds4_iq1_gate_pair<4,M>(n,g,u,rb,acts+t,out+t,r0,r1,limit);
+    switch(nt-t) {
+        case 3: ds4_iq1_gate_pair<3,M>(n,g,u,rb,acts+t,out+t,r0,r1,limit); break;
+        case 2: ds4_iq1_gate_pair<2,M>(n,g,u,rb,acts+t,out+t,r0,r1,limit); break;
+        case 1: ds4_iq1_gate_pair<1,M>(n,g,u,rb,acts+t,out+t,r0,r1,limit); break;
+        default: break;
+    }
+}
+
+// Decode IQ2_S's eight grid/sign/scale chunks once for a token tile; for one
+// token compute four weight rows together and share its loads across them.
+// Integer saturation, wrap on -128, per-block FMA and horizontal reduction
+// match x86_dots.inc::dot_iq2_s_q8_K exactly.
+template<int T, int R>
+void ds4_iq2_s_tile(int nb, const uint8_t* w, size_t rb, const block_q8_K* const* ap,
+                   float* const* out, int r0, float scale) {
+    const __m256i m1 = _mm256_setr_epi8(0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3);
+    const __m256i m2 = _mm256_set1_epi64x((long long)0x8040201008040201ULL);
+    __m256 acc[R][T];
+    for (int r=0;r<R;++r) for(int t=0;t<T;++t) acc[r][t]=_mm256_setzero_ps();
+    for (int i=0;i<nb;++i) {
+        __m256i sum[R][T];
+        for (int r=0;r<R;++r) for(int t=0;t<T;++t) sum[r][t]=_mm256_setzero_si256();
+        __m256i sc[R]; const block_iq2_s* blk[R];
+        for (int r=0;r<R;++r) {
+            blk[r]=(const block_iq2_s*)(w+(size_t)(r0+r)*rb)+i;
+            uint64_t aux;
+            std::memcpy(&aux,blk[r]->scales,8);
+            sc[r]=_mm256_cvtepi8_epi16(_mm_add_epi8(_mm_slli_epi16(_mm_and_si128(_mm_set_epi64x(aux>>4,aux),_mm_set1_epi8(15)),1),_mm_set1_epi8(1)));
+        }
+        for (int c=0;c<8;++c) {
+            __m256i q[T];
+            for(int t=0;t<T;++t) q[t]=_mm256_loadu_si256((const __m256i*)(ap[t][i].qs+32*c));
+            for(int r=0;r<R;++r) {
+                const auto& b=*blk[r];
+                const uint8_t* qs=b.qs+4*c;
+                const unsigned h=b.qh[c];
+                const __m256i grid=d2_::iq_load4_64(iq2s_grid, qs[0]|((h<<8)&0x300), qs[1]|((h<<6)&0x300),
+                                                   qs[2]|((h<<4)&0x300), qs[3]|((h<<2)&0x300));
+                uint32_t sign;
+                std::memcpy(&sign,b.qs+32+4*c,4);
+                const __m256i mask=_mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(sign),m1),m2),m2);
+                const __m256i cs=_mm256_shuffle_epi8(sc[r],get_scale_shuffle_k4(c));
+                for(int t=0;t<T;++t) {
+                    const __m256i signed_q=_mm256_sub_epi8(_mm256_xor_si256(mask,q[t]),mask);
+                    sum[r][t]=_mm256_add_epi32(sum[r][t],_mm256_madd_epi16(_mm256_maddubs_epi16(grid,signed_q),cs));
+                }
+            }
+        }
+        for(int r=0;r<R;++r) for(int t=0;t<T;++t) acc[r][t]=_mm256_fmadd_ps(
+            _mm256_set1_ps(h2f(blk[r]->d)*ap[t][i].d),_mm256_cvtepi32_ps(sum[r][t]),acc[r][t]);
+    }
+    for(int r=0;r<R;++r) for(int t=0;t<T;++t) out[t][r0+r]=(0.125f*hsum_float_8(acc[r][t]))*scale;
+}
+template<int T>
+void ds4_iq2_s_token_group(int nb,const uint8_t* w,size_t rb,const void* const* acts,float* const* out,int r0,int r1,float scale) {
+    const block_q8_K* ap[T];
+    for(int t=0;t<T;++t) ap[t]=(const block_q8_K*)acts[t];
+    int r=r0;
+    if constexpr(T==1) for(;r+4<=r1;r+=4) ds4_iq2_s_tile<1,4>(nb,w,rb,ap,out,r,scale);
+    for(;r<r1;++r) ds4_iq2_s_tile<T,1>(nb,w,rb,ap,out,r,scale);
+}
+void ds4_iq2_s_rows(int n,const void* w,size_t rb,const void* const* acts,int nt,float* const* out,int r0,int r1,float scale) {
+    if(nt<=0 || r0>=r1) return;
+    const int nb=n/QK_K;
+    const auto* bytes=(const uint8_t*)w;
+    int t=0;
+    for(;t+4<=nt;t+=4) ds4_iq2_s_token_group<4>(nb,bytes,rb,acts+t,out+t,r0,r1,scale);
+    switch(nt-t) {
+        case 3: ds4_iq2_s_token_group<3>(nb,bytes,rb,acts+t,out+t,r0,r1,scale); break;
+        case 2: ds4_iq2_s_token_group<2>(nb,bytes,rb,acts+t,out+t,r0,r1,scale); break;
+        case 1: ds4_iq2_s_token_group<1>(nb,bytes,rb,acts+t,out+t,r0,r1,scale); break;
+        default: break;
+    }
+}
+
 }  // namespace avx2
 
 namespace {
@@ -2218,6 +2368,15 @@ const DotMtKernel kMtTable[] = {
 #undef ENTRY_MT
 
 }  // namespace
+
+Ds4IqOps avx2_ds4_iq_ops(Type w) noexcept {
+    switch (w) {
+        case Type::IQ1_M: return {avx2::ds4_iq1_m_rows, avx2::ds4_iq1_gate_up<true>};
+        case Type::IQ1_S: return {nullptr, avx2::ds4_iq1_gate_up<false>};
+        case Type::IQ2_S: return {avx2::ds4_iq2_s_rows, nullptr};
+        default: return {};
+    }
+}
 
 DotTable avx2_dot_table() noexcept { return {kTable, (int)(sizeof kTable / sizeof kTable[0])}; }
 DotX4Table avx2_dot_x4_table() noexcept { return {kX4Table, (int)(sizeof kX4Table / sizeof kX4Table[0])}; }

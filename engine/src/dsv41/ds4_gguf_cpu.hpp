@@ -33,9 +33,9 @@ bool iq_cpu_fmt(int tg, int td, int n_embd, int n_ff, IqCpu& f, std::string& err
 void iq_cpu_quant(int act, const float* x, int k, void* dst);
 /// ff[t][r] = clamped swiglu(gate_r . a[t], up_r . a[t]) for rows [r0, r1) (limit 0: no clamp), nt tokens.
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
-                    float* const* ff, int r0, int r1, float limit);
+                    float* const* ff, int r0, int r1, float limit, bool evaluation = false);
 /// out[t][r] = down_r . hq[t] for rows [r0, r1).
-void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1);
+void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1, bool evaluation = false);
 /// The trellis types (ds4_iq.cuh's is_tq; ds4_tq_cpu.cpp, Strata's tq_cpu kernels): the same four calls, reached from the
 /// iq_cpu_* ones above for those types (their activations: F32 scale a 32 values, then the int8 values).
 bool tq_cpu_type(int type);
@@ -54,11 +54,16 @@ bool gg_row_to_bf16(int type, const uint8_t* row, int k, uint16_t* out);
 bool gg_cpu_fmt(int tg, int td, int n_embd, int n_ff, IqCpu& f, std::string& err);
 void gg_cpu_quant(int act, const float* x, int k, void* dst);
 void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt, float* const* ff,
-                    int r0, int r1, float limit);
+                    int r0, int r1, float limit, bool evaluation = false);
 /// -1: from the environment (default: Strata's AVX2 i-quant rows, bit-identical to ggml-cpu's dot, from 2 tokens - 1 on IQ3_S, 3 on IQ1_M;
 /// DS4_GG_IQ256=0 never, =1 always), 0 ggml-cpu, 1 always (benches), 2 the default rule.
 void gg_cpu_set_iq256(int mode);
-void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1);
+void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1,
+                 bool evaluation = false);
+/// Capability-filtered flags for the persistent timing namespace (bits fuse/range/batch).
+unsigned gg_cpu_iq_experiment_mask();
+/// Completed optimized dispatches in this process, by phase and token mode (one-time bits, not hot counters).
+unsigned gg_cpu_iq_used(bool evaluation, bool multi_token);
 
 /// The CPU lane's MXFP4 rows in the device's arithmetic (ds4_gguf.cu's mx_dot): the activations rounded to int8 per 32
 /// values as the device rounds them (q8_round's q and scale), each block's products summed exactly in integers, then

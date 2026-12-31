@@ -27,12 +27,12 @@ void iq_cpu_quant(int act, const float* x, int k, void* dst) {
 }
 
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
-                    float* const* ff, int r0, int r1, float limit) {
-    gg_cpu_gate_up(f, gate, up, act, nt, ff, r0, r1, limit);
+                    float* const* ff, int r0, int r1, float limit, bool evaluation) {
+    gg_cpu_gate_up(f, gate, up, act, nt, ff, r0, r1, limit, evaluation);
 }
 
-void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
-    gg_cpu_down(f, down, hq, nt, out, r0, r1);
+void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1, bool evaluation) {
+    gg_cpu_down(f, down, hq, nt, out, r0, r1, evaluation);
 }
 
 bool iq_cpu_own_rows(int) { return false; }

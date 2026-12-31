@@ -92,6 +92,12 @@ inline bool streams_any(const Costs& k, int max_s, int n_max, bool cold_possible
 inline bool verdicts_allow(int warm, int cold, bool cold_possible) {
     return warm >= 0 || (cold_possible && cold >= 0);
 }
+/// Independent calibration namespace for CPU kernel experiments. Mask 0 preserves
+/// the legacy key exactly; formats and whole-device verdicts extend this same key.
+inline std::string cal_iq_key(std::string key, unsigned mask) {
+    if (mask != 0u) key += " | cpu-iq=" + std::to_string(mask);
+    return key;
+}
 /// The times file (DS4_LANE_CAL, by default <pack>/lane-times.txt): a line a key, "key<TAB>values".  get: the values
 /// of `key` (empty: none); put: key's line replaced by vals (empty vals: dropped), through a temporary file.
 inline std::string cal_get(const std::string& file, const std::string& key) {

@@ -1300,6 +1300,7 @@ struct WinPlan {
 
 // ------------------------------------------------------------------ the model
 struct Model::Impl {
+    bool iq_evaluation = false;  // successful load separates startup calibration from real evaluation
     Options o;
     Pack pk;
     Geo g;
@@ -10176,7 +10177,7 @@ struct Model::Impl {
                                         ap, en.n, hp, r0 - X * FFh, r1 - X * FFh, lim);
                 } else {
                     gg::iq_cpu_gate_up(fm, mx_part_ptr(l, en.e, 0, X), mx_part_ptr(l, en.e, 1, X), ap, en.n, hp,
-                                       r0 - X * FFh, r1 - X * FFh, lim);
+                                       r0 - X * FFh, r1 - X * FFh, lim, iq_evaluation);
                 }
             };
         run_nodes(ne * GB, f);
@@ -10220,7 +10221,7 @@ struct Model::Impl {
                 if (dn_q10) {
                     gg::q10_rows_lut(mx_part_ptr(l, en.e, 2, X), fm.d_row, FF, hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
                 } else {
-                    gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
+                    gg::iq_cpu_down(fm, mx_part_ptr(l, en.e, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh, iq_evaluation);
                 }
             };
         run_nodes(ne * DB, f);
@@ -11738,8 +11739,8 @@ struct Model::Impl {
             prop.name[0] = 0;
         }
         const std::string& src_id = !o.pack.empty() ? o.pack : o.model;
-        return std::string(STRATA_VERSION) + " " + __DATE__ + " " + __TIME__ + " | " + src_id + " | " + bus + " " +
-               prop.name + " | g" + std::to_string(devs.size());
+        return pcie::cal_iq_key(std::string(STRATA_VERSION) + " " + __DATE__ + " " + __TIME__ + " | " + src_id + " | " + bus + " " +
+               prop.name + " | g" + std::to_string(devs.size()), gg::gg_cpu_iq_experiment_mask());
     }
     void lane_put(const std::string& key, const std::string& vals) {
         if (!ln_file.empty())
@@ -17704,7 +17705,12 @@ struct Model::Impl {
 
 Model::Model() : p_(new Impl) {}
 Model::~Model() = default;
-bool Model::load(const Options& o, std::string& err) { return p_->load(o, err); }
+bool Model::load(const Options& o, std::string& err) {
+    p_->iq_evaluation = false;
+    const bool ok = p_->load(o, err);
+    p_->iq_evaluation = ok;
+    return ok;
+}
 bool Model::step(int token, bool logits, std::string& err) { return p_->step(token, logits, err); }
 bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err, int after) {
     Impl& p = *p_;

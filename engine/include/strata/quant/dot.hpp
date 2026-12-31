@@ -63,6 +63,15 @@ const DotX4Kernel* dot_x4_kernel(Type w, Arith a) noexcept;
 const DotMtKernel* dot_mt_kernel(Type w, Arith a, Isa max_isa) noexcept;
 const DotMtKernel* dot_mt_kernel(Type w, Arith a) noexcept;
 
+/// Explicit DeepSeek CPU experiments, not included in the global dot dispatch.
+using Ds4GateUpFn = void (*)(int n, const void* gate, const void* up, size_t row_bytes,
+                            const void* const* acts, int nt, float* const* out, int r0, int r1, float limit);
+struct Ds4IqOps {
+    DotMtFn rows = nullptr;
+    Ds4GateUpFn gate_up = nullptr;
+};
+Ds4IqOps ds4_iq_ops(Type w, Arith a) noexcept;
+
 /// Every kernel the layer has for (w, a), best first, whether or not this CPU can run it (tests, benches, the oracle tool).
 int dot_kernels(Type w, Arith a, const DotKernel** out, int cap) noexcept;
 

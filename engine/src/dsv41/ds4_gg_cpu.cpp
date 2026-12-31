@@ -11,6 +11,7 @@
 #include "strata/quant/selfcheck.hpp"
 #include "strata/quant/types.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -24,12 +25,36 @@ namespace {
 
 namespace sq = strata::quant;
 
+struct Experiments {
+    bool fuse, iq1m, iq2s;
+};
+const Experiments& experiments() {
+    static const Experiments e = [] {
+        auto on=[](const char* n){ const char* v=std::getenv(n); return v && std::strcmp(v,"1")==0; };
+        return Experiments{on("DS4_CPU_IQ_GATE_FUSE"),on("DS4_CPU_IQ1M_RANGE"),on("DS4_CPU_IQ2S_BATCH")};
+    }();
+    return e;
+}
+std::atomic<unsigned> used[2][2]{};
+void announce_iq(int feature, int nt, bool evaluation) {
+    // Separate one-token and multi-token evidence, and startup calibration from
+    // evaluation after the model has loaded. Update the bit only on first use.
+    static std::once_flag seen[3][2][2];
+    static const char* names[] = {"DS4_CPU_IQ_GATE_FUSE","DS4_CPU_IQ1M_RANGE","DS4_CPU_IQ2S_BATCH"};
+    std::call_once(seen[feature][evaluation][nt>1], [=]{
+        used[evaluation][nt>1].fetch_or(1u << feature, std::memory_order_relaxed);
+        std::fprintf(stderr,"ds4: %s active (%s, %s CPU expert rows)\n",names[feature],
+                     evaluation?"evaluation":"startup",nt>1?"multi-token":"single-token");
+    });
+}
+
 struct CachedType {
     const sq::DotKernel* dot = nullptr;
     const sq::DotX4Kernel* dot_x4 = nullptr;
     const sq::DotMtKernel* dot_mt = nullptr;
     const sq::ActKernel* act = nullptr;
     int vec_dot_type = -1;
+    sq::Ds4IqOps exp;
 };
 
 CachedType cached_type(int type) {
@@ -47,6 +72,10 @@ CachedType cached_type(int type) {
             c.dot_x4 = sq::dot_x4_kernel(ti->type, arith);
             c.dot_mt = sq::dot_mt_kernel(ti->type, arith);
             c.vec_dot_type = static_cast<int>(ti->act);
+            const auto& e=experiments();
+            if ((e.fuse || e.iq1m || e.iq2s) && c.dot && c.dot->arith == sq::Arith::Avx2 &&
+                c.dot->isa == sq::Isa::Avx2)
+                c.exp = sq::ds4_iq_ops(ti->type,arith);
         }
         if (ti->is_act) {
             c.act = sq::checked_act_kernel(ti->type, arith);
@@ -62,7 +91,7 @@ bool dbg() {
 }
 
 void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt,
-          float* const* out, int r0, int r1) {
+          float* const* out, int r0, int r1, bool evaluation) {
     if (nt <= 0 || r0 >= r1) return;
     if (type == kTypeQ1_0) {
         q10_rows(w, rb, n, act, nt, out, r0, r1);
@@ -70,6 +99,15 @@ void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, 
     }
     const CachedType c = cached_type(type);
     if (dbg()) std::fprintf(stderr, "ds4 cpu dots type %d n %d rows %d..%d nt %d\n", type, n, r0, r1, nt);
+    if (c.exp.rows) {
+        const auto& e=experiments();
+        if ((type==static_cast<int>(sq::Type::IQ1_M) && e.iq1m && nt==1) ||
+            (type==static_cast<int>(sq::Type::IQ2_S) && e.iq2s)) {
+            c.exp.rows(n,w,rb,act,nt,out,r0,r1,1.0f);
+            announce_iq(type==static_cast<int>(sq::Type::IQ1_M)?1:2,nt,evaluation);
+            return;
+        }
+    }
     if (nt >= 2 && c.dot_mt && c.dot_mt->fn) {
         c.dot_mt->fn(n, w, rb, act, nt, out, r0, r1, 1.0f);
         return;
@@ -102,6 +140,22 @@ void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, 
 }
 
 }  // namespace
+
+unsigned gg_cpu_iq_experiment_mask() {
+    static const unsigned mask = [] {
+        const auto& e=experiments();
+        unsigned m=0;
+        if (e.fuse && (cached_type(int(sq::Type::IQ1_M)).exp.gate_up ||
+                       cached_type(int(sq::Type::IQ1_S)).exp.gate_up)) m |= 1u;
+        if (e.iq1m && cached_type(int(sq::Type::IQ1_M)).exp.rows) m |= 2u;
+        if (e.iq2s && cached_type(int(sq::Type::IQ2_S)).exp.rows) m |= 4u;
+        return m;
+    }();
+    return mask;
+}
+unsigned gg_cpu_iq_used(bool evaluation, bool multi_token) {
+    return used[evaluation][multi_token].load(std::memory_order_relaxed);
+}
 
 bool gg_cpu_type(int type) {
     switch (type) {
@@ -169,23 +223,32 @@ void gg_cpu_quant(int act, const float* x, int k, void* dst) {
 void gg_cpu_set_iq256(int) {}
 
 void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
-                    float* const* ff, int r0, int r1, float limit) {
+                    float* const* ff, int r0, int r1, float limit, bool evaluation) {
     constexpr int kMaxTok = 64;
     static thread_local std::vector<float> tmp[kMaxTok];
     float* uo[kMaxTok];
     if (nt > kMaxTok) {
         for (int t0 = 0; t0 < nt; t0 += kMaxTok) {
             gg_cpu_gate_up(f, gate, up, act + t0, (nt - t0 < kMaxTok) ? (nt - t0) : kMaxTok,
-                           ff + t0, r0, r1, limit);
+                           ff + t0, r0, r1, limit, evaluation);
         }
         return;
+    }
+    if (nt <= 0 || r0 >= r1) return;
+    if (experiments().fuse) {
+        const auto c=cached_type(f.tg);
+        if(c.exp.gate_up) {
+            c.exp.gate_up(f.n_embd,gate,up,f.gu_row,act,nt,ff,r0,r1,limit);
+            announce_iq(0,nt,evaluation);
+            return;
+        }
     }
     for (int t = 0; t < nt; ++t) {
         tmp[t].resize(static_cast<size_t>(r1));
         uo[t] = tmp[t].data();
     }
-    dots(f.tg, gate, f.gu_row, f.n_embd, act, nt, ff, r0, r1);
-    dots(f.tg, up, f.gu_row, f.n_embd, act, nt, uo, r0, r1);
+    dots(f.tg, gate, f.gu_row, f.n_embd, act, nt, ff, r0, r1, evaluation);
+    dots(f.tg, up, f.gu_row, f.n_embd, act, nt, uo, r0, r1, evaluation);
     for (int t = 0; t < nt; ++t) {
         for (int r = r0; r < r1; ++r) {
             float g = ff[t][r];
@@ -199,8 +262,8 @@ void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
     }
 }
 
-void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
-    dots(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1, bool evaluation) {
+    dots(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1, evaluation);
 }
 
 bool gg_row_to_bf16(int type, const uint8_t* row, int k, uint16_t* out) {
