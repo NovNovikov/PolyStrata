@@ -186,6 +186,7 @@ class DsmlOutputParser(OutputParser):
         self.dsml = DsmlTranslator(self._on_param, self._on_invoke)
         self._reasoning: list[str] = []
         self._answered = False
+        self.reasoning_fallback_used = False
 
     def _quoted_think_end(self, i: int) -> bool | None:
         # DeepSeek 1214's literal and delimiter </think> have the same token ID. Opt-in only:
@@ -241,6 +242,7 @@ class DsmlOutputParser(OutputParser):
         text = "".join(self._reasoning).strip()
         # In explicit first-marker mode, never manufacture an answer from a reasoning-only turn.
         if not self.first_think_end and reason in (None, "stop") and text and not self._answered:
+            self.reasoning_fallback_used = True
             self._answered = True
             out.append(Event("content", text))
         return out

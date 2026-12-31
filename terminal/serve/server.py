@@ -9577,6 +9577,8 @@ class Service:
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         loop_wrap = False       # a loop closed like the budget (no effort sentence to swap)
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+        stop_diag = isinstance(parser, dsml.DsmlOutputParser) and os.environ.get("STRATA_STOP_DIAG", "1") != "0"
+        close_retry_started = False
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
@@ -9723,6 +9725,7 @@ class Service:
                         self.record_warmup_prompt(ids)
                     while True:
                         segment_before = getattr(self.engine, "last", None)
+                        segment_raw_start = len(raw_ids)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
                         was_banned_step = ban_next_one
                         ban_next_one = False
@@ -9968,6 +9971,17 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done, pass_n=pass_n))   # #7430: which pass of this request it is
+                        if stop_diag:
+                            last_id = raw_ids[-1] if len(raw_ids) > segment_raw_start else None
+                            engine_finish = (segment_done.get("finish") if isinstance(segment_done, dict)
+                                             and segment_done is not segment_before else None)
+                            print(f"[strata] stop diagnostic: request={request_id} pass={pass_n} "
+                                  f"engine_finish={engine_finish} server_finish={finish} "
+                                  f"last_observed_id={last_id} observed_stop_id={last_id in self.stop_ids if last_id is not None else None} "
+                                  f"client_stop={stops is not None and stops.hit is not None} "
+                                  f"parser_state={parser.state} reasoning_now={bool(getattr(parser, 'reasoning_now', False))} "
+                                  f"answered={answered} pending_tool={bool(getattr(parser, 'pending', None))} "
+                                  f"close_retried={close_retried} cancelled={cancel.is_set()} tokens={n}/{max_new}", flush=True)
                         if (finish == "length"
                                 and isinstance(segment_done, dict)
                                 and segment_done is not segment_before
@@ -10090,6 +10104,7 @@ class Service:
                                           else REASONING_CLOSE.replace(THINK_END, self.think_end))
                             extra = self.tok.encode(close_text, parse_special=True)
                             if max_new - n - len(extra) >= 1:
+                                close_retry_started = True
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
                                 parser._force_think_end = True
@@ -10451,6 +10466,11 @@ class Service:
             for ev in cut(parser.finish(finish)):
                 answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
                 yield "event", ev
+        if stop_diag:
+            print(f"[strata] stop diagnostic final: request={request_id} finish={finish} "
+                  f"reasoning_fallback={getattr(parser, 'reasoning_fallback_used', False)} "
+                  f"close_retry_attempted={close_retried} close_retry_started={close_retry_started} answered={answered} "
+                  f"client_stop={stops is not None and stops.hit is not None}", flush=True)
         for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is
             answered = answered or ev.kind in ("content", "tool_start", "tool_call") and bool((ev.text or "").strip() or ev.kind != "content")
             yield "event", ev
