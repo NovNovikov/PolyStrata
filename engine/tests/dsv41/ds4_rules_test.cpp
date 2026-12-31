@@ -30,6 +30,29 @@ int g_fail = 0;
         }                                                                                            \
     } while (0)
 
+void test_physical_expert_copy_margin() {
+    using namespace strata::ds4;
+    constexpr uint64_t GiB = 1ull << 30;
+    CHECK(kRamMargin == 3*GiB, "exact three-GiB physical reserve");
+    CHECK(expert_copy_budget(kRamMargin-1,0,1e300)==0,"sub-margin room zero");
+    CHECK(expert_copy_budget(kRamMargin,0,1e300)==0,"exact margin room zero");
+    CHECK(expert_copy_budget(kRamMargin+1,0,1e300)==1,"one byte over margin");
+    CHECK(expert_copy_budget(10*GiB,0,6*GiB)==6*GiB,"commit cap stays binding");
+    CHECK(expert_copy_budget(10*GiB,GiB,1e300)==8*GiB,"reserved huge pages additive");
+    CHECK(expert_copy_budget(~uint64_t{0},0,6*GiB)==6*GiB,"unknown physical RAM preserves commit cap");
+    CHECK(!copy_all_fits(7*GiB,10*GiB-1,kRamMargin,1e300),"auto one byte below fit");
+    CHECK(copy_all_fits(7*GiB,10*GiB,kRamMargin,1e300),"auto exact fit");
+    CHECK(!copy_all_fits(7*GiB,10*GiB,kRamMargin,7*GiB-1),"auto respects commit");
+    CHECK(!copy_all_fits(7*GiB,~uint64_t{0},kRamMargin,1e300),"auto unknown physical RAM still disabled");
+
+    // Synthetic decimal-GB scenario from the allocation log, not a hardware measurement.
+    constexpr uint64_t available = 119000000000ull, copies = 107400000000ull, backing = 4490000000ull;
+    CHECK(expert_copy_budget(available,0,1e300)>=copies+backing,"complete CPU complement plus original tail fit physically");
+    CHECK(expert_copy_budget(available-copies,0,1e300)>=backing,"late spare fits same tail");
+    CHECK(double(available)-double(8*GiB)<copies+backing,"previous margin would not admit both");
+    CHECK(expert_copy_budget(available-copies,0,backing-1)<backing,"late Windows commit restriction still applies");
+}
+
 void test_semantic_read_tail() {
     using namespace strata::ds4;
     CHECK(semantic_read_only_tail(true,false,false),"read/no marks/no loaded drafter");
@@ -450,6 +473,7 @@ void test_dspark_head_prefix_width() {
 }  // namespace
 
 int main() {
+    test_physical_expert_copy_margin();
     test_semantic_read_tail();
     test_11671_partial_wmma_tile_zero_fill();
     test_11479_dspark_cli_order();

@@ -23,7 +23,7 @@ window, layers and KV state stay full width. Only the unused output-head rows,
 their Markov steps, sampling and confidence are omitted. The target verifier,
 seed/counter, confidence cut and checkpoint format are not changed. The semantic checkpoint
 lookup identity already includes DS4 environment settings: turning this
-option on or off uses a different identity. No existing checkpoints are
+option on or off uses a different identity; absent and disabled/invalid values share the off identity. No existing checkpoints are
 erased by the switch.
 
 Timing-based DSpark backoff is unchanged. On the tight-VRAM profile (up to

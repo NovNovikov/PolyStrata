@@ -163,6 +163,14 @@ def semantic_capable(engine):
             and str((getattr(engine,"info",None) or {}).get("dsv41_checkpoints"))=="1")
 
 
+def cache_prompt_capable(engine):
+    """Serial worker accepts dck=off independently of whether a Store is enabled."""
+    return semantic_capable(engine) or (
+        getattr(engine,"dsv41_engine",False) is True and not getattr(engine,"batch",0)
+        and getattr(engine,"dsv41_multi",0)<=1
+        and str((getattr(engine,"info",None) or {}).get("dsv41_cache_prompt"))=="1")
+
+
 def semantic_vision_capable(engine):
     return semantic_capable(engine) and str((getattr(engine,"info",None) or {}).get("dsv41_vision_checkpoints"))=="1"
 

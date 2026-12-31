@@ -33,6 +33,7 @@
 #include "ds4_pcie.hpp"
 #include "ds4_path_policy.hpp"
 #include "ds4_pool.hpp"
+#include "ds4_tail_ram.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
 #if defined(STRATA_GPU_METAL)
@@ -1563,7 +1564,6 @@ struct Model::Impl {
     bool file_experts = false;
     bool views = true;   // false: the shards' views are dropped after the load (DS4_NO_VIEW=1)
     uint64_t warm_bytes = 0;
-    static constexpr uint64_t kRamMargin = 8ull << 30;   // RAM left to the rest (the system, the page cache's churn)
     uint8_t* file_part(const Layer& l, int e) const {
         return pk.maps[(size_t) l.region_file[(size_t) e]].first + l.region_off[(size_t) e];
     }
@@ -1684,6 +1684,7 @@ struct Model::Impl {
     struct Swap {
         int layer = 0, in = -1, out = -1;
         int ram = -1;   // (copy_mode, `in` held in RAM) the spare slot `out` is copied into from VRAM
+        bool publish=true; // strict RAM: failed transfer keeps both original owners
     };
     static constexpr int kMaxSwaps = 8;
     // the swap rule: a CPU-lane expert in when its heat passes the coldest VRAM one's x margin + bonus; heat x decay
@@ -1756,6 +1757,7 @@ struct Model::Impl {
     bool zc_copy = true;               // DS4_STORE_STAGE=0: the expert kernels read the arena over PCIe themselves
     bool in_ram(const Layer& l, int e) const {   // (DISK_SKIP_W) expert e's pages in RAM now
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
+        if (strict_no_disk()) return l.slot[(size_t)e]>=0 || l.peer_dev[(size_t)e]>=0;
         if (l.lay.fmt == gg::kFmtMXFP4) {
             for (int r = 0; r < 3; ++r)
                 if (!os::in_ram(mx_mat(l, e, r), mx_part_bytes(l, r))) return false;
@@ -1899,6 +1901,20 @@ struct Model::Impl {
 #endif
     }
     bool copy_mode = false;
+    std::atomic<bool> strict_experts_ready{false};
+    mutable std::atomic<uint64_t> strict_file_attempts{0};
+    bool strict_no_disk() const { return strict_experts_ready.load(std::memory_order_acquire); }
+    bool strict_block_file(const char* where,int layer,int expert) const {
+        if(!strict_no_disk())return false;
+        strict_file_attempts.fetch_add(1,std::memory_order_relaxed);
+        std::fprintf(stderr,"ds4: strict full RAM: blocked expert file access (%s, layer %d expert %d); no mmap/SSD fallback\n",where,layer,expert);
+        return true;
+    }
+    [[noreturn]] void strict_tail_fatal(const char* why) const {
+        std::fprintf(stderr,"ds4: strict full RAM: %s; model state cannot be recovered safely without expert-file I/O; restart worker\n",why);
+        std::fflush(stderr);
+        std::exit(3);
+    }
     std::vector<std::array<uint8_t*, 2>> ram_part;   // slot -> its parts
     std::vector<std::array<size_t, 4>> cp_lay;       // layer -> part offsets of gate, up, down rows; a part's bytes
     std::vector<int> copy_spare;                      // layer -> its spare slot (-1: none)
@@ -2956,6 +2972,7 @@ struct Model::Impl {
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0)   // (a copy with NH > 1: part 0's rows only - whole: read_mx)
             return copy_mode ? ram_part[(size_t) l.ram[(size_t) e]][0] + cp_lay[(size_t) l.il][(size_t) r]
                              : ram_slots[(size_t) l.ram[(size_t) e]] + l.lay.trellis[r];
+        if(strict_block_file("CPU matrix",l.il,e))strict_tail_fatal("missing CPU expert copy");
         return pk.at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r]);
     }
     size_t mx_part_bytes(const Layer& l, int r) const {   // (its type's)
@@ -2997,6 +3014,7 @@ struct Model::Impl {
         return read_mx_file(l, e, blob);
     }
     bool read_mx_file(const Layer& l, int e, uint8_t* blob) const {   // (the movers: never a slot that may change)
+        if(strict_block_file("read_mx_file",l.il,e))return false;
         for (int r = 0; r < 3; ++r)
             if (!pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
                             blob + l.lay.trellis[r]))
@@ -3127,6 +3145,17 @@ struct Model::Impl {
             if (!pk.load(o.pack, err)) return false;
         }
         g.from(pk);
+        if(full_expert_copy_required() && !o.vision_only) {
+            const char* sg=std::getenv("DS4_STORE_GB");
+            if((sg?std::atof(sg):o.ssd_cache_gb)>0.0) {
+                err="--mmap-experts off (full CPU copies) is incompatible with a positive demand store; set --ssd-cache 0 / remove DS4_STORE_GB or choose --mmap-experts auto";
+                return false;
+            }
+            if(check_swaps || std::getenv("DS4_CHECK_LEND") || ds4_dbg("DS4_DBG_SLOTS")){
+                err="--mmap-experts off (full CPU copies) cannot read experts for DS4_CHECK_SWAPS / DS4_CHECK_LEND / DS4_DBG_SLOTS after load; unset these file-verification options";
+                return false;
+            }
+        }
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
             err = (!o.model.empty() ? o.model : (o.pack + "/ds4.txt")) + ": incomplete geometry";
             return false;
@@ -3196,6 +3225,15 @@ struct Model::Impl {
             peer_ids.assign(ids.begin() + 1, ids.end());
             ids.resize(1);
         }
+        const bool strict_peers=full_expert_copy_required() && !peer_ids.empty() && !o.vision_only;
+        if(strict_peers && (o.seqs>1 || o.threads)){
+            err="--mmap-experts off with peer helper GPUs requires --parallel 1 and --threads off (host-routed peer experts)";
+            return false;
+        }
+        if(strict_peers) {
+            sync_decode=true; // async mailbox does not dispatch peer experts
+            std::fprintf(stderr,"ds4: strict full RAM: peer helper experts require serial host routing (effective TP=1, no threaded windows)\n");
+        }
         devs.resize(ids.size());
         if (prof_on) prof_pool.resize((size_t) ndev);
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -3250,7 +3288,7 @@ struct Model::Impl {
         }
         // the groups' width: o.tp, less while the experts' blocks do not split in it (a member takes n_ff / tp of each
         // expert: the down's inputs in whole blocks - a GGUF's 256-value types split n_ff 2304 in 1, 3 or 9 parts)
-        int tp = o.tp;
+        int tp = strict_peers?1:o.tp;
         if (pk.gguf && tp > 1) {
             int blk = 32;
             for (const auto& kv : pk.t) {
@@ -3273,7 +3311,7 @@ struct Model::Impl {
         // experts' room); threads mode for the windows (decode) where a group is 2 wide or more or --threads on, the
         // prompt path (its own thread a GPU) as asked for - also where the experts' blocks took the groups' width down
         // to 1 (a 256-value type's: Maya's quants), which left every prompt in windows of 16
-        par = o.threads || tp > 1;
+        par = strict_peer_threaded(strict_peers,o.threads,tp);
         // the chunked (layer-major) prompt path: with --tp / --threads as before; --prefill-chunk N (N > 0) or
         // kChunkedPromptDefault bring it to a single card's default run too (a host thread a GPU for the prompt only;
         // decode stays as asked).  --prefill-chunk 0 keeps the windows of 16 (DS4_WINDOWS=1 the same).  Off by default
@@ -3351,6 +3389,9 @@ struct Model::Impl {
         const char* dc = std::getenv("DS4_CHUNK");   // (tests: down to 16, a short prompt in several chunks)
         if (dc != nullptr) chunk = prompt_par ? std::atoi(dc) : 0;
         else if (chunk > 0 && o.prefill_chunk < 0) chunk = chunk_default(chunk);
+        if(strict_peers && chunk>0) {
+            chunk=0;std::fprintf(stderr,"ds4: strict full RAM: peer helper experts use host-routed windows of %d; chunked flow has no peer source\n",kWin);
+        }
         if (const char* v = std::getenv("DS4_CHUNK_MIN")) chunk_min = std::max(1, std::atoi(v));
         one_gpu_path();   // (the devices, their groups and the helper GPU known: before the recent slots' count)
         // (Strata: a GGUF's 32 while the lane is on, DS4_STREAM=1, and streamed experts land in them, DS4_LAND - the
@@ -4223,9 +4264,10 @@ struct Model::Impl {
             if (avail == ~uint64_t{0}) warm_bytes = (uint64_t) need;
             if (store_gb() > 0) warm_bytes = 0;   // (the store is the RAM tier: nothing to warm in the OS cache)
             std::fprintf(stderr,
-                         "ds4: the experts VRAM leaves over (~%.1f GB) are read in place from the model's files%s "
+                         "ds4: the experts VRAM leaves over (~%.1f GB) %s%s "
                          "(%.1f GB of RAM free to keep them: the most-routed %.1f GB read ahead; prompts in chunks of %d)\n",
-                         need / 1e9, o.mmap_experts > 0 ? " (--mmap-experts on)"
+                         need / 1e9, full_expert_copy_required() ? "must be copied into RAM at load" : "are read in place from the model's files",
+                         o.mmap_experts > 0 ? " (--mmap-experts on)"
                                      : pk.gguf ? " (--mmap-experts off copies them into RAM)" : ", not copied into RAM",
                          avail == ~uint64_t{0} ? 0.0 : avail / 1e9, warm_bytes / 1e9, chunk);
         }
@@ -4269,6 +4311,7 @@ struct Model::Impl {
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
         if (!load_experts(err)) return false;
+        if(!finalize_strict_tail_chunk(err))return false;
         if (pk.gguf) make_pools();
         if (chunk > 0) {
             // the CPU lane's parts pinned (the chunks stream them to the GPUs by DMA), each layer's virtual slots
@@ -4452,6 +4495,25 @@ struct Model::Impl {
             store->set_pfds(pk.pfds);
             views = false;
             std::fprintf(stderr, "ds4: no view of the model's files after the load: unbuffered reads at the drive's rate\n");
+        }
+        if(full_expert_copy_required()) {
+            for(const Layer& l:L) for(int e=0;e<l.n_exp;++e) {
+                if(l.slot[(size_t)e]>=0 || l.peer_dev[(size_t)e]>=0)continue;
+                const int cs=l.ram.empty()?-1:l.ram[(size_t)e];
+                bool valid=copy_mode && l.lay.fmt==gg::kFmtMXFP4 && cs>=0 && (size_t)cs<ram_part.size();
+                if(valid)for(int x=0;x<NH;++x)valid=valid && ram_part[(size_t)cs][(size_t)x]!=nullptr;
+                if(!valid) {
+                    err="--mmap-experts off: full RAM copy invariant failed at startup, layer "+std::to_string(l.il)+" expert "+std::to_string(e);
+                    return false;
+                }
+            }
+#if defined(STRATA_METAL)
+            if(std::getenv("DS4_ZC"))
+                std::fprintf(stderr,"ds4: strict full RAM: optional Metal CPU-expert zero-copy disabled; resident GPU experts and exact CPU copies retained\n");
+            if(la_enabled())std::fprintf(stderr,"ds4: strict full RAM: Metal file lookahead disabled (no file-backed routed experts)\n");
+#endif
+            strict_experts_ready.store(true,std::memory_order_release);
+            std::fprintf(stderr,"ds4: strict full RAM: every non-VRAM expert has a CPU copy; post-load expert-file access blocked (Engram unchanged)\n");
         }
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
         if (chunk > 0) (void) pick_flow_min();   // (the startup line)
@@ -5098,6 +5160,22 @@ struct Model::Impl {
                     for (int r = 0; r < 3; ++r)
                         ok = ok && cudaMemcpyAsync(dst + l.lay.trellis[r], mat_r(r), mx_part_bytes(l, r),
                                                    cudaMemcpyHostToDevice, cs) == cudaSuccess;
+            } else if(strict_no_disk() && src==nullptr && copy_mode && NH>1 && !l.ram.empty() && l.ram[(size_t)e]>=0) {
+                const size_t ffh=(size_t)g.ff/l.nm;
+                for(int r=0;r<2;++r) {
+                    const size_t rb=mx_row_b(l,r);
+                    for(int X=0;X<NH;++X) {
+                        const RowSlice rows=split_rows(g.ff,NH,X,(size_t)m*ffh,ffh);
+                        if(rows.n)ok=ok && cudaMemcpyAsync(dst+l.hlay.trellis[r]+rows.dst*rb,
+                            mx_part_ptr(l,e,r,X)+rows.src*rb,rows.n*rb,cudaMemcpyHostToDevice,cs)==cudaSuccess;
+                    }
+                }
+                const int qt=gg::expert_type(l.lay,2);
+                const size_t dr=gg::type_row_bytes(qt,g.ff),dh=gg::type_row_bytes(qt,(int)ffh);
+                const size_t nr=(size_t)g.dim/NH;
+                for(int X=0;X<NH;++X)
+                    ok=ok && cudaMemcpy2DAsync(dst+l.hlay.trellis[2]+(size_t)X*nr*dh,dh,
+                        mx_part_ptr(l,e,2,X)+(size_t)m*dh,dr,dh,nr,cudaMemcpyHostToDevice,cs)==cudaSuccess;
             } else {
                 const int ffh = g.ff / l.nm;
                 const size_t gr = gg::type_row_bytes(gg::expert_type(l.lay, 0), g.dim),
@@ -5221,6 +5299,7 @@ struct Model::Impl {
     // reading them in the background in large requests, where the copies alone fault the pages in a few at a time -
     // at most DS4_READAHEAD_MB (2048) beyond the batch being copied; each region by its layer's first member alone
     void read_ahead(const Streamer& S, int di, const std::atomic<bool>& stop) const {
+        if(strict_no_disk())return;
         static const double cap = (std::getenv("DS4_READAHEAD_MB") ? std::atof(std::getenv("DS4_READAHEAD_MB")) : 2048.0) *
                                   1048576.0;
         std::deque<std::pair<size_t, double>> issued;   // (batch, bytes) not yet copied
@@ -5389,7 +5468,7 @@ struct Model::Impl {
             return;
         }
         if (in_ram && store_blob == nullptr &&
-            (ram_pinned ||
+            ((strict_no_disk()?strict_pinned_matrix_source(ram_pinned,copy_mode,NH):ram_pinned) ||
              (copy_mode && NH == 1 && (size_t) l.ram[(size_t) e] < zc_slot.size() &&
               zc_slot[(size_t) l.ram[(size_t) e]] != 0))) {   // (DMA'd from where it lies)
             const uint8_t* p = copy_mode ? ram_part[(size_t) l.ram[(size_t) e]][0]
@@ -5437,6 +5516,8 @@ struct Model::Impl {
         for (int r = 0; r < 3; ++r) {
             const uint64_t off = l.mx_off[r] + (uint64_t) e * l.mx_stride[r] + mx_read_off(l, mi, r);
             it.src[r] = sb + (in_ram || hit ? 0 : off % os::kDirectAlign);
+            if(strict_no_disk() && in_ram && copy_mode && store_blob==nullptr)
+                it.src[r]+=staged_member_offset(true,mx_read_off(l,mi,r));
             sb += flow_region(r);
         }
         it.left.store(in_ram && copy_mode && store_blob == nullptr ? 3 * NH : 3, std::memory_order_relaxed);
@@ -5570,6 +5651,10 @@ struct Model::Impl {
                 }
                 if (wait) break;
             }
+            if (strict_no_disk() && (it.direct || it.stage>=0) && it.ram==nullptr) {
+                strict_block_file("prefill flow",it.il,it.e);
+                err="strict full RAM: lent expert has no verified RAM source";return false;
+            }
             if (it.direct) {
                 const size_t R = (size_t) c.ring_n, r = c.n_read % R;
                 if (c.n_read >= R) {   // the slot's last use has to be computed - and finished: the CPU writes it
@@ -5597,7 +5682,8 @@ struct Model::Impl {
                     j.left = &it.left;
                     j.bad = &it.bad;
                     j.mem = it.ram != nullptr ? it.ram + lay.trellis[q] : nullptr;
-                    j.map = pk.at(l.mx_file[q], j.off);
+                    if(strict_no_disk()){j.fd=j.dfd=os::kBadFd;j.map=nullptr;}
+                    else j.map = pk.at(l.mx_file[q], j.off);
                     j.keep = it.keep != nullptr ? it.keep + lay.trellis[q] : nullptr;
                 }
                 c.io->push(jobs, nj);
@@ -5639,7 +5725,8 @@ struct Model::Impl {
                     j.left = &it.left;
                     j.bad = &it.bad;
                     j.mem = it.ram != nullptr ? it.ram + l.lay.trellis[r] + mx_read_off(l, it.mi, r) : nullptr;
-                    j.map = pk.at(l.mx_file[r], j.off);
+                    if(strict_no_disk()){j.fd=j.dfd=os::kBadFd;j.map=nullptr;}
+                    else j.map = pk.at(l.mx_file[r], j.off);
                     j.keep = it.keep != nullptr ? it.keep + l.lay.trellis[r] : nullptr;
                     sb += flow_region(r);
                 }
@@ -6243,7 +6330,7 @@ struct Model::Impl {
     // like a VRAM one (no CPU lane, no second pass).  false: not mappable / the cap is reached (the CPU lane has it).
     bool zc_try(Layer& l, int e) {
         static const bool on = std::getenv("DS4_ZC") != nullptr;   // (measured: no faster than the CPU lane - cold pages come from the SSD either way)
-        if (!on || l.lay.fmt != gg::kFmtMXFP4 || l.nm != 1 || l.vm.empty()) return false;
+        if (strict_no_disk() || !on || l.lay.fmt != gg::kFmtMXFP4 || l.nm != 1 || l.vm.empty()) return false;
         if (l.vm[(size_t) e][0].raw != nullptr) return true;
         uint64_t a[3];
         for (int r = 0; r < 3; ++r) {
@@ -6373,9 +6460,7 @@ struct Model::Impl {
     }
 
     double expert_copy_room(uint64_t avail, uint64_t pool = 0) const {
-        const double physical = avail == ~uint64_t{0} ? 1e300 :
-            std::max(0.0, double(avail) - double(kRamMargin)) + double(pool);
-        return std::min(physical, commit_room());
+        return expert_copy_budget(avail, pool, commit_room());
     }
 
     void allocate_tail_backup(Dev& d, size_t cap) {
@@ -7044,6 +7129,22 @@ struct Model::Impl {
         return true;
     }
 
+    bool resize_auto_tail_backup(Dev& d,size_t keep) {
+        const size_t old=d.tail_bak_cap;
+        if(!d.tail_bak || keep>=old)return false;
+        if(d.tail_bak_pinned) {
+            if(cudaSetDevice(d.id)!=cudaSuccess || cudaHostUnregister(d.tail_bak)!=cudaSuccess) {
+                (void)cudaGetLastError();return false;
+            }
+            d.tail_bak_pinned=false;
+        }
+        os::anon_free(d.tail_bak,old);
+        d.tail_bak=nullptr;
+        d.tail_bak_cap=d.tail_bak_b0=d.tail_bak_len=d.tail_bak_cov_b0=0;
+        d.tail_step_clean.clear();
+        if(keep)allocate_tail_backup(d,keep); // old allocation was released first
+        return true;
+    }
     bool release_auto_tail_backup_for_ram(double deficit) {
         if (std::getenv("DS4_TAIL_RAM_BAK") != nullptr) return false;
         Dev* chosen=nullptr;
@@ -7054,21 +7155,147 @@ struct Model::Impl {
                 chosen=&d;
         }
         if (!chosen) return false;
-        if (chosen->tail_bak_pinned) {
-            if (cudaSetDevice(chosen->id)!=cudaSuccess || cudaHostUnregister(chosen->tail_bak)!=cudaSuccess) {
-                (void)cudaGetLastError();
-                return false;
-            }
-            chosen->tail_bak_pinned=false;
+        const size_t old=chosen->tail_bak_cap;
+        const size_t keep=tail_after_reclaim(chosen->tail_bytes,chosen->tail_step,old,deficit);
+        if(!resize_auto_tail_backup(*chosen,keep))return false;
+        std::fprintf(stderr,"ds4: --mmap-experts off: host tail backup CUDA%d %.3f -> %.3f GB "
+                             "(only complete RAM-backed tail steps may be borrowed)\n",
+                     chosen->id,double(old)/1e9,double(chosen->tail_bak_cap)/1e9);
+        return true;
+    }
+
+    size_t strict_vision_backing(size_t di,size_t cap) const {
+        if(di!=0 || img_tok<0 || !vt.lazy() || o.vision_mode=="cpu" || vt.device_bytes()>SIZE_MAX-4096)return 0;
+        const Dev& d=devs[di];
+        return tail_needed_backing(d.tail_bytes,d.tail_step,cap,vt.device_bytes()+4096);
+    }
+    // Decide the exact useful suffix after the real CPU complement has been
+    // allocated. No second arena and no speculative backup for an own-scratch
+    // prompt that fits above the configured free-VRAM reserve.
+    void reserve_strict_tail_surplus(size_t di,int requested,int own) {
+        Dev& d=devs[di];
+        if(!d.tail || d.tail_bak || !d.tail_step)return;
+        const double spare=expert_copy_room(ram_avail(),0);
+        const size_t cap=tail_whole_steps(d.tail_bytes,d.tail_step,
+            spare>=double(d.tail_bytes)?d.tail_bytes:size_t(std::max(0.0,spare)));
+        size_t keep=strict_vision_backing(di,cap);
+        if(requested>own && di<chunks.size() && chunks[di] && chunks[di]->borrow) {
+            Chunk& c=*chunks[di];
+            const int legal=tail_chunk_limit(requested,d.tail_bytes,d.tail_step,cap,[&](int C){return lay_chunk(c,C,nullptr,2);});
+            if(legal>own)keep=std::max(keep,tail_needed_backing(d.tail_bytes,d.tail_step,cap,lay_chunk(c,legal,nullptr,2)));
         }
-        std::fprintf(stderr,
-            "ds4: --mmap-experts off: give back %.3f GB of automatic host tail backup on CUDA%d "
-            "(expert copies take precedence, VRAM borrowing remains active)\n",
-            double(chosen->tail_bak_cap)/1e9,chosen->id);
-        os::anon_free(chosen->tail_bak,chosen->tail_bak_cap);
-        chosen->tail_bak=nullptr;
-        chosen->tail_bak_cap=chosen->tail_bak_b0=chosen->tail_bak_len=chosen->tail_bak_cov_b0=0;
-        chosen->tail_step_clean.clear();
+        if(keep)allocate_tail_backup(d,keep);
+        if(d.tail_bak_cap)std::fprintf(stderr,"ds4: --mmap-experts off: reserved %.3f GB host tail backup on CUDA%d from actual CPU-copy surplus for a legal prompt/vision loan\n",
+                                       d.tail_bak_cap/1e9,d.id);
+    }
+
+    bool trim_strict_tail_backups(std::string& err) {
+        if(std::getenv("DS4_TAIL_RAM_BAK")!=nullptr)return true; // explicit requests retain their original contract
+        bool changed;
+        do {
+            changed=false;
+            for(size_t di=0;di<devs.size();++di) {
+                Dev& d=devs[di];
+                if(!d.tail_bak)continue;
+                bool borrows=chunk>0 && di<chunks.size() && chunks[di] && chunks[di]->borrow;
+                size_t keep=strict_vision_backing(di,d.tail_bak_cap);
+                if(borrows) {
+                    const size_t need=tail_needed_backing(d.tail_bytes,d.tail_step,d.tail_bak_cap,lay_chunk(*chunks[di],chunk,nullptr,2));
+                    if(!need){chunk=0;changed=true;borrows=false;}
+                    else keep=std::max(keep,need);
+                }
+                if(keep>=d.tail_bak_cap)continue;
+                const size_t old=d.tail_bak_cap;
+                if(!resize_auto_tail_backup(d,keep)) {
+                    err="strict full RAM: could not safely release unused automatic tail backup";return false;
+                }
+                std::fprintf(stderr,"ds4: strict full RAM: CUDA%d retained only useful tail backing %.3f -> %.3f GB\n",d.id,old/1e9,d.tail_bak_cap/1e9);
+                if(borrows && d.tail_bak_cap<keep) {
+                    const int legal=tail_chunk_limit(chunk,d.tail_bytes,d.tail_step,d.tail_bak_cap,[&](int C){return lay_chunk(*chunks[di],C,nullptr,2);});
+                    if(legal<chunk){chunk=legal;changed=true;}
+                }
+            }
+        }while(changed);
+        return true;
+    }
+    bool finalize_strict_tail_chunk(std::string& err) {
+        if(!full_expert_copy_required())return true;
+        if(chunk<=0)return trim_strict_tail_backups(err);
+        const int requested=chunk;
+        std::vector<int> backed(chunks.size(),requested),own(chunks.size());
+        int backed_all=requested,possible=requested;
+        for(size_t di=0;di<chunks.size();++di){
+            if(!chunks[di] || !chunks[di]->borrow)continue;
+            Dev& d=devs[di];Chunk& c=*chunks[di];
+            backed[di]=tail_chunk_limit(requested,d.tail_bytes,d.tail_step,d.tail_bak_cap,
+                                          [&](int C){return lay_chunk(c,C,nullptr,2);});
+            if(backed[di]<requested && !gpu_integrated(d.id) && !commit_charged(d)) {
+                size_t fr=0,tot=0;
+                if(cudaSetDevice(d.id)==cudaSuccess && mem_info(&fr,&tot)==cudaSuccess) {
+                    // Preserve requested free VRAM and a small margin for later
+                    // flow table allocation. Never displace resident experts.
+                    const size_t reserve=(size_t)std::max<int64_t>(0,o.reserve_mib)<<20;
+                    constexpr size_t margin=size_t{16}<<20;
+                    size_t budget=fr>reserve && fr-reserve>margin?fr-reserve-margin:0;
+                    const double commit=commit_room();
+                    if(commit<double(budget))budget=size_t(std::max(0.0,commit));
+                    own[di]=own_chunk_limit(requested,budget,[&](int C){return lay_chunk(c,C,nullptr,2);});
+                }
+            }
+            if(!d.tail_bak) {
+                reserve_strict_tail_surplus(di,requested,own[di]);
+                backed[di]=tail_chunk_limit(requested,d.tail_bytes,d.tail_step,d.tail_bak_cap,
+                                      [&](int C){return lay_chunk(c,C,nullptr,2);});
+            }
+            backed_all=std::min(backed_all,backed[di]);
+            possible=std::min(possible,std::max(backed[di],own[di]));
+            std::fprintf(stderr,"ds4: strict full RAM: CUDA%d VRAM tail %.3f GB, RAM backup %.3f GB, safe backed chunk <= %d tokens, own room <= %d\n",
+                         d.id,d.tail_bytes/1e9,d.tail_bak_cap/1e9,backed[di],own[di]);
+        }
+        chunk=backed_all;
+        std::vector<uint8_t*> rows(chunks.size(),nullptr);
+        if(possible>backed_all) {
+            bool ok=true;
+            for(size_t di=0;di<chunks.size() && ok;++di)if(backed[di]<possible) {
+                Dev& d=devs[di];Chunk& c=*chunks[di];
+                std::string alloc_err;
+                ok=dalloc(d,rows[di],lay_chunk(c,possible,nullptr,2),alloc_err);
+                if(!ok){
+                    (void)cudaGetLastError();
+                    if(alloc_err.starts_with("zeroing")){err=alloc_err;return false;} // CUDA state is not known
+                    std::fprintf(stderr,"ds4: strict full RAM: own prompt scratch unavailable: %s\n",alloc_err.c_str());
+                }
+            }
+            if(ok) {
+                chunk=possible;
+                for(size_t di=0;di<chunks.size();++di)if(rows[di]) {
+                    Chunk& c=*chunks[di];c.borrow=false;c.C=chunk;
+                    const size_t n=lay_chunk(c,chunk,rows[di],2);
+                    std::fprintf(stderr,"ds4: strict full RAM: CUDA%d owns %.3f GB prompt scratch above VRAM reserve; no tail loan needed\n",devs[di].id,n/1e9);
+                }
+            } else for(size_t di=0;di<chunks.size();++di)if(rows[di]) {
+                Dev& d=devs[di];Chunk& c=*chunks[di];
+                if(cudaSetDevice(d.id)!=cudaSuccess || cudaFree(rows[di])!=cudaSuccess) {
+                    err="strict full RAM: cannot release optional own prompt scratch";return false;
+                }
+                const auto it=std::find(d.allocs.begin(),d.allocs.end(),(void*)rows[di]);
+                if(it!=d.allocs.end())d.allocs.erase(it);
+                d.scratch-=align256(lay_chunk(c,possible,nullptr,2));
+                rows[di]=nullptr;
+            }
+        }
+        if(!trim_strict_tail_backups(err))return false;
+        if(chunk==0)for(size_t di=0;di<rows.size();++di)if(rows[di]) {
+            Dev& d=devs[di];Chunk& c=*chunks[di];
+            if(cudaSetDevice(d.id)!=cudaSuccess || cudaFree(rows[di])!=cudaSuccess) {
+                err="strict full RAM: cannot release unused own prompt scratch";return false;
+            }
+            const auto it=std::find(d.allocs.begin(),d.allocs.end(),(void*)rows[di]);
+            if(it!=d.allocs.end())d.allocs.erase(it);
+            d.scratch-=align256(lay_chunk(c,possible,nullptr,2));
+        }
+        if(chunk==0)std::fprintf(stderr,"ds4: strict full RAM: no safe backed or own prompt scratch; prefill uses unborrowed windows of %d (no expert-file restore)\n",kWin);
+        else if(chunk<requested)std::fprintf(stderr,"ds4: strict full RAM: prompt chunk %d -> %d to fit safe scratch; context unchanged\n",requested,chunk);
         return true;
     }
 
@@ -7219,20 +7446,20 @@ struct Model::Impl {
         double budget = o.mmap_experts == 0 ? std::min(all, can) : auto_copy_all && all <= can ? all : 0.0;   // (auto: all or none)
         if (const char* v = std::getenv("DS4_COPY_GB")) budget = std::atof(v) * 1e9;
         if (o.mmap_experts < 0 && auto_copy_all && all > can)
-            std::fprintf(stderr, "ds4: the CPU lane's experts (%.1f GB) do not all fit the RAM this process can get now (%.1f GB beside %.0f GB for "
-                                 "the rest): read in place from the model's files (--mmap-experts off copies what fits)\n", all / 1e9, can / 1e9, kRamMargin / 1e9);
+            std::fprintf(stderr, "ds4: the CPU lane's experts (%.1f GB) do not all fit the RAM this process can get now (%.1f GB beside %.0f GiB for "
+                                 "the rest): read in place from the model's files (--mmap-experts off copies what fits)\n", all / 1e9, can / 1e9, double(kRamMargin) / double(1ull << 30));
         if (o.mmap_experts == 0 && all > can)
             std::fprintf(stderr, "ds4: --mmap-experts off: the CPU lane's experts (%.1f GB) do not all fit the RAM this "
-                                 "process can get (%.1f GB beside %.0f GB for the rest) - the most-routed copied, the "
-                                 "others read in place\n", all / 1e9, can / 1e9, kRamMargin / 1e9);
+                                 "process can get (%.1f GB beside %.0f GiB for the rest) - the most-routed copied, the "
+                                 "others read in place\n", all / 1e9, can / 1e9, double(kRamMargin) / double(1ull << 30));
         if (auto_copy_all && budget > 0)
-            std::fprintf(stderr, "ds4: --mmap-experts auto: the CPU lane's experts (%.1f GB) fit the RAM this process can get (%.1f GB beside %.0f GB for "
-                                 "the rest): copied in at load, no demand store (--mmap-experts on keeps them in place)\n", all / 1e9, can / 1e9, kRamMargin / 1e9);
+            std::fprintf(stderr, "ds4: --mmap-experts auto: the CPU lane's experts (%.1f GB) fit the RAM this process can get (%.1f GB beside %.0f GiB for "
+                                 "the rest): copied in at load, no demand store (--mmap-experts on keeps them in place)\n", all / 1e9, can / 1e9, double(kRamMargin) / double(1ull << 30));
         if (budget <= 0) {
             if (o.verbose)
                 std::fprintf(stderr, "ds4: the CPU lane's experts (%.1f GB) stay in place: the RAM this process can get "
-                                     "(%.1f GB beside %.0f GB for the rest) does not hold them all\n",
-                             all / 1e9, can / 1e9, kRamMargin / 1e9);
+                                     "(%.1f GB beside %.0f GiB for the rest) does not hold them all\n",
+                             all / 1e9, can / 1e9, double(kRamMargin) / double(1ull << 30));
             return true;
         }
         // NUMA parts: whole rows of each matrix, so any row count the nodes divide
@@ -7997,12 +8224,13 @@ struct Model::Impl {
             s << pline;
         }
         if (!peer_devs.empty()) cudaSetDevice(devs[0].id);
-        int nh = 0;
+        int nh = 0, copied = 0;
         size_t hb_ = 0;
         for (const Layer& l : L) {
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] < 0 && l.peer_dev[(size_t) e] < 0) {
                     ++nh;
+                    if(!l.ram.empty() && l.ram[(size_t)e]>=0)++copied;
                     hb_ += l.blob;
                 }
         }
@@ -8017,8 +8245,8 @@ struct Model::Impl {
         char line[200];
         if (copy_mode)
             std::snprintf(line, sizeof line, "ds4: %d routed experts on the CPU lane (%.1f GB): %d copied into RAM (%d NUMA "
-                                             "parts), the rest in place in the model's files; %d threads\n",
-                          nh, hb_ / 1e9, ram_held, NH, cpu_threads());
+                                             "parts), %d file-backed; %d threads\n",
+                          nh, hb_ / 1e9, copied, NH, nh-copied, cpu_threads());
         else if (file_experts)
             std::snprintf(line, sizeof line,
                           "ds4: %d routed experts on the CPU lane (%.1f GB, in place in the model's files), %d threads\n",
@@ -8067,6 +8295,7 @@ struct Model::Impl {
         return std::max(48.0, b / 1e9);
     }
     double store_gb() const {
+        if(full_expert_copy_required())return 0.0;
         static double cached = -2.0;   // (decided once: the layout of the blobs depends on it)
         if (cached > -1.5) return cached;
         double gb = o.ssd_cache_gb;
@@ -8833,6 +9062,7 @@ struct Model::Impl {
     }
 
     void reset() {
+        strict_check_recent_tables(true);
         pos = 0;
         toks.clear();
         ctoks.clear();
@@ -9614,6 +9844,7 @@ struct Model::Impl {
         // lazy on all discrete GPUs (0 MiB startup/idle VRAM; expert-tail lend supplies room when needed)
         const int64_t lazy_reserve = !use_cpu && o.vision_lazy && !integ ? std::max<int64_t>(o.reserve_mib, 0) : -1;
         if (!vt.load(vg, d.id, read, err, lazy_reserve, use_cpu)) return false;
+        if(full_expert_copy_required())vt.set_loan_policy(true,o.vision_mode!="gpu");
         if (vt.lazy())
             vt.set_lender([this](size_t bytes, uint8_t*& base, std::string& e) { return vision_lend(bytes, base, e); },
                           [this] { borrow_end(); });
@@ -9645,7 +9876,10 @@ struct Model::Impl {
         }
         std::vector<uint16_t> rows;
         int nh = 0, nw = 0;
-        if (!vt.encode(rgb, w, h, rows, nh, nw, err)) return false;
+        if (!vt.encode(rgb, w, h, rows, nh, nw, err)) {
+            if(strict_no_disk() && vt.on_loan())vt.release_device();
+            return false;
+        }
         // Immediate post-encode VRAM reclaim whenever experts were borrowed or VRAM is partial (0% decode regression);
         // keep warm ONLY when all experts fit with >= ViT + 1 GiB free or on UMA.
         if (vt.lazy() && vt.resident()) {
@@ -10040,7 +10274,7 @@ struct Model::Impl {
     std::vector<std::vector<int>> la_guess;   // per layer: the CPU-lane experts its last lookahead guessed
     long la_hit = 0, la_all = 0, la_issued = 0;
     void lookahead_prefetch(Layer& l, cudaEvent_t ev2, int la_n, const std::vector<Ent>& ents) {
-        if (l.nm != 1) return;
+        if (strict_no_disk() || l.nm != 1) return;
         static LaPool* pool = nullptr;
         static bool reg = false;
         if (pool == nullptr) {
@@ -10583,7 +10817,8 @@ struct Model::Impl {
             cudaStream_t cs = copy_st[(size_t) x.dev];
             if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
             if (l.spare_vram >= l.n_main) tail_bak_invalidate(x.dev, l.spare_vram - l.n_main);
-            ok = cudaMemcpyAsync(sat(l, x, l.spare_vram, unit(l)), l.nm > 1 ? sw_h : sw_a, unit(l),
+            const size_t n=strict_no_disk()?unit(x):unit(l);
+            ok = cudaMemcpyAsync(sat(l, x, l.spare_vram, n), l.nm > 1 ? sw_h : sw_a, n,
                                  cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                  cudaStreamSynchronize(cs) == cudaSuccess;
         }
@@ -10593,8 +10828,9 @@ struct Model::Impl {
                 const Layer& x = member(l, m);
                 cudaSetDevice(devs[(size_t) x.dev].id);
                 cudaStream_t cs = copy_st[(size_t) x.dev];
-                got = cudaMemcpyAsync(l.nm > 1 ? sw_h : sw_b, sat(l, x, l.slot[(size_t) sw.out], unit(l)),
-                                      unit(l), cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+                const size_t n=strict_no_disk()?unit(x):unit(l);
+                got = cudaMemcpyAsync(l.nm > 1 ? sw_h : sw_b, sat(l, x, l.slot[(size_t) sw.out], n),
+                                      n, cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
                       cudaStreamSynchronize(cs) == cudaSuccess;
                 if (got && l.nm > 1) half_to_blob(l, sw_h, m, sw_b);
             }
@@ -10614,6 +10850,10 @@ struct Model::Impl {
                                  cudaStreamSynchronize(cs) == cudaSuccess;
                 store->put_done(l.il, sw.out, got);
             }
+        }
+        if(strict_no_disk()) {
+            sw.publish=strict_swap_publish(ok,sw.ram>=0,sw.ram);
+            if(!sw.publish)std::fprintf(stderr,"ds4: strict full RAM: rejected failed expert swap layer %d (both original owners retained)\n",l.il);
         }
         if (check_swaps) {   // DS4_CHECK_SWAPS: the slot (and `out`'s RAM copy) against the model file, byte for byte
             std::vector<uint8_t> dev(l.blob), h(unit(l)), file(l.blob);
@@ -10746,6 +10986,7 @@ struct Model::Impl {
                          (long long) (st.swaps - s0), now_ms() - t0, cancel.load() ? 1 : 0);
     }
     void cache_tick(int T) {
+        strict_check_recent_tables();
         LegacyDiagSpan tick(LegacyMetric::CacheTick,iq_evaluation,(uint64_t)std::max(T,0));
         hot_history_tick(hp_evict, hp_clock, L, hp_decay, iq_evaluation);
         tick_begin();
@@ -10786,7 +11027,8 @@ struct Model::Impl {
         rc_upd.assign(devs.size(), nullptr);
         for (size_t di = 0; di < devs.size(); ++di) {
             cudaSetDevice(devs[di].id);
-            cudaEventCreateWithFlags(&rc_go[di], cudaEventDisableTiming);
+            if(cudaEventCreateWithFlags(&rc_go[di],cudaEventDisableTiming)!=cudaSuccess && strict_no_disk())
+                strict_tail_fatal("recent table event allocation failed");
             if (!hmap(rc_upd[di], (size_t) 2 * kRcUpd, e0)) {
                 rc_upd.clear();
                 return false;
@@ -10802,15 +11044,39 @@ struct Model::Impl {
     }
     // (stream order: one launch a device, before the next window; then rc_go there, the fills after it - a copy of
     // each entry on its own was ~10 us of the host's)
+    std::vector<uint8_t> strict_rc_tables_pending; // existing rc_go event covers the publication
+    void strict_check_recent_tables(bool wait=false) {
+        if(!strict_no_disk() || std::none_of(strict_rc_tables_pending.begin(),strict_rc_tables_pending.end(),[](uint8_t v){return v!=0;}))return;
+        int previous=0;
+        if(cudaGetDevice(&previous)!=cudaSuccess)strict_tail_fatal("cannot identify expert table publication device");
+        for(size_t di=0;di<strict_rc_tables_pending.size();++di)if(strict_rc_tables_pending[di]) {
+            if(cudaSetDevice(devs[di].id)!=cudaSuccess)strict_tail_fatal("cannot select expert table publication device");
+            const cudaError_t q=wait?cudaEventSynchronize(rc_go[di]):cudaEventQuery(rc_go[di]);
+            if(q==cudaSuccess)strict_rc_tables_pending[di]=0;
+            else if(wait || q!=cudaErrorNotReady)strict_tail_fatal("recent table publication did not complete successfully");
+        }
+        if(cudaSetDevice(previous)!=cudaSuccess)strict_tail_fatal("cannot restore expert table publication device");
+    }
     void tick_flush() {
         const std::vector<RcJob>& jobs = tick_jobs;
         bool any = !jobs.empty();
         for (const auto& u : tick_upd) any = any || !u.empty();
-        if (!any || !tab_bufs()) return;
+        if (!any)return;
+        const bool strict=strict_no_disk();
+        if(strict) {
+            for(const auto& u:tick_upd)
+                if(!strict_table_batch_fits(u.size(),kRcUpd))strict_tail_fatal("recent table updates exceed complete publication capacity");
+            strict_check_recent_tables();
+            strict_rc_tables_pending.resize(devs.size(),0);
+        }
+        if(!tab_bufs()) {
+            if(strict_no_disk())strict_tail_fatal("recent table buffer allocation failed");
+            return;
+        }
         for (size_t di = 0; di < devs.size(); ++di) {
             const std::vector<unsigned long long>& u = tick_upd[di];
             if (u.empty() && jobs.empty()) continue;
-            cudaSetDevice(devs[di].id);
+            if(cudaSetDevice(devs[di].id)!=cudaSuccess && strict)strict_tail_fatal("recent table publication device selection failed");
             const int n = (int) std::min<size_t>(u.size() / 2, (size_t) kRcUpd);
             if (n > 0) {
                 // tab_set reads this host-mapped input only when it eventually executes. Before every overwrite,
@@ -10823,17 +11089,25 @@ struct Model::Impl {
                                  cudaGetErrorString(update_sync));
                     std::abort();
                 }
+                if(strict && strict_rc_tables_pending[di]) {
+                    if(cudaEventQuery(rc_go[di])!=cudaSuccess)strict_tail_fatal("previous recent table publication not confirmed");
+                    strict_rc_tables_pending[di]=0;
+                }
                 std::memcpy(rc_upd[di], u.data(), (size_t) n * 16);
-                tab_set(rc_upd[di], n, devs[di].st);
+                if(strict) {
+                    if(!tab_set_checked(rc_upd[di],n,devs[di].st))strict_tail_fatal("recent table publication launch failed");
+                    strict_rc_tables_pending[di]=1;
+                } else tab_set(rc_upd[di], n, devs[di].st);
             }
-            cudaEventRecord(rc_go[di], devs[di].st);
+            if(cudaEventRecord(rc_go[di],devs[di].st)!=cudaSuccess && strict)
+                strict_tail_fatal("recent table event record failed");
         }
         if (!jobs.empty()) {
             {
                 std::lock_guard<std::mutex> lk(rc_mu);
+                rc_pending.fetch_add((int) jobs.size()); // count before workers can take a job
                 for (const RcJob& j : jobs) rc_q.push_back(j);
             }
-            rc_pending.fetch_add((int) jobs.size());
             rc_cv.notify_one();
         }
     }
@@ -10858,12 +11132,20 @@ struct Model::Impl {
                 for (int m = 0; m < l.nm; ++m) {
                     Layer& x = member(l, m);
                     const int di = x.dev;
-                    cudaSetDevice(devs[(size_t) di].id);
-                    cudaStreamWaitEvent(rc_cs[(size_t) di], rc_go[(size_t) di], 0);   // (after the tick's tables)
+                    if(cudaSetDevice(devs[(size_t) di].id)!=cudaSuccess && strict_no_disk())
+                        strict_tail_fatal("recent fill device selection failed");
+                    if(cudaStreamWaitEvent(rc_cs[(size_t) di],rc_go[(size_t) di],0)!=cudaSuccess && strict_no_disk())
+                        strict_tail_fatal("recent fill predecessor event failed");   // (after the tick's tables)
                     if (l.rc_base + j.slot >= l.n_main) tail_bak_invalidate(di, l.rc_base + j.slot - l.n_main);
-                    if (!stream_expert(l, m, j.expert, sat(l, x, l.rc_base + j.slot, unit(x)), rc_cs[(size_t) di], err))
+                    if (!stream_expert(l, m, j.expert, sat(l, x, l.rc_base + j.slot, unit(x)), rc_cs[(size_t) di], err)) {
+                        if(strict_no_disk()) {
+                            std::fprintf(stderr,"ds4: strict full RAM: recent fill upload failed at layer %d expert %d: %s\n",l.il,j.expert,err.c_str());
+                            strict_tail_fatal("recent fill upload failed before ownership publication");
+                        }
                         ok = false;
-                    cudaEventRecord(l.rc_ev[(size_t) j.slot * l.nm + m], rc_cs[(size_t) di]);
+                    }
+                    if(cudaEventRecord(l.rc_ev[(size_t) j.slot*l.nm+m],rc_cs[(size_t) di])!=cudaSuccess && strict_no_disk())
+                        strict_tail_fatal("recent fill completion event failed");
                 }
                 if (ok)
                     fly.push_back(j);
@@ -10878,8 +11160,12 @@ struct Model::Impl {
                 Layer& l = L[(size_t) j.layer];
                 bool done = true;
                 for (int m = 0; m < l.nm && done; ++m) {
-                    cudaSetDevice(devs[(size_t) member(l, m).dev].id);
-                    done = cudaEventQuery(l.rc_ev[(size_t) j.slot * l.nm + m]) == cudaSuccess;
+                    if(cudaSetDevice(devs[(size_t) member(l,m).dev].id)!=cudaSuccess && strict_no_disk())
+                        strict_tail_fatal("recent fill query device selection failed");
+                    const cudaError_t q=cudaEventQuery(l.rc_ev[(size_t) j.slot*l.nm+m]);
+                    const FillStatus st=fill_status(q==cudaSuccess,q==cudaErrorNotReady);
+                    if(strict_no_disk() && st==FillStatus::error)strict_tail_fatal("recent fill completion query failed");
+                    done=st==FillStatus::ready;
                 }
                 if (done) {
                     rc_done[(size_t) (l.rc_off + j.slot)].store(j.gen, std::memory_order_release);
@@ -10896,8 +11182,11 @@ struct Model::Impl {
     void rc_tab(const Layer& l, int e, int i) {
         for (int m = 0; m < l.nm; ++m) {
             const Layer& x = member(l, m);
-            tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + e));
-            tick_upd[(size_t) x.dev].push_back(i < 0 ? 0ull : l.rc_pin[(size_t) i * l.nm + m]);
+            auto& u=tick_upd[(size_t)x.dev];
+            const unsigned long long address=(unsigned long long)(x.vram_tab+e);
+            const unsigned long long value=i<0?0ull:l.rc_pin[(size_t)i*l.nm+m];
+            if(strict_no_disk())strict_table_append(u,address,value);
+            else {u.push_back(address);u.push_back(value);}
         }
     }
     // expert e into recent slot i: VRAM's now (not the store's to compute any more)
@@ -11014,22 +11303,23 @@ struct Model::Impl {
     // and the tick after the hand-back mapped its expert over what the run wrote: the decode read garbage (NaN routing,
     // then an illegal memory access) - a 32K prompt on one GPU after a few shorter ones (Project Maya v1.1.45)
     bool rc_in_tail() const { return recent_n > 0 && !rc_cs.empty(); }
-    void rc_drain() {
-        if (recent_n <= 0 || rc_cs.empty()) return;
+    bool rc_drain() {
+        if (recent_n <= 0 || rc_cs.empty()) return true;
         const double t0 = now_ms();
         while (rc_pending.load() > 0) {
             if (quit.load() || now_ms() - t0 > kRcDrainMs) {
                 static std::atomic<bool> said{false};
                 if (!quit.load() && !said.exchange(true))
-                    std::fprintf(stderr, "ds4: recent slots: %d fills still running %.0f ms before a prompt - the prompt goes "
-                                         "on without waiting for them\n", rc_pending.load(), now_ms() - t0);
-                return;
+                    std::fprintf(stderr, "ds4: recent slots: %d fills still running %.0f ms before a prompt - %s\n",
+                                 rc_pending.load(),now_ms()-t0,strict_no_disk()?"strict RAM loan refused":"the prompt goes on without waiting for them");
+                return false;
             }
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
         tick_begin();
         rc_tick(false);
         tick_flush();
+        return true;
     }
     void rc_tick(bool start_fills = true) {
         if (recent_n <= 0) return;
@@ -11050,7 +11340,8 @@ struct Model::Impl {
             rc_cs.assign(devs.size(), nullptr);
             for (size_t di = 0; di < devs.size(); ++di) {
                 cudaSetDevice(devs[di].id);
-                cudaStreamCreateWithFlags(&rc_cs[di], cudaStreamNonBlocking);
+                if(cudaStreamCreateWithFlags(&rc_cs[di],cudaStreamNonBlocking)!=cudaSuccess && strict_no_disk())
+                    strict_tail_fatal("recent fill stream allocation failed");
             }
             int off = 0;
             for (Layer& l : L) {
@@ -11118,11 +11409,7 @@ struct Model::Impl {
                 if (l.rc_exp[(size_t) v] >= 0) {   // (out: its table entry, before the next window)
                     const int old = l.rc_exp[(size_t) v];
                     l.slot[(size_t) old] = -1;
-                    for (int m = 0; m < l.nm; ++m) {
-                        Layer& x = member(l, m);
-                        tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + old));
-                        tick_upd[(size_t) x.dev].push_back(0ull);
-                    }
+                    rc_tab(l,old,-1);
                     l.rc_exp[(size_t) v] = -1;
                 }
                 l.rc_fill[(size_t) v] = e;
@@ -11171,6 +11458,7 @@ struct Model::Impl {
         }
         for (const Swap& sw : ready) {
             Layer& l = L[(size_t) sw.layer];
+            if(!sw.publish){l.swap_pending=false;l.sw_in=-1;--sw_inflight;continue;}
             const int old_slot = l.slot[(size_t) sw.out];
             const std::array<uint8_t*, 4> old_parts = l.hh[(size_t) sw.in];
             if (copy_mode) {   // (`out` takes the RAM place `in` leaves: through the spare, which `in`'s slot becomes)
@@ -11222,9 +11510,17 @@ struct Model::Impl {
                 const Dev& dm = devs[(size_t) x.dev];
                 l.tab_pin[2 * m] = (unsigned long long) sat(l, x, l.slot[(size_t) sw.in], unit(x));
                 l.tab_pin[2 * m + 1] = 0ull;
-                cudaSetDevice(dm.id);   // (stream order: before the next window)
-                cudaMemcpyAsync(x.vram_tab + sw.in, &l.tab_pin[2 * m], 8, cudaMemcpyHostToDevice, dm.st);
-                cudaMemcpyAsync(x.vram_tab + sw.out, &l.tab_pin[2 * m + 1], 8, cudaMemcpyHostToDevice, dm.st);
+                if(strict_no_disk()) {
+                    if(!strict_publish_pair([&]{return cudaSetDevice(dm.id)==cudaSuccess;},[&](int i){
+                        return cudaMemcpyAsync(x.vram_tab+(i?sw.out:sw.in),&l.tab_pin[2*m+i],8,
+                                               cudaMemcpyHostToDevice,dm.st)==cudaSuccess;
+                    }) || cudaStreamSynchronize(dm.st)!=cudaSuccess)
+                        strict_tail_fatal("permanent expert table publication failed; host and GPU owners cannot be trusted");
+                } else {
+                    cudaSetDevice(dm.id);   // (stream order: before the next window)
+                    cudaMemcpyAsync(x.vram_tab + sw.in, &l.tab_pin[2 * m], 8, cudaMemcpyHostToDevice, dm.st);
+                    cudaMemcpyAsync(x.vram_tab + sw.out, &l.tab_pin[2 * m + 1], 8, cudaMemcpyHostToDevice, dm.st);
+                }
             }
             l.swap_pending = false;
             l.sw_in = -1;
@@ -11321,6 +11617,7 @@ struct Model::Impl {
     // the layer whose picks layer l0 guesses a layers ahead (1, 2): the next ones of its stack on its device, MXFP4
     // experts read in place, some of them from the files now (none: nothing to read early - null)
     const Layer* ahead_layer(const Layer& l0, int a) const {
+        if(strict_no_disk())return nullptr;
         const int j = l0.il + a, end = l0.mtp ? g.nl + g.n_mtp : g.nl;
         if (j >= end || j >= (int) L.size()) return nullptr;
         const Layer& n = L[(size_t) j];
@@ -11336,6 +11633,7 @@ struct Model::Impl {
     std::vector<std::pair<const void*, size_t>> pf_want;
     void ahead_ask(int li, const Req& r, unsigned seq, int T) {
         pf_want.clear();
+        if(strict_no_disk())return;
         for (int a = 1; a <= 2; ++a) {
             const int m = std::min(r.na[a - 1], a == 1 ? kAhead1 : kPicks), j = li + a;
             if (m <= 0 || j >= (int) L.size()) continue;
@@ -11820,7 +12118,9 @@ struct Model::Impl {
         uint8_t* stg = ln_host + (size_t) i * ln_stride;
         const bool zc = zc_ok(l, e);   // (in place: the device pulls it from where it lies, nothing to read)
         const bool held = zc || (!l.ram.empty() && l.ram[(size_t) e] >= 0);
+        if(!held && strict_block_file("PCIe lane",l.il,e))strict_tail_fatal("missing streamed expert copy");
         bool ok = !held || zc || read_mx(l, e, stg);
+        if(!ok && strict_no_disk())strict_tail_fatal("streamed RAM expert unavailable");
         for (int r = 0; r < 3; ++r) {
             if (ok && !held)
                 ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
@@ -12892,6 +13192,7 @@ struct Model::Impl {
         }
         init_pre(d.pre, T, d.st);
         WinPlan dp;   // (window attention alone: the mailbox seqs)
+        strict_check_recent_tables();
         dp.async = !sync_decode && T <= async_max_t;
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
@@ -13098,6 +13399,7 @@ struct Model::Impl {
         CK(emb_upload(d.emb_rows, h_emb, (size_t) NR * D * 2, d.st));
         embed(d.emb_rows, NR, d.h, D, H, d.st);
         init_pre(d.pre, NR, d.st);
+        strict_check_recent_tables();
         dp.async = par || !sync_decode;   // (a multi step's rows always on the async path)
         for (int i = 0; i < g.n_mtp && dp.async; ++i) {
             const int il = g.nl + i;
@@ -14318,7 +14620,7 @@ struct Model::Impl {
         }
         std::atomic<bool> ra_stop{false};
         std::thread ra;
-        if (file_experts && !S.b.empty()) ra = std::thread([this, &S, di, &ra_stop] { read_ahead(S, di, ra_stop); });
+        if (file_experts && !strict_no_disk() && !S.b.empty()) ra = std::thread([this, &S, di, &ra_stop] { read_ahead(S, di, ra_stop); });
         struct Join {   // (every way out of the run: the read-ahead ends before S does)
             std::atomic<bool>& stop;
             std::thread& th;
@@ -14504,7 +14806,9 @@ struct Model::Impl {
         }
         // Early background tail restore on non-head GPUs: overlap CUDA0's H2D restore with downstream GPU tail chunks.
         if (devs.size() >= 2 && di != head_dev && c.borrow && d.tail_bak != nullptr && d.tail_bak_len > 0) {
-            if (c.cs != nullptr) (void) cudaStreamSynchronize(c.cs);
+            if (c.cs != nullptr && cudaStreamSynchronize(c.cs)!=cudaSuccess && strict_no_disk()) {
+                err="strict full RAM: early tail restore copy stream failed";return false;
+            }
             const size_t base_b0 = d.tail_bytes - std::min(d.tail_bytes, d.tail_bak_cap);
             if (cudaMemcpyAsync(d.tail + d.tail_bak_b0, d.tail_bak + (d.tail_bak_b0 - base_b0), d.tail_bak_len,
                                 cudaMemcpyHostToDevice, s) == cudaSuccess &&
@@ -14737,7 +15041,7 @@ struct Model::Impl {
             const int step = std::max(1, nc / 32);
             for (int e = 0; e < l.n_exp; ++e) {
                 if (l.slot[(size_t) e] >= 0 || seen++ % step != 0) continue;
-                bool r = !l.ram.empty() && l.ram[(size_t) e] >= 0;
+                bool r = strict_no_disk() || (!l.ram.empty() && l.ram[(size_t) e] >= 0);
                 if (!r) {
                     r = true;
                     for (int p = 0; p < 3 && r; ++p) r = os::resident_sampled(mx_mat(l, e, p), mx_part_bytes(l, p), 2);
@@ -14809,6 +15113,7 @@ struct Model::Impl {
     // the largest layer's experts read from the files if RAM allows (ram_avail() less kRamMargin; DS4_LAYER_CACHE_MB
     // sets it) - at least one expert, or not layer-major
     bool lm_begin(const Run& run) {
+        if(strict_no_disk())return false; // no file-backed expert reads to amortize
         static const char* env = std::getenv("DS4_LAYER_MAJOR");
         if (devs.size() != 1 || run.T.size() < 2 || (env != nullptr && std::atoi(env) == 0)) return false;
         Chunk& c = *chunks[0];
@@ -14879,15 +15184,7 @@ struct Model::Impl {
         }
     }
 
-    // a run of chunks of C rows borrows each lending device's room (Chunk::borrow): its buffers laid out at the end of
-    // the tail region (zeroed, as their own room was), and of every layer the slots under them out of the run's VRAM
-    // set (pv_n: their experts stream in as the CPU lane's do)
-    bool borrow_begin(int C, std::string& err) {
-        bool any = false;
-        for (const auto& cp : chunks) any = any || (cp != nullptr && cp->borrow);
-        if (!any) return true;
-        cache_drain();
-        if (ln_one || ln_land || rc_in_tail()) rc_drain();   // (none of them: v1.1.27's path, no wait)
+    void consume_tail_dirty() {
         // Consume per-step tail-slot mutation notifications recorded since the last backup.
         const uint64_t all_dirty = tail_dirty_all.exchange(0, std::memory_order_acq_rel);
         for (size_t di = 0; di < devs.size(); ++di) {
@@ -14903,6 +15200,91 @@ struct Model::Impl {
             }
             d.tail_restored = false;
         }
+    }
+    bool strict_drain_tail(bool complete,std::string& err) {
+        strict_check_recent_tables();
+        if(!strict_drain_permitted(complete,rc_pending.load())) {
+            err="strict full RAM: recent fill did not drain before tail loan";return false;
+        }
+        for(size_t di=0;di<rc_cs.size();++di) if(rc_cs[di]) {
+            if(cudaSetDevice(devs[di].id)!=cudaSuccess || cudaStreamSynchronize(rc_cs[di])!=cudaSuccess) {
+                err="strict full RAM: recent fill synchronization failed before tail loan";return false;
+            }
+        }
+        consume_tail_dirty();
+        return true;
+    }
+    void strict_hide_tail(size_t di,size_t b0) {
+        Dev& d=devs[di];
+        for(Layer& l:L) {
+            if(l.dev!=(int)di || l.mtp || l.n_main>=l.n_slots)continue;
+            const size_t off=(size_t)(l.xbase-d.tail),u=align256(unit(l));
+            int keep=0;
+            while(l.n_main+keep<l.n_slots && off+(size_t)keep*d.tail_step+u<=b0)++keep;
+            l.pv_n=l.n_main+keep;
+        }
+    }
+    bool strict_prepare_tail(size_t di,const TailLoan& loan,std::string& err) {
+        Dev& d=devs[di];
+        d.tail_bak_len=0;d.tail_bak_cov_b0=d.tail_bytes;d.tail_restored=false;
+        if(!d.tail_bak || !loan.valid || cudaSetDevice(d.id)!=cudaSuccess) {
+            err="strict full RAM: no valid RAM backing for VRAM tail loan";return false;
+        }
+        const bool ok=tail_backup_steps(loan,d.tail_step,d.tail_step_clean,[&](size_t gpu,size_t host,size_t n){
+            return cudaMemcpyAsync(d.tail_bak+host,d.tail+gpu,n,cudaMemcpyDeviceToHost,d.st)==cudaSuccess;
+        });
+        // Even after a failed enqueue, drain the successful earlier copies.
+        const bool synced=cudaStreamSynchronize(d.st)==cudaSuccess;
+        if(!ok || !synced) {
+            d.tail_step_clean.assign((size_t)d.tail_k,0);
+            err="strict full RAM: tail backup DMA failed; expert slots not overwritten";return false;
+        }
+        d.tail_bak_b0=loan.b0;d.tail_bak_len=loan.len;d.tail_bak_cov_b0=loan.cover_b0;
+        return true;
+    }
+    bool strict_borrow_begin(int C,bool complete,std::string& err) {
+        if(!strict_drain_tail(complete,err))return false;
+        std::vector<TailLoan> loans(chunks.size());
+        for(size_t di=0;di<chunks.size();++di)if(chunks[di] && chunks[di]->borrow) {
+            Dev& d=devs[di];Chunk& c=*chunks[di];
+            loans[di]=tail_loan(d.tail_bytes,d.tail_step,d.tail_bak_cap,lay_chunk(c,C,nullptr,2));
+            if(!d.tail || !c.flow || !loans[di].valid) {
+                err="strict full RAM: requested prompt loan exceeds backing";return false;
+            }
+        }
+        auto used=[&](size_t di){return chunks[di] && chunks[di]->borrow;};
+        const bool ok=strict_tail_transaction(chunks.size(),
+            [&](size_t di){return !used(di)||strict_prepare_tail(di,loans[di],err);},
+            [&]{
+                for(size_t di=0;di<chunks.size();++di)if(used(di))strict_hide_tail(di,loans[di].b0);
+                lent=true;
+            },
+            [&](size_t di){
+                if(!used(di))return true;
+                Dev& d=devs[di];Chunk& c=*chunks[di];
+                lay_chunk(c,C,d.tail+loans[di].b0,2);c.C=C;
+                if(cudaSetDevice(d.id)==cudaSuccess &&
+                   cudaMemsetAsync(d.tail+loans[di].b0,0,loans[di].len,d.st)==cudaSuccess &&
+                   cudaStreamSynchronize(d.st)==cudaSuccess)return true;
+                err="strict full RAM: prompt scratch initialization failed";return false;
+            },
+            [&]{borrow_end();});
+        if(!ok && !lent)for(Dev& d:devs){d.tail_bak_len=0;d.tail_bak_cov_b0=d.tail_bytes;}
+        return ok;
+    }
+
+    // a run of chunks of C rows borrows each lending device's room (Chunk::borrow): its buffers laid out at the end of
+    // the tail region (zeroed, as their own room was), and of every layer the slots under them out of the run's VRAM
+    // set (pv_n: their experts stream in as the CPU lane's do)
+    bool borrow_begin(int C, std::string& err) {
+        strict_check_recent_tables();
+        bool any = false;
+        for (const auto& cp : chunks) any = any || (cp != nullptr && cp->borrow);
+        if (!any) return true;
+        cache_drain();
+        const bool drained=!(ln_one || ln_land || rc_in_tail()) || rc_drain();
+        if(strict_no_disk())return strict_borrow_begin(C,drained,err);
+        consume_tail_dirty();
         // Pass 1: validate all borrowing GPUs before mutating any state.
         std::vector<size_t> b0s(chunks.size(), 0), lens(chunks.size(), 0);
         std::vector<char> use_dev(chunks.size(), 0);
@@ -15001,7 +15383,18 @@ struct Model::Impl {
             return false;
         }
         cache_drain();
-        if (ln_one || ln_land || rc_in_tail()) rc_drain();
+        const bool drained=!(ln_one || ln_land || rc_in_tail()) || rc_drain();
+        if(strict_no_disk()) {
+            if(!strict_drain_tail(drained,err))return false;
+            const TailLoan loan=tail_loan(d.tail_bytes,d.tail_step,d.tail_bak_cap,bytes);
+            if(!loan.valid || !strict_prepare_tail(0,loan,err)) {
+                if(!loan.valid)err="strict full RAM: insufficient backed VRAM tail for GPU vision";
+                std::fprintf(stderr,"ds4: %s; GPU vision loan refused\n",err.c_str());return false;
+            }
+            strict_hide_tail(0,loan.b0);lent=true;base=d.tail+loan.b0;
+            if(o.verbose)std::fprintf(stderr,"ds4: strict full RAM: picture tower borrows %.0f MiB with RAM backing\n",bytes/1048576.0);
+            return true;
+        }
         cudaSetDevice(d.id);
         CK(cudaStreamSynchronize(d.st));
         const size_t b0 = (d.tail_bytes - bytes) & ~(size_t) 255;
@@ -15026,6 +15419,32 @@ struct Model::Impl {
     void borrow_end() {
         if (!lent) return;
         lent = false;
+        if(strict_no_disk()) {
+            const double tr=now_ms();size_t restored=0;
+            for(size_t di=0;di<devs.size();++di) {
+                Dev& d=devs[di];
+                const bool hidden=std::any_of(L.begin(),L.end(),[&](const Layer& l){return l.dev==(int)di && l.pv_n<l.n_slots;});
+                if(!hidden && !d.tail_bak_len)continue;
+                if(cudaSetDevice(d.id)!=cudaSuccess || cudaStreamSynchronize(d.st)!=cudaSuccess ||
+                   (di<chunks.size() && chunks[di] && chunks[di]->cs && cudaStreamSynchronize(chunks[di]->cs)!=cudaSuccess))
+                    strict_tail_fatal("cannot synchronize borrowed expert tail");
+                const size_t base=d.tail_bytes-std::min(d.tail_bytes,d.tail_bak_cap);
+                if(!d.tail_bak || !d.tail_bak_len || d.tail_bak_b0<base ||
+                   d.tail_bak_b0>d.tail_bytes || d.tail_bak_len!=d.tail_bytes-d.tail_bak_b0)
+                    strict_tail_fatal("missing valid host backup for borrowed expert tail");
+                if(!d.tail_restored &&
+                   (cudaMemcpyAsync(d.tail+d.tail_bak_b0,d.tail_bak+(d.tail_bak_b0-base),d.tail_bak_len,cudaMemcpyHostToDevice,d.st)!=cudaSuccess ||
+                    cudaStreamSynchronize(d.st)!=cudaSuccess))
+                    strict_tail_fatal("host-to-device expert tail restore failed");
+                restored+=d.tail_bak_len;d.tail_restored=false;
+                d.tail_bak_len=0;d.tail_bak_cov_b0=d.tail_bytes;
+            }
+            for(Layer& l:L)l.pv_n=l.n_slots;
+            const double dt=now_ms()-tr;lent_ms+=dt;
+            if(restored)std::fprintf(stderr,"ds4: strict full RAM: borrowed tail restored %.3f GB from RAM in %.0f ms (expert-file attempts %llu)\n",
+                                     restored/1e9,dt,(unsigned long long)strict_file_attempts.load());
+            return;
+        }
         for (size_t di = 0; di < devs.size(); ++di) {
             cudaSetDevice(devs[di].id);
             cudaStreamSynchronize(devs[di].st);
@@ -15175,6 +15594,7 @@ struct Model::Impl {
     // the flow reads past it, and the decode's first tokens read them a page fault at a time - one V100, 64 GB of RAM,
     // Maya-S from an NVMe, after 4K tokens: 2.8 tokens/s the first 64, 8.0 the next.  Only the page cache sees it.
     void warm_after(int n) {
+        if(strict_no_disk())return;
         static const int wmin = std::getenv("DS4_WARM_MIN") ? std::atoi(std::getenv("DS4_WARM_MIN")) : 512;
         if (!file_experts || n < wmin || L.empty() || L[0].lay.fmt != gg::kFmtMXFP4) return;
         if (devs.size() > 1 && std::getenv("DS4_WARM_GB") == nullptr) return;   // (one GPU's, by default)
@@ -15400,16 +15820,16 @@ struct Model::Impl {
         }
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
-        for (int t = 0; t < n; ++t) {
-            toks.push_back(tk[t]);
-            ctoks.push_back(ctok(pos + t, tk[t]));
-        }
         warm_end();   // (the last prompt's warm-up: this one streams what it needs)
         if (!borrow_begin(borrow_C, err)) return false;
         struct Lent {   // (every way out: the room handed back once the devices are done with it)
             Impl* p;
             ~Lent() { p->borrow_end(); }
         } lent_{this};
+        for (int t = 0; t < n; ++t) {
+            toks.push_back(tk[t]);
+            ctoks.push_back(ctok(pos + t, tk[t]));
+        }
         plan_streams();
         // the states the layers keep on the way: feed_marks' restore points inside the run, then feed_mark's state
         // before the run's last row - a set of buffers each
@@ -15692,6 +16112,7 @@ struct Model::Impl {
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
     void plan_window(int64_t p0, int T, WinPlan& wp) {
+        strict_check_recent_tables();
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows, and the
         //  host-routed path's sums for them were not its own decode's; Project Maya #611)
@@ -17056,7 +17477,7 @@ struct Model::Impl {
         if (!mv(d, {job(l.s1, d.x, d.sg, T, D, g.ff), job(l.s3, d.x, d.su, T, D, g.ff)}, err)) return false;
 #if defined(STRATA_METAL)
         int la_n = 0;   // the next layers' guessed picks (their gate on this FFN input), on the GPU: a gemv and a route a layer
-        if (T == 1 && la_enabled()) {
+        if (T == 1 && !strict_no_disk() && la_enabled()) {
             for (int a = 1; a <= la_depth(); ++a) {
                 const int il = l.il + a;
                 if (il >= g.nl) break;
@@ -17180,7 +17601,7 @@ struct Model::Impl {
         st.experts += (int64_t) T * l.k_exp;
         st.cpu_experts += nslots;
 #if defined(STRATA_METAL)
-        if (T == 1) lookahead_prefetch(l, d.ev2, la_n, ents);
+        if (T == 1 && !strict_no_disk()) lookahead_prefetch(l, d.ev2, la_n, ents);
 #endif
         bool any_peer = false;
         for (size_t pi = 0; pi < peer_devs.size(); ++pi) {

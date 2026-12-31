@@ -2127,6 +2127,14 @@ void tab_set(const unsigned long long* pairs, int n, cudaStream_t s) {
     });
 }
 
+bool tab_set_checked(const unsigned long long* pairs,int n,cudaStream_t s) {
+    // A prior event query may legitimately report NotReady. Reject any
+    // earlier real backend failure rather than attributing it to a new launch.
+    const cudaError_t before=cudaGetLastError();
+    if(before!=cudaSuccess && before!=cudaErrorNotReady)return false;
+    try { tab_set(pairs,n,s);return cudaGetLastError()==cudaSuccess; }
+    catch(...) {return false;}
+}
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s) {
     if (a.nm <= 1 || n <= 0) return;
     const int slot = static_cast<int>(seq % static_cast<unsigned>(a.slots));

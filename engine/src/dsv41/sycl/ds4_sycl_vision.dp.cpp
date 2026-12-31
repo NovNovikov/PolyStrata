@@ -2,6 +2,7 @@
 // 100% Cleanroom Intel Arc SYCL implementation of strata::ds4::VisionTower (ds4_vision.cuh).
 // Supports GPU encoding on >= 24 GiB discrete cards (Arc Pro B70 32 GiB) & UMA, with streamed BF16 weights.
 
+#include <cstdlib>
 #include "ds4_sycl_rt.hpp"
 #include "ds4_vision.cuh"
 #include "compat/cublas_v2.h"
@@ -297,7 +298,10 @@ void VisionTower::free_device() {
     if (at_ < 0) return;
     int cur = 0;
     cudaGetDevice(&cur);
-    cudaSetDevice(at_);
+    if(cudaSetDevice(at_)!=cudaSuccess && lent_ && strict_loan_) {
+        std::fprintf(stderr,"ds4: strict full RAM: cannot select vision loan device; restart worker\n");
+        std::fflush(stderr);std::exit(3);
+    }
     for (int i = 0; i < 2; ++i) {
         if (copied_[i]) cudaEventDestroy(static_cast<cudaEvent_t>(copied_[i]));
         if (used_[i]) cudaEventDestroy(static_cast<cudaEvent_t>(used_[i]));
@@ -306,7 +310,10 @@ void VisionTower::free_device() {
     if (blas_) cublasDestroy(static_cast<cublasHandle_t>(blas_));
     if (st_) cudaStreamDestroy(static_cast<cudaStream_t>(st_));
     if (cs_) cudaStreamDestroy(static_cast<cudaStream_t>(cs_));
-    if (lent_) cudaDeviceSynchronize();
+    if(lent_ && cudaDeviceSynchronize()!=cudaSuccess && strict_loan_) {
+        std::fprintf(stderr,"ds4: strict full RAM: vision loan cannot synchronize safely; restart worker\n");
+        std::fflush(stderr);std::exit(3);
+    }
     for (void* p : dallocs_) cudaFree(p);
     cudaSetDevice(cur);
     blas_ = st_ = cs_ = nullptr;
@@ -783,7 +790,7 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
             }
         }
         if (tries >= 2) {
-            if (host_ != nullptr) {
+            if (host_ != nullptr && allow_cpu_fallback_) {
                 std::fprintf(stderr, "ds4(sycl): GPU vision could not acquire %.0f MiB (%s); falling back to CPU vision\n",
                              static_cast<double>(need_bytes_) / 1048576.0, err.c_str());
                 const size_t host_n = al2_off_ + static_cast<size_t>(g_.out) * static_cast<size_t>(g_.out);

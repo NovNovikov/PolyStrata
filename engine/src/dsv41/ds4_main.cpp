@@ -675,6 +675,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
 
     std::vector<int> eos = parse_ids(eos_list);
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
+    if(m.seq_count()==1) std::printf("INFO dsv41_cache_prompt=1\n");
     if(semantic_store) std::printf("INFO dsv41_checkpoints=1 dsv41_vision_checkpoints=1\n");
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
         std::printf("READY %lld stop multi=%d\n", (long long) m.max_context(), m.seq_count());
@@ -1517,7 +1518,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 cuts.push_back({at,false});
             }
             std::sort(cuts.begin(),cuts.end(),[](const auto& a,const auto& b){return a.pos<b.pos;});
-        } else if (m.marks_cap() > 0) {
+        } else if (sc::legacy_cache_publication(r.semantic_off) && m.marks_cap() > 0) {
             std::vector<int64_t> asked = r.marks;
             if (r.tail > (long long) from && r.tail < (long long) total - 1) {
                 const bool was = tail_cost.costly();
@@ -1706,10 +1707,10 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
         }
         return true;
     };
-    const auto prompt_end = [&](Prompt& P) {
+    const auto prompt_end = [&](Prompt& P,bool publish=true) {
         held = std::move(P.pics);
         m.checkpoint(0);
-        if (!P.continued && slot_max > 0) m.pin();   // (a new run of prompts: where it may be rendered again from)
+        if (publish && !P.continued && slot_max > 0) m.pin();   // (a new run of prompts: where it may be rendered again from)
     };
     static const long test_nan_at = [] { const char* v=std::getenv("STRATA_TEST_NAN_STOP_AT"); return v?std::atol(v):0L; }();
     long served=0;
@@ -1728,7 +1729,7 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 std::fflush(stdout); m.reset();held.clear();return false;
             }
         }
-        prompt_end(P);
+        prompt_end(P,sc::legacy_cache_publication(r.semantic_off));
         if(P.semantic && !stop_now() && m.semantic_identity()==model_identity && !r.semantic_marks.empty()){
             // Immutable projections are published only once the entire prompt has
             // passed span validation and completed its read. The prior active

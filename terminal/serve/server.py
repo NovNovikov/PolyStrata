@@ -4101,11 +4101,13 @@ class StrataEngine:
                 head+=option
             cancel._hy4_checkpoint_plan=None
         ds_plan=getattr(cancel,"_dsv41_checkpoint_plan",None)
-        if dsv41_kind.semantic_capable(self):
+        ds_semantic=dsv41_kind.semantic_capable(self)
+        ds_off=dsv41_kind.cache_prompt_capable(self) and (sampling or {}).get("cache_prompt") is False
+        if ds_semantic or ds_off:
             option=None
-            if (sampling or {}).get("cache_prompt") is False:
+            if ds_off:
                 option=" dck=off"
-            elif ds_plan is not None and ds_plan[0] is ids and ds_plan[2]==embeddings and not prefill_only:
+            elif ds_semantic and ds_plan is not None and ds_plan[0] is ids and ds_plan[2]==embeddings and not prefill_only:
                 option=" dck="+(",".join(map(str,ds_plan[1])) if ds_plan[1] else "read")
                 cancel._dsv41_checkpoint_plan=None
             if option or embeddings:
@@ -4117,7 +4119,7 @@ class StrataEngine:
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
-            head = "GEN 0 prefill=1"
+            head = "GEN 0 prefill=1" + (" dck=off" if ds_off else "")
         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
         try:
             self.proc.stdin.write(line)

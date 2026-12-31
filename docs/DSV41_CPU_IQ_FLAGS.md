@@ -53,7 +53,7 @@ arithmetic does not guarantee bit-identical whole-model output across different
 CPU/GPU placements or time-dependent speculative schedules.
 
 The semantic checkpoint lookup identity already incorporates the DS4 environment
-settings; changing flags can select a separate namespace without deleting
+settings; changing active flags can select a separate namespace (unset and disabled/invalid values share the off identity) without deleting
 existing files. A flag does not enable DSpark. Results can be compared using
 the same input corpus and unchanged launch/sampling/context configuration,
 each flag alone and their combination. Check CPU/PCIe placement and actual

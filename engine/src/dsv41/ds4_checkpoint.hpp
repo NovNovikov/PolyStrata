@@ -42,12 +42,14 @@ inline std::string environment() {
         for(char& c:name)if(c>='a'&&c<='z')c=char(c-'a'+'A');
 #endif
         const std::string value=kv.substr(n+1);
-        // Only these new options use exact "1" semantics. A disabled legacy
+        // Only these exact "1" opt-ins are normalized. A disabled
         // option is numerically identical to absent. The host-clock diagnostic
         // changes neither model arithmetic nor stored state; timing variation
         // is already permitted by the adaptive lane and loaded-layout identity.
         if(name=="DS4_LEGACY_DIAG") continue;
-        if((name=="DS4_LEGACY_EVICTION" || name=="DS4_LEGACY_H_QUANT_SERIAL" || name=="DS4_LEGACY_POOL_SPIN") && value!="1")
+        if((name=="DS4_LEGACY_EVICTION" || name=="DS4_LEGACY_H_QUANT_SERIAL" || name=="DS4_LEGACY_POOL_SPIN" ||
+            name=="DS4_DSPARK_HEAD_PREFIX" || name=="DS4_CPU_IQ_GATE_FUSE" ||
+            name=="DS4_CPU_IQ1M_RANGE" || name=="DS4_CPU_IQ2S_BATCH") && value!="1")
             continue;
         if(name.starts_with("DS4_") || name.starts_with("STRATA_") ||
            name.starts_with("OMP_") || name.starts_with("CUDA_") || name.starts_with("HIP_"))
@@ -60,6 +62,8 @@ inline std::string environment() {
     for(const auto& [key,v]:vars){id.string(key);id.string(v);}
     return digest(id.bytes);
 }
+
+inline bool legacy_cache_publication(bool request_off) { return !request_off; }
 
 inline bool payload_fits(uint64_t bytes,uint64_t disk_budget,uint64_t ram,uint64_t commit) {
     constexpr uint64_t safety=uint64_t{1}<<30;

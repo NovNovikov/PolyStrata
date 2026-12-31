@@ -65,10 +65,11 @@ class Dsv41CheckpointArgs(unittest.TestCase):
 class Dsv41CheckpointHTTP(unittest.TestCase):
     template=TEMPLATE
     image_marker="<|ds_image|>"
+    worker=FAKE
     def setUp(self):
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup);self.root=Path(tmp.name)
         p=self.root/"template.jinja";p.write_text(self.template)
-        self.executable=self.root/"strata-dsv41";self.executable.write_text("#!"+sys.executable+"\n"+FAKE)
+        self.executable=self.root/"strata-dsv41";self.executable.write_text("#!"+sys.executable+"\n"+self.worker)
         self.executable.chmod(0o700);self.log=self.root/"wire"
         self.engine=StrataEngine(str(self.executable),[str(self.log)],cwd=str(self.root));self.addCleanup(self.engine.close)
         self.tok=Tok()
@@ -106,6 +107,39 @@ class Dsv41CheckpointHTTP(unittest.TestCase):
         self.assertTrue(got["geni"])
         marks=list(map(int,got["options"]["dck"].split(",")))
         self.assertEqual(marks[0],len(got["ids"])-1)
+
+class Dsv41NoStoreHTTP(Dsv41CheckpointHTTP):
+    worker=FAKE.replace("dsv41_checkpoints=1 dsv41_vision_checkpoints=1","dsv41_cache_prompt=1")
+    def test_real_wire_text_edit_and_read_only(self):
+        for text,off in (("original",False),("original",True),("edited",True),("edited",False)):
+            got=self.chat(self.history+[m("user",text)],cache_prompt=not off)
+            self.assertEqual(got["options"].get("dck"),"off" if off else None)
+        self.assertFalse(dsv41_kind.semantic_capable(self.engine))
+        self.assertTrue(dsv41_kind.cache_prompt_capable(self.engine))
+        ids=self.tok.encode("a long system prompt "*80)
+        list(self.engine.generate(ids,1,{"temperature":0,"cache_prompt":False,"strata_prefix":{"tokens":300}},threading.Event()))
+        got=json.loads(self.log.read_text().splitlines()[-1])
+        self.assertEqual(got["options"].get("pin"),"300")
+        self.assertEqual(got["options"].get("dck"),"off")
+    def test_real_wire_vision(self):
+        photo={"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(png_bytes((10,20,30))).decode()}}
+        for off in (False,True,True,False):
+            got=self.chat(self.history+[m("user",[{"type":"text","text":"read"},photo])],cache_prompt=not off)
+            self.assertTrue(got["geni"])
+            self.assertEqual(got["options"].get("dck"),"off" if off else None)
+
+class Dsv41OldWorkerHTTP(Dsv41NoStoreHTTP):
+    worker=FAKE.replace("dsv41_checkpoints=1 dsv41_vision_checkpoints=1","")
+    def test_real_wire_text_edit_and_read_only(self):
+        for off in (True,False,True):
+            got=self.chat(self.history+[m("user","probe")],cache_prompt=not off)
+            self.assertNotIn("dck",got["options"])
+        self.assertFalse(dsv41_kind.cache_prompt_capable(self.engine))
+    def test_real_wire_vision(self):
+        photo={"type":"image_url","image_url":{"url":"data:image/png;base64,"+base64.b64encode(png_bytes((10,20,30))).decode()}}
+        got=self.chat(self.history+[m("user",[{"type":"text","text":"read"},photo])],cache_prompt=False)
+        self.assertTrue(got["geni"])
+        self.assertNotIn("dck",got["options"])
 
 class Official1214CheckpointHTTP(Dsv41CheckpointHTTP):
     template=(Path(__file__).parent/"fixtures/deepseek41/chat_template.jinja").read_text(encoding="utf-8")
@@ -147,3 +181,36 @@ class Dsv41CheckpointNative(unittest.TestCase):
             fresh,_=request(Path(td)/"fresh",edited,marks,True)
             self.assertGreaterEqual(reused,edit_at)
             self.assertEqual(restored,fresh)
+
+    def test_native_no_store_cache_prompt_false(self):
+        argv=json.loads(os.environ["POLY_DSV41_CHECKPOINT_NATIVE_ARGV"])
+        original=list(map(int,json.loads(os.environ["POLY_DSV41_CHECKPOINT_NATIVE_IDS"])))
+        self.assertGreater(len(original),300)
+        edited=original[:-16]+original[-16:][::-1]
+        args=list(argv[1:])
+        for opt in ("--dsv41-checkpoint-dir","--dsv41-checkpoint-mib","--dsv41-checkpoint-count"):
+            while opt in args:
+                i=args.index(opt);del args[i:i+2]
+        env=os.environ.copy();env.update({"STRATA_DS4_REUSE":"1","STRATA_DS4_PREFIX_KEEP":"2","STRATA_DS4_PREFIX_MIN":"128","STRATA_DS4_SLOT_KEEP":"0"})
+        eng=StrataEngine(argv[0],args+["--no-expert-cache","--profile-readonly"],env=env)
+        try:
+            self.assertFalse(dsv41_kind.semantic_capable(eng))
+            self.assertTrue(dsv41_kind.cache_prompt_capable(eng))
+            def req(ids,cache,pin=False):
+                sampling={"temperature":0,"cache_prompt":cache}
+                if pin:sampling["strata_prefix"]={"tokens":256}
+                out=[t for t in eng.generate(ids,4,sampling,threading.Event()) if t is not None]
+                return out,eng.last.get("reused",0)
+            fresh0,r0=req(original,False,True)
+            self.assertEqual(r0,0)
+            first,reused0=req(original,True)
+            self.assertEqual((first,reused0),(fresh0,0))
+            _,reused=req(original,True)
+            self.assertGreater(reused,0)
+            fresh,r0=req(original,False)
+            self.assertEqual((fresh,r0),(first,0))
+            changed,r1=req(edited,False)
+            self.assertEqual(r1,0)
+            again,r2=req(edited,True)
+            self.assertEqual((again,r2),(changed,0))
+        finally:eng.close()

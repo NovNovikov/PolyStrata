@@ -3231,6 +3231,21 @@ void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStre
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s) {
     if (n > 0) strata_ds4_launch(tab_set_kernel, (n + 127) / 128, 128, 0, s, pairs, n);
 }
+bool tab_set_checked(const unsigned long long* pairs,int n,cudaStream_t s) {
+    // A prior event query may legitimately report NotReady. Reject any
+    // earlier real backend failure rather than attributing it to a new launch.
+    const cudaError_t before=cudaGetLastError();
+    if(before!=cudaSuccess && before!=cudaErrorNotReady)return false;
+    if(n<=0)return true;
+#if defined(STRATA_METAL)
+    strata_ds4_launch(tab_set_kernel,(n+127)/128,128,0,s,pairs,n);
+#else
+    // Do not call the optional diagnostic wrapper (DS4_LAUNCH_CHECK
+    // consumes the last error after printing it).
+    tab_set_kernel<<<(n+127)/128,128,0,s>>>(pairs,n);
+#endif
+    return cudaGetLastError()==cudaSuccess;
+}
 void set_flag(unsigned* flag, unsigned v, cudaStream_t s) {
     strata_ds4_launch(set_flag_kernel, 1, 1, 0, s, flag, v);
     win_submit(s);   // (the writer on another GPU waits for this acknowledgement before its next put - #384)

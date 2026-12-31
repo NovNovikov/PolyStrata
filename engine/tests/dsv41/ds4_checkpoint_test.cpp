@@ -40,8 +40,30 @@ static void legacy_environment_identity(){
     for(auto k:keys)set_env(k,nullptr);
     assert(sc::environment()==base);
 }
+static void optional_environment_identity(){
+    const char* keys[]={"DS4_DSPARK_HEAD_PREFIX","DS4_CPU_IQ_GATE_FUSE","DS4_CPU_IQ1M_RANGE","DS4_CPU_IQ2S_BATCH"};
+    for(auto k:keys)set_env(k,nullptr);
+    const auto base=sc::environment();
+    for(auto val:{"0","invalid","true","2","01",""}){
+        for(auto k:keys)set_env(k,val);
+        assert(sc::environment()==base);
+    }
+    std::set<std::string> identities;
+    for(unsigned mask=0;mask<16;++mask){
+        for(int i=0;i<4;++i)set_env(keys[i],(mask&(1u<<i))?"1":"0");
+        const auto id=sc::environment();
+        assert(identities.insert(id).second);
+        for(int i=0;i<4;++i)if(!(mask&(1u<<i)))set_env(keys[i],nullptr);
+        assert(sc::environment()==id);
+    }
+    for(auto k:keys)set_env(k,nullptr);
+    assert(sc::environment()==base);
+}
 int main(){
     legacy_environment_identity();
+    optional_environment_identity();
+    assert(sc::legacy_cache_publication(false));
+    assert(!sc::legacy_cache_publication(true));
     const uint64_t gb=1ull<<30;
     assert(sc::payload_fits(3*gb,32*gb,10*gb,30*gb));
     assert(!sc::payload_fits(5*gb,32*gb,10*gb,30*gb));

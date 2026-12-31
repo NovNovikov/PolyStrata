@@ -108,6 +108,16 @@ inline int prefill_chunk_default(bool own_default, double gpu_share, bool gguf_c
     return file_experts ? big : 2048;
 }
 
+// Physical RAM headroom for DeepSeek's expert copies, borrowed-tail backups,
+// prewarming and optional layer cache. Independent of Windows commit and
+// the pressure-managed demand store's own floors.
+constexpr uint64_t kRamMargin = 3ull << 30;
+inline double expert_copy_budget(uint64_t avail, uint64_t huge_pool, double commit_room) {
+    const double physical = avail == ~uint64_t{0} ? 1e300 :
+        std::max(0.0, double(avail) - double(kRamMargin)) + double(huge_pool);
+    return std::min(physical, commit_room);
+}
+
 // --mmap-experts auto copies all the CPU lane's experts into RAM at load (no demand store) only when they fit: lane_bytes of experts,
 // ram_avail the RAM this process can still get (~0: unknown -> no), ram_margin left to the rest, commit_room what Windows still lets it
 // commit beside its margin (1e300: no such limit, Linux).  All or none: a lane that does not fit both leaves the demand store as it was.

@@ -10,6 +10,7 @@
 //       x[piece] += wo(O) + bias
 //     xn = norm2(x); per row piece: x += w2(silu(gate) * up), gate | up = w1(xn)
 //   xn = norm(x); the 3 x 3 unfold; GELU(w1 + b1); w2 + b2 -> BF16 rows (the aligner's weights stream in pieces too)
+#include <cstdlib>
 #include "ds4_launch.h"   // strata_ds4_launch: <<<>>> on CUDA and HIP, a dispatch on Metal
 #include "ds4_vision.cuh"
 
@@ -431,7 +432,10 @@ void VisionTower::free_device() {
     if (at_ < 0) return;
     int cur = 0;
     cudaGetDevice(&cur);
-    cudaSetDevice(at_);
+    if(cudaSetDevice(at_)!=cudaSuccess && lent_ && strict_loan_) {
+        std::fprintf(stderr,"ds4: strict full RAM: cannot select vision loan device; restart worker\n");
+        std::fflush(stderr);std::exit(3);
+    }
     for (int i = 0; i < 2; ++i) {
         if (copied_[i]) cudaEventDestroy((cudaEvent_t) copied_[i]);
         if (used_[i]) cudaEventDestroy((cudaEvent_t) used_[i]);
@@ -440,7 +444,10 @@ void VisionTower::free_device() {
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (st_) cudaStreamDestroy((cudaStream_t) st_);
     if (cs_) cudaStreamDestroy((cudaStream_t) cs_);
-    if (lent_) cudaDeviceSynchronize();   // (the loan's memory is the experts' again once this returns)
+    if(lent_ && cudaDeviceSynchronize()!=cudaSuccess && strict_loan_) {
+        std::fprintf(stderr,"ds4: strict full RAM: vision loan cannot synchronize safely; restart worker\n");
+        std::fflush(stderr);std::exit(3);
+    }   // (the loan's memory is the experts' again once this returns)
     for (void* p : dallocs_) cudaFree(p);
     cudaSetDevice(cur);
     blas_ = st_ = cs_ = nullptr;
@@ -1018,7 +1025,7 @@ bool VisionTower::encode(const uint8_t* rgb, int width, int height, std::vector<
         }
         if (tries >= 2) {
             // Automatic CPU fallback when free VRAM + lendable tail < ViT_min (never OOMs on tight 6 GB cards)
-            if (host_ != nullptr) {
+            if (host_ != nullptr && allow_cpu_fallback_) {
                 std::fprintf(stderr, "ds4: GPU vision could not acquire %.0f MiB (%s); falling back to CPU vision\n",
                              (double) need_bytes_ / 1048576.0, err.c_str());
                 const size_t host_n = al2_off_ + (size_t) g_.out * (size_t) g_.out;

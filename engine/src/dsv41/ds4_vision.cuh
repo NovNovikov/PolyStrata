@@ -63,6 +63,9 @@ public:
         lend_ = std::move(lend);
         give_back_ = std::move(give_back);
     }
+    void set_loan_policy(bool require_sync,bool allow_cpu_fallback) {
+        strict_loan_=require_sync;allow_cpu_fallback_=allow_cpu_fallback;
+    }
     /// True when the last device side was built in lent room.
     bool on_loan() const { return lent_; }
     static constexpr int64_t kLazyMargin = 192;   // MiB the reserve must hold beyond the device side's size
@@ -90,6 +93,7 @@ private:
     std::vector<size_t> n1_off_, n2_off_, bqkv_off_, bo_off_;
     Lend lend_;
     std::function<void()> give_back_;
+    bool strict_loan_=false,allow_cpu_fallback_=true;
     bool lent_ = false;                    // the device side lives in lent room
     uint8_t* arena_ = nullptr;             // ... which dalloc hands out
     size_t arena_cap_ = 0, arena_used_ = 0;
