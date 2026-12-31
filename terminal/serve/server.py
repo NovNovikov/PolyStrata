@@ -6484,6 +6484,7 @@ class Service:
         self.inkling_cfg = {}                         # the run config (its inkling_image_max_mp and --vision-reader), for the cap that follows the engine's reader
         self.inkling_image_max_px = 0                # #7043: pictures for Inkling's CPU reader are scaled down to this many pixels (0: no cap; set at start-up from the config)
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
+        self.dsv41_first_think_end = False            # opt-in: first textual </think> ends DeepSeek 1214 reasoning
         self.think_eos_ban = True                     # #5839/#9245: default ON — reactively ban stop tokens for one step on mid-thinking EOS
         self.reasoning_soft_landing = False           # opt-in: a note before the budget, the wrap-up at a sentence's end
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
@@ -9498,6 +9499,8 @@ class Service:
             parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                      recover=self.tool_call_recovery, declared_only=declared_only,
                                      deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
+        if not raw and self.family == "deepseek41" and isinstance(parser, dsml.DsmlOutputParser):
+            parser.first_think_end = self.dsv41_first_think_end
         if self.opencc is not None and not raw:
             parser.display_filter = ToolArgDisplayFilter(self.opencc)
         inkling_special_ids = None
@@ -10179,6 +10182,8 @@ class Service:
                                                                    stream_tools=True, recover=self.tool_call_recovery,
                                                                    declared_only=declared_only,
                                                                    deferred=deferred or self.undeclared_tool_calls == "call"))
+                                    if not raw and self.family == "deepseek41" and isinstance(parser, dsml.DsmlOutputParser):
+                                        parser.first_think_end = self.dsv41_first_think_end
                                     if self.opencc is not None and not raw:
                                         parser.display_filter = ToolArgDisplayFilter(self.opencc)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
@@ -14493,6 +14498,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             raise SystemExit(f"[strata] config \"inkling_budget_cap\" must be true or false, not {cfg['inkling_budget_cap']!r}")
         svc.inkling_budget_cap = cfg["inkling_budget_cap"]
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    if "dsv41_first_think_end" in cfg and not isinstance(cfg["dsv41_first_think_end"], bool):
+        raise SystemExit(f"[strata] config \"dsv41_first_think_end\" must be true or false, not {cfg['dsv41_first_think_end']!r}")
+    svc.dsv41_first_think_end = cfg.get("dsv41_first_think_end") is True
     if cfg.get("think_eos_ban") is not None and not isinstance(cfg["think_eos_ban"], bool):
         raise SystemExit(f"[strata] config \"think_eos_ban\" must be true or false, not {cfg['think_eos_ban']!r}")
     svc.think_eos_ban = cfg.get("think_eos_ban", True) is not False         # #5839/#9245: default ON; explicit false turns it off

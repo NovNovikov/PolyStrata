@@ -179,12 +179,20 @@ class DsmlOutputParser(OutputParser):
     def tool_call_openers(cls) -> tuple[str, ...]:               # the single special token that opens every DSML tag
         return (DSML,)
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, first_think_end: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.first_think_end = first_think_end is True
         self._declared_schemas = self.schemas.copy()
         self.dsml = DsmlTranslator(self._on_param, self._on_invoke)
         self._reasoning: list[str] = []
         self._answered = False
+
+    def _quoted_think_end(self, i: int) -> bool | None:
+        # DeepSeek 1214's literal and delimiter </think> have the same token ID. Opt-in only:
+        # the caller accepts that the first textual marker ends reasoning even inside a quotation.
+        if self.first_think_end:
+            return False
+        return super()._quoted_think_end(i)
 
     def _watch(self, evs):
         for ev in evs:
@@ -231,7 +239,8 @@ class DsmlOutputParser(OutputParser):
             out = self._watch(super().feed(rest) if rest else [])
             out += self._watch(super().finish(reason))
         text = "".join(self._reasoning).strip()
-        if reason in (None, "stop") and text and not self._answered:
+        # In explicit first-marker mode, never manufacture an answer from a reasoning-only turn.
+        if not self.first_think_end and reason in (None, "stop") and text and not self._answered:
             self._answered = True
             out.append(Event("content", text))
         return out
