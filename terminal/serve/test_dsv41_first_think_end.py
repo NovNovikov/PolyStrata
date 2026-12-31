@@ -4,6 +4,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import urllib.request
@@ -248,6 +251,12 @@ class FirstThinkEndHttp(unittest.TestCase):
 
 
 class FirstThinkEndConfig(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("DS4_FIRST_THINK_END", None)
+
     def test_run_config_default_false_true_and_invalid(self):
         class Reached(Exception):
             pass
@@ -270,6 +279,61 @@ class FirstThinkEndConfig(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "dsv41_first_think_end"):
                         server.main(["--engine", "mock", "--port", "0", "--config", str(path)])
                     not_called.assert_not_called()
+
+    def test_env_flag_and_explicit_json_precedence(self):
+        class Reached(Exception):
+            pass
+        for env, cfg, expected in (("1", {}, True), ("0", {}, False), ("", {}, False),
+                                   ("1", {"dsv41_first_think_end": False}, False),
+                                   ("0", {"dsv41_first_think_end": True}, True),
+                                   ("garbage", {"dsv41_first_think_end": True}, True),
+                                   ("garbage", {"dsv41_first_think_end": False}, False)):
+            with self.subTest(env=env, cfg=cfg), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "config.json"
+                path.write_text(json.dumps(cfg), encoding="utf-8")
+                os.environ["DS4_FIRST_THINK_END"] = env
+                def reached(svc, **kwargs):
+                    self.assertIs(svc.dsv41_first_think_end, expected)
+                    raise Reached
+                with mock.patch.object(server, "serve", reached), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(Reached):
+                        server.main(["--engine", "mock", "--port", "0", "--config", str(path)])
+        for env in ("true", "2", "garbage"):
+            with self.subTest(env=env), tempfile.TemporaryDirectory() as d:
+                path = Path(d) / "config.json"
+                path.write_text("{}", encoding="utf-8")
+                os.environ["DS4_FIRST_THINK_END"] = env
+                with mock.patch.object(server, "MockEngine") as engine, mock.patch.object(server, "serve") as not_called,                         contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaisesRegex(SystemExit, "DS4_FIRST_THINK_END must be 0 or 1"):
+                        server.main(["--engine", "mock", "--port", "0", "--config", str(path)])
+                    engine.assert_not_called()
+                    not_called.assert_not_called()
+
+    def test_spawned_server_receives_inherited_shell_flag(self):
+        # The BAT/managed launcher starts a Python server process with the inherited environment.
+        # Exercise that process boundary, not just a Service attribute or a native-engine env dict.
+        script = """
+import sys
+from serve import server
+class Reached(Exception): pass
+def reached(svc, **kwargs):
+    print('FLAG=' + str(svc.dsv41_first_think_end), flush=True)
+    raise Reached
+server.serve = reached
+try:
+    server.main(['--engine', 'mock', '--port', '0', '--config', sys.argv[1]])
+except Reached:
+    pass
+"""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.json"
+            path.write_text("{}", encoding="utf-8")
+            for value, expected in (("1", "True"), ("0", "False")):
+                env = dict(os.environ, DS4_FIRST_THINK_END=value, STRATA_BLOCKING_CONSOLE="1")
+                proc = subprocess.run([sys.executable, "-c", script, str(path)], cwd=str(Path(__file__).resolve().parents[1]),
+                                      env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("FLAG=" + expected, proc.stdout)
 
 
 if __name__ == "__main__":
