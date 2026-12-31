@@ -1544,6 +1544,7 @@ struct Model::Impl {
     bool sample_drafts = std::getenv("DS4_DSPARK_SAMPLE") != nullptr && std::atoi(std::getenv("DS4_DSPARK_SAMPLE")) != 0;
     float q_temp_scale = std::getenv("DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("DS4_DSPARK_QTEMP")) : 1.0f;
     int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
+    bool draft_head_prefix = false;    // opt-in, audited single-GPU CUDA output head only
     std::FILE* dump_d = std::getenv("DS4_DSPARK_DUMP") ? std::fopen(std::getenv("DS4_DSPARK_DUMP"), "wb") : nullptr;
     float* h_dump = nullptr;          // (the dump's pinned copies: each block's stream, each block's ring)
     uint16_t* h_dump_ring = nullptr;
@@ -3117,6 +3118,7 @@ struct Model::Impl {
     // ---- loading
     bool load(const Options& opt, std::string& err) {
         o = opt;
+        draft_head_prefix = false;
         const double t0 = now_ms();
         if (!o.model.empty()) {
             if (!pk.load_direct(o, err)) return false;
@@ -3961,6 +3963,34 @@ struct Model::Impl {
         }
         if (o.verbose)
             std::fprintf(stderr, "ds4: dense weights loaded in %.1f s\n", (now_ms() - t0) / 1000.0);
+        if (const char* flag = std::getenv("DS4_DSPARK_HEAD_PREFIX"); flag != nullptr && std::strcmp(flag, "1") == 0) {
+            const char* reason = nullptr;
+            if (g.n_mtp == 0) reason = "DSpark not loaded";
+            else if (dump_d != nullptr || std::getenv("DS4_DSPARK_DUMP") != nullptr) reason = "the draft dump needs all the output rows";
+            else if (max_drafts <= 0 || max_drafts >= g.d_block) reason = "no smaller draft limit";
+            else if (devs.size() != 1 || !peer_ids.empty() || d_dev != head_dev) reason = "requires one GPU";
+            else if (o.seqs > 1) reason = "requires serial generation";
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+            if (reason == nullptr) {
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, devs[0].id) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    reason = "could not identify CUDA architecture";
+                } else if (!dspark_output_cuda_supported(prop.major)) reason = "requires pre-Blackwell CUDA";
+                else if (!gg::head_prefix_format(devs[0].head)) reason = "output head format is not covered";
+            }
+#else
+            if (reason == nullptr) reason = "requires pre-Blackwell CUDA";
+#endif
+            if (reason == nullptr) {
+                // Both head kernels keep the full-width reduction; checkpoint payloads and draft KV are unchanged.
+                draft_head_prefix = true;
+                std::fprintf(stderr, "ds4: DSpark head prefix: %d of %d output rows on serial rounds (attention still %d)\n",
+                             max_drafts, g.d_block, g.d_block);
+            } else {
+                std::fprintf(stderr, "ds4: DSpark head prefix not used (%s)\n", reason);
+            }
+        }
         // the markov steps over a head group of two or more (DS4_MK_SPLIT=0: the lead's whole rows, as before): E
         // host-mapped, the steps' slots
         // (only where every member holds its rows of the markov head: a type load_dense does not take keeps the lead's)
@@ -12821,6 +12851,9 @@ struct Model::Impl {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank;
         const int64_t p0 = pos;
         if (g.n_mtp == 0 || T < 1 || T > kWin || p0 + T > o.max_context) return true;
+        // Use the effective model limit, not the later confidence/depth/token-budget cut. Those
+        // readers still see the entire prefix this method delivered before the optimization.
+        const int K = dspark_output_rows(T, max_drafts, draft_head_prefix, sqs.size(), dump_d != nullptr);
         int tk[kWin];
         tk[0] = y;
         for (int t = 1; t < T; ++t) tk[t] = g.d_noise;
@@ -12905,7 +12938,7 @@ struct Model::Impl {
                 fn.eps = g.eps;
                 finish(e.ao, T, D, D, fn, e.st);
             }
-            if (!head_share(e, m, e.ao, T, err, !mk)) return false;
+            if (!head_share(e, m, e.ao, T, err, !mk, K)) return false;
 #if DS4_HAS_SM120_WAVE2
             sm120::invalidate_q8();
 #endif
@@ -12947,7 +12980,7 @@ struct Model::Impl {
                 sp.min_p = dq_min_p;
                 sp.seed = dq_seed;
             }
-            for (int i = 0; i < T; ++i) {   // the markov bias of the token before, then that position's draft
+            for (int i = 0; i < K; ++i) {   // the markov bias of the token before, then that position's draft
                 if (d_mk_head_q8 != nullptr) markov_add_q8(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
                 else markov_add(hd.logits + (size_t) i * V, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
                 if (drafts_q) {
@@ -12957,17 +12990,17 @@ struct Model::Impl {
                     strata::dsv41k::sample_tokens(hd.logits + (size_t) i * V, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
             }
         }
-        confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
+        confidence(hd.x, d_mk_embed, d_ints, d_conf, K, D, R, d_confv, hd.st);
         int tok[kWin + 1];
         float cf[kWin];
 #if defined(STRATA_METAL)
         ds4_metal_flush();   // (a host read of a device result: commit the batched dispatches first)
 #endif
-        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (K + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_w, d_confv, (size_t) K * 4, cudaMemcpyDeviceToHost, hd.st));
         CK(cudaStreamSynchronize(hd.st));
-        for (int i = 0; i <= T; ++i) tok[i] = h_idx[i];
-        for (int i = 0; i < T; ++i) cf[i] = h_w[i];
+        for (int i = 0; i <= K; ++i) tok[i] = h_idx[i];
+        for (int i = 0; i < K; ++i) cf[i] = h_w[i];
         if (dump_d != nullptr) {   // 'D', the block's position, y, T, then the drafts, their confidences, the hidden
             std::vector<float> xs((size_t) T * D);   // rows before the final norm; then each block's ring and stream
             CK(cudaMemcpy(xs.data(), hd.x, xs.size() * 4, cudaMemcpyDeviceToHost));
@@ -12985,7 +13018,7 @@ struct Model::Impl {
             std::fflush(dump_d);
             cudaSetDevice(hd.id);
         }
-        for (int i = 0; i < T; ++i) {
+        for (int i = 0; i < K; ++i) {
             out.push_back(tok[i + 1]);
             conf.push_back(cf[i]);
         }
@@ -15808,7 +15841,7 @@ struct Model::Impl {
     // logits (columns [v0, v0 + vn), head_cols); the lead gathers the others' into d.logits (rows V apart) - two
     // slots by seq (Vmax apart, the widest share's), a member reusing one once the lead acknowledged it.  gather
     // false: each member keeps its share (the drafter's markov steps over the group, mk_split)
-    bool head_share(Dev& d, int mi, const float* xn, int rows, std::string& err, bool gather = true) {
+    bool head_share(Dev& d, int mi, const float* xn, int rows, std::string& err, bool gather = true, int prefix_rows = 0) {
         const int V = g.vocab, D = g.dim, nm = head_nm();
         int v0 = 0, vn = 0, Vmax = 0, z = 0;
         head_cols(nm, mi, v0, vn);
@@ -15829,6 +15862,25 @@ struct Model::Impl {
 #endif
                                                                                    )
                                         : std::max(1, x3::mv_cols(d.head));
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+        // The only reduced dispatch is the single-device draft head. Keep the original grouping for
+        // every kept tile: skip whole tail tiles and preserve the template width of a partial tile.
+        if (nm == 1 && prefix_rows > 0 && prefix_rows < rows) {
+            for (int c = 0; c < prefix_rows; c += per) {
+                const auto j = job(d.head, xn + (size_t) c * D, out + (size_t) c * ld, std::min(per, rows - c), D, ld);
+                const int active = std::min(j.ncol, prefix_rows - c);
+                if (active == j.ncol) {
+                    if (!mv(d, {j}, err)) return false;
+                } else if (!gg::mv_head_prefix(j, active, d.st)) {
+                    err = "DSpark head prefix projection failed";
+                    return false;
+                }
+            }
+            return true;
+        }
+#else
+        (void) prefix_rows;
+#endif
         for (int c = 0; c < rows; c += per)
             if (!mv(d, {job(d.head, xn + (size_t) c * D, out + (size_t) c * ld, std::min(per, rows - c), D, ld)}, err))
                 return false;

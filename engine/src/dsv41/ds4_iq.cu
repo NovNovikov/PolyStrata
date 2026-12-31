@@ -2533,7 +2533,7 @@ __device__ __forceinline__ float sub8_sum(float v) {
 // Stages 4 Q5_K blocks (1024 activations) + precomputed sub-block sums xs ONCE per CTA in conflict-free SMEM,
 // overlaps both rows' coalesced uint4 weight loads with activation staging before a single barrier, and shares
 // each sm_xa/sm_xb/sm_xd/sm_xs SMEM read across both rows in registers (0 inner branches, bit-exact across NC).
-template <int NC, int PAIR = 2, int MIN_CTA = 4>
+template <int NC, int PAIR = 2, int MIN_CTA = 4, bool PREFIX = false>
 __global__ void __launch_bounds__(kThreads, MIN_CTA) mv_q5k_pair_kernel(const Jobs J) {
     __shared__ __align__(16) uint4 stage[kWarps][PAIR][4][11];
     __shared__ __align__(16) int4 sm_xa[NC][32];
@@ -2581,7 +2581,7 @@ __global__ void __launch_bounds__(kThreads, MIN_CTA) mv_q5k_pair_kernel(const Jo
                 xs = __dp4a(0x01010101, xb.z, xs);
                 xs = __dp4a(0x01010101, xb.w, xs);
                 sm_xs[c][sb] = (float) xs;
-            } else {
+            } else if constexpr (!PREFIX) {
                 sm_xa[c][sb] = make_int4(0, 0, 0, 0);
                 sm_xb[c][sb] = make_int4(0, 0, 0, 0);
                 sm_xd[c][sb] = 0.0f;
@@ -2629,6 +2629,7 @@ __global__ void __launch_bounds__(kThreads, MIN_CTA) mv_q5k_pair_kernel(const Jo
             }
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
+                if constexpr (PREFIX) { if (c >= b.ncol) continue; }
                 const int4 xa = sm_xa[c][lane32];
                 int dot0 = __dp4a(q0[0], xa.x, 0);
                 dot0 = __dp4a(q0[1], xa.y, dot0);
@@ -2683,7 +2684,7 @@ __global__ void __launch_bounds__(kThreads, MIN_CTA) mv_q5k_pair_kernel(const Jo
 // 8-lane/row Q5_K GEMV kernel for nblk % 4 != 0 (attn_q_b k=1280 nblk=5, shexp_dn k=2304 nblk=9).
 // 100% lane utilization (zero idle tail lanes), 4-way free SMEM broadcast across 4 sub-warps per warp,
 // stages KT=40 sub-blocks (5 Q5_K blocks = full attn_q_b in 1 shot, 0 loop syncs!), bit-exact across NC.
-template <int NC, int KT = 40, int MIN_CTA = 6>
+template <int NC, int KT = 40, int MIN_CTA = 6, bool PREFIX = false>
 __global__ void __launch_bounds__(128, MIN_CTA) mv_q5k_sub8_kernel(const Jobs J) {
     constexpr int kNW = 4, kT = 128, kB = KT / 8;
     __shared__ __align__(16) int4 sm_xa[NC][KT];
@@ -2727,7 +2728,7 @@ __global__ void __launch_bounds__(128, MIN_CTA) mv_q5k_sub8_kernel(const Jobs J)
                 xs = __dp4a(0x01010101, xb.z, xs);
                 xs = __dp4a(0x01010101, xb.w, xs);
                 sm_xs[c][sb] = (float) xs;
-            } else {
+            } else if constexpr (!PREFIX) {
                 sm_xa[c][sb] = make_int4(0, 0, 0, 0);
                 sm_xb[c][sb] = make_int4(0, 0, 0, 0);
                 sm_xd[c][sb] = 0.0f;
@@ -2752,6 +2753,7 @@ __global__ void __launch_bounds__(128, MIN_CTA) mv_q5k_sub8_kernel(const Jobs J)
                 const int sb = db * 8 + ib;
 #pragma unroll
                 for (int c = 0; c < NC; ++c) {
+                    if constexpr (PREFIX) { if (c >= b.ncol) continue; }
                     const int4 xa = sm_xa[c][sb];
                     const int4 xb = sm_xb[c][sb];
                     int dot = __dp4a(q[0], xa.x, 0);
@@ -3526,7 +3528,7 @@ static bool dq_q5k_old() {
     return old;
 }
 
-template <int T>
+template <int T, bool PREFIX = false>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
     if constexpr (T == kQ5_K) {
         if (!dq_q5k_old()) {
@@ -3539,22 +3541,22 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
             if (aligned16 && all_mul4) {
                 const dim3 qgrid2((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
                 const dim3 qgrid1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
-                if (max_c <= 1) strata_ds4_launch((mv_q5k_pair_kernel<1, 2, 4>), qgrid2, kThreads, 0, s, J);
-                else if (max_c <= 2) strata_ds4_launch((mv_q5k_pair_kernel<2, 2, 4>), qgrid2, kThreads, 0, s, J);
-                else if (max_c <= 4) strata_ds4_launch((mv_q5k_pair_kernel<4, 2, 4>), qgrid2, kThreads, 0, s, J);
-                else if (max_c <= 6) strata_ds4_launch((mv_q5k_pair_kernel<6, 2, 4>), qgrid2, kThreads, 0, s, J);
-                else if (max_c <= 8) strata_ds4_launch((mv_q5k_pair_kernel<8, 2, 4>), qgrid2, kThreads, 0, s, J);
-                else strata_ds4_launch((mv_q5k_pair_kernel<16, 1, 2>), qgrid1, kThreads, 0, s, J);
+                if (max_c <= 1) strata_ds4_launch((mv_q5k_pair_kernel<1, 2, 4, PREFIX>), qgrid2, kThreads, 0, s, J);
+                else if (max_c <= 2) strata_ds4_launch((mv_q5k_pair_kernel<2, 2, 4, PREFIX>), qgrid2, kThreads, 0, s, J);
+                else if (max_c <= 4) strata_ds4_launch((mv_q5k_pair_kernel<4, 2, 4, PREFIX>), qgrid2, kThreads, 0, s, J);
+                else if (max_c <= 6) strata_ds4_launch((mv_q5k_pair_kernel<6, 2, 4, PREFIX>), qgrid2, kThreads, 0, s, J);
+                else if (max_c <= 8) strata_ds4_launch((mv_q5k_pair_kernel<8, 2, 4, PREFIX>), qgrid2, kThreads, 0, s, J);
+                else strata_ds4_launch((mv_q5k_pair_kernel<16, 1, 2, PREFIX>), qgrid1, kThreads, 0, s, J);
                 return;
             }
             if (aligned16) {
                 const dim3 sgrid((unsigned) ((max_n + 15) / 16), (unsigned) nj);
-                if (max_c <= 1) strata_ds4_launch((mv_q5k_sub8_kernel<1, 40, 6>), sgrid, 128, 0, s, J);
-                else if (max_c <= 2) strata_ds4_launch((mv_q5k_sub8_kernel<2, 40, 6>), sgrid, 128, 0, s, J);
-                else if (max_c <= 4) strata_ds4_launch((mv_q5k_sub8_kernel<4, 40, 6>), sgrid, 128, 0, s, J);
-                else if (max_c <= 6) strata_ds4_launch((mv_q5k_sub8_kernel<6, 40, 6>), sgrid, 128, 0, s, J);
-                else if (max_c <= 8) strata_ds4_launch((mv_q5k_sub8_kernel<8, 40, 6>), sgrid, 128, 0, s, J);
-                else strata_ds4_launch((mv_q5k_sub8_kernel<16, 32, 2>), sgrid, 128, 0, s, J);
+                if (max_c <= 1) strata_ds4_launch((mv_q5k_sub8_kernel<1, 40, 6, PREFIX>), sgrid, 128, 0, s, J);
+                else if (max_c <= 2) strata_ds4_launch((mv_q5k_sub8_kernel<2, 40, 6, PREFIX>), sgrid, 128, 0, s, J);
+                else if (max_c <= 4) strata_ds4_launch((mv_q5k_sub8_kernel<4, 40, 6, PREFIX>), sgrid, 128, 0, s, J);
+                else if (max_c <= 6) strata_ds4_launch((mv_q5k_sub8_kernel<6, 40, 6, PREFIX>), sgrid, 128, 0, s, J);
+                else if (max_c <= 8) strata_ds4_launch((mv_q5k_sub8_kernel<8, 40, 6, PREFIX>), sgrid, 128, 0, s, J);
+                else strata_ds4_launch((mv_q5k_sub8_kernel<16, 32, 2, PREFIX>), sgrid, 128, 0, s, J);
                 return;
             }
         }
@@ -4620,6 +4622,20 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         }
     return true;
 }
+
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+// Same template width and per-row reduction as a full head launch. In the staged Q5_K kernels only,
+// PREFIX also removes dot-products for inactive activations (the regular kernels use zero staging).
+bool mv_head_prefix(const MvJob& q, int full_cols, cudaStream_t s) {
+    if (q.ncol < 1 || q.ncol >= full_cols || full_cols > 8 || q.k % 256 != 0) return false;
+    Jobs J{};
+    J.j[0] = q;
+    if (q.type == kQ5_K) mv_nc<kQ5_K, true>(J, 1, q.n, full_cols, s);
+    else if (q.type == kQ6_K) mv_nc<kQ6_K>(J, 1, q.n, full_cols, s);
+    else return false;
+    return true;
+}
+#endif
 
 bool use_wmma_dense_gemm() {
     if (const char* v = std::getenv("DS4_WMMA_DENSE_GEMM")) return v[0] == '1';

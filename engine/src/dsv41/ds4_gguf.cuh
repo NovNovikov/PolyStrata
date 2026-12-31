@@ -66,6 +66,12 @@ bool prepare(cudaStream_t s);
 /// row), kFmtMXFP4 (raw = MXFP4 [n][k / 32] blocks, ld bytes a row; 0: mx_row_bytes(k)) - an expert's matrix in VRAM -
 /// or kFmtQ8_0 (raw = Q8_0 [n][k / 32] blocks, ld bytes a row; 0: q8_row_bytes(k)).
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s);
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+/// Pre-Blackwell CUDA draft heads only. Keep the kernel and tiling of q.ncol, computing active_cols rows.
+bool head_prefix_format(const x3::Mat& m);
+bool mv_head_prefix(const x3::MvJob& q, int active_cols, cudaStream_t s);
+#endif
+
 /// The columns [c0, c0 + nc) of such a matrix: its rows c0 .. c0 + nc - 1, a contiguous range.
 x3::Mat view(const x3::Mat& m, int c0, int nc);
 /// x3::reconstruct_rows' layout from a BF16 or Q8_0 matrix: dst[r][c] = W[c][r] (n rows of k values), F16 or BF16

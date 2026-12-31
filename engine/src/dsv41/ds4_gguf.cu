@@ -1693,10 +1693,13 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
     return v;
 }
 
-bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
+// Only the audited single GGUF draft-head job may pass prefix_cols. Keep q.ncol for the original
+// dispatch geometry and alignment, and use prefix_cols for the per-activation work.
+template <bool PREFIX>
+static bool mv_impl(const x3::MvJob* jobs, int n, cudaStream_t s, int prefix_cols = 0) {
     if (n <= 0 || n > x3::kMaxMvJobs) return false;
 #if DS4_HAS_SM120_WAVE2
-    if (n == 1 && jobs[0].m != nullptr && jobs[0].bias == nullptr && jobs[0].alpha == 1.0f) {
+    if (!PREFIX && n == 1 && jobs[0].m != nullptr && jobs[0].bias == nullptr && jobs[0].alpha == 1.0f) {
         const x3::MvJob& q = jobs[0];
         const x3::Mat& m = *q.m;
         const bool contig_io = (q.ncol == 1) || (q.xf_cs == (size_t) m.k && q.y_cs == (size_t) m.n);
@@ -1733,6 +1736,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     QI.n = 0;
     for (int i = 0; i < n; ++i) {
         const x3::MvJob& q = jobs[i];
+        const int active_cols = PREFIX ? prefix_cols : q.ncol;
         const x3::Mat& m = *q.m;
         if (m.fmt == kFmtGG) {   // the activations rounded to int8 (job i's rows of the scratch), then ds4_iq's GEMV
             Scratch* sc = scratch(s);
@@ -1746,14 +1750,14 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
                 return false;
             }
             const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
-            const int qi = quant_add(QI, q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32);
+            const int qi = quant_add(QI, q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, active_cols, m.k, sc->mq + at, sc->md + at / 32);
             iq::MvJob& b = IJ[nij++];
             b.w = (const uint8_t*) m.raw;
             b.ld = row_stride(m);
             b.type = m.K;
             b.k = m.k;
             b.n = m.n;
-            b.ncol = q.ncol;
+            b.ncol = active_cols;
             b.xq = QI.q[qi];
             b.xd = QI.d[qi];
             b.y = q.y;
@@ -1782,7 +1786,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
         b.alpha = q.alpha;
         b.k = m.k;
         b.n = m.n;
-        b.ncol = q.ncol;
+        b.ncol = active_cols;
         max_n[f] = std::max(max_n[f], m.n);
         max_k[f] = std::max(max_k[f], m.k);
         max_c[f] = std::max(max_c[f], q.ncol);
@@ -1794,7 +1798,7 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
                 return false;
             }
             const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
-            const int qi = quant_add(QI, q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32);
+            const int qi = quant_add(QI, q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, active_cols, m.k, sc->mq + at, sc->md + at / 32);
             b.xq = QI.q[qi];
             b.xd = QI.d[qi];
             vec[f] = vec[f] && b.ld % 4 == 0 && ((uintptr_t) b.w & 3u) == 0 && (m.k / 32) % 2 == 0;
@@ -1833,6 +1837,14 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
             }
     }
 #endif
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+    if (PREFIX && nij > 0) {
+        if (!iq::mv_head_prefix(IJ[0], jobs[0].ncol, s)) {
+            fail("mv: unsupported draft head prefix");
+            return false;
+        }
+    } else
+#endif
     if (nij > 0 && !iq::mv(IJ, nij, s)) {
         fail("mv: a low-bit job not covered");
         return false;
@@ -1862,6 +1874,23 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
     check("mv");
     return true;
 }
+
+bool mv(const x3::MvJob* jobs, int n, cudaStream_t s) {
+    return mv_impl<false>(jobs, n, s);
+}
+
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+bool head_prefix_format(const x3::Mat& m) {
+    return m.fmt == kFmtBF16 || m.fmt == kFmtQ8_0 ||
+           (m.fmt == kFmtGG && (m.K == iq::kQ5_K || m.K == iq::kQ6_K));
+}
+
+bool mv_head_prefix(const x3::MvJob& q, int active_cols, cudaStream_t s) {
+    if (q.m == nullptr || !head_prefix_format(*q.m) || active_cols < 1 || active_cols >= q.ncol || q.ncol > 8)
+        return false;
+    return mv_impl<true>(&q, 1, s, active_cols);
+}
+#endif
 
 void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
 #if defined(STRATA_METAL)

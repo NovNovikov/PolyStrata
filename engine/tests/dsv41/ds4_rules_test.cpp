@@ -427,12 +427,33 @@ void test_11365_stream_preprobe() {
     CHECK(!stream_preprobe_loses(0.0, 0.1, 8) && !stream_preprobe_loses(1.0, 0.0, 8), "#11365 zero-safe");
 }
 
+void test_dspark_head_prefix_width() {
+    using strata::ds4::dspark_output_cuda_supported;
+    CHECK(!dspark_output_cuda_supported(5) && dspark_output_cuda_supported(6) &&
+          dspark_output_cuda_supported(7) && dspark_output_cuda_supported(8) &&
+          dspark_output_cuda_supported(9) && !dspark_output_cuda_supported(10) &&
+          !dspark_output_cuda_supported(11) && !dspark_output_cuda_supported(12),
+          "CUDA prefix supports Pascal through Hopper only");
+    using strata::ds4::dspark_output_rows;
+    for (int t = 1; t <= 8; ++t) for (int limit = -1; limit <= 9; ++limit) {
+        const int expected = limit > 0 && limit < t ? limit : t;
+        CHECK(dspark_output_rows(t, limit, true, 0, false) == expected &&
+              dspark_output_rows(t, limit, true, 1, false) == expected,
+              "serial effective limit T=%d K=%d", t, limit);
+        CHECK(dspark_output_rows(t, limit, false, 1, false) == t &&
+              dspark_output_rows(t, limit, true, 2, false) == t &&
+              dspark_output_rows(t, limit, true, 1, true) == t,
+              "off, parallel and dump must keep T=%d K=%d", t, limit);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_semantic_read_tail();
     test_11671_partial_wmma_tile_zero_fill();
     test_11479_dspark_cli_order();
+    test_dspark_head_prefix_width();
     test_11375_11373_ram_store_budget_and_commit();
     test_11284_tune_lane_and_sm86();
     test_sm120_wave2_bridge_invariants();

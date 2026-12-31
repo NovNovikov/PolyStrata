@@ -15,6 +15,16 @@
 
 namespace strata::ds4 {
 
+inline bool dspark_output_cuda_supported(int major) {
+    return major >= 6 && major < 10;  // Pascal through Hopper, excluding all Blackwell families
+}
+
+// Shorten only the draft output stage. The caller still passes the original width to
+// every attention layer and to the head kernel's dispatch selector.
+inline int dspark_output_rows(int width, int limit, bool eligible, size_t slots, bool full_dump) {
+    return eligible && slots <= 1 && !full_dump && limit > 0 && limit < width ? limit : width;
+}
+
 // DS4_DEFAULTS=026: the master switch.  Every default the DeepSeek engine changed since v0.2.6 goes back to what v0.2.6 did, so "off" in the app's
 // "DeepSeek speed-ups" really is version 0.2.6.  Each rule below takes `v026` (the engine passes defaults_026()); an explicit per-feature variable or
 // flag (DS4_ATTN_SLAB=N, DS4_COPY_PIN=1, DS4_FAST_ATTN=1, --experts N, --prefill-chunk N, ...) still wins over it.  The list, from

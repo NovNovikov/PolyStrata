@@ -3,11 +3,13 @@
 //   1. Q1_0 (qt=41) CUDA dequant_rows (F16 + BF16), f16_rows, mv (dense GEMV), gate_up, down vs FP64 ref
 //   2. CUDA engram_dequant & engram_dequant_tok for all 3 formats: BF16 (fmt=4), Q8_0 (fmt=5), IQ4_NL (fmt=2)
 
+#include "ds4_experts_rule.hpp"
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
 #include "ds4_kernels.cuh"
 #include "ds4_q10_cpu.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/dsv41/sampler.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -18,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -924,6 +927,145 @@ void test_sparse_attn_partial_tile_finite() {
     std::printf("  [PASS] sparse_attn partial-tile finiteness & accuracy (#11671)\n");
 }
 
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+// Check the real draft-side kernels used by the single-GPU path, without downloading a model.
+void test_draft_head_prefix() {
+    namespace gg = strata::ds4::gguf;
+    namespace iq = gg::iq;
+    namespace sk = strata::dsv41k;
+    using strata::kernels::f16_from_f32;
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    if (!strata::ds4::dspark_output_cuda_supported(prop.major)) return;
+    constexpr int V = 3077, R = 32, T = 8, D = 5120;
+    float *x = nullptr, *y = nullptr, *conf = nullptr, *cw = nullptr;
+    uint8_t* weights = nullptr;
+    uint16_t *eme = nullptr, *mh = nullptr;
+    int* tok = nullptr;
+    sk::SpecList* q = nullptr;
+    CK(cudaMalloc(&x, T * D * sizeof(float)));
+    CK(cudaMalloc(&y, T * V * sizeof(float)));
+    CK(cudaMalloc(&conf, T * sizeof(float)));
+    CK(cudaMalloc(&cw, (D + R) * sizeof(float)));
+    CK(cudaMalloc(&weights, (size_t) V * D * 2));
+    CK(cudaMalloc(&eme, V * R * 2));
+    CK(cudaMalloc(&mh, V * R * 2));
+    CK(cudaMalloc(&tok, (T + 1) * sizeof(int)));
+    CK(cudaMalloc(&q, T * sizeof(sk::SpecList)));
+    CHECK(gg::prepare(nullptr), "draft head GEMV scratch allocation");
+    std::mt19937 rng(48135);
+    auto fr = [&] { return ((int) (rng() % 511) - 255) / 256.0f; };
+    auto bf = [](float f) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, 4);
+        return (uint16_t) (bits >> 16);
+    };
+    std::vector<float> hx(T * D), wc(D + R);
+    std::vector<uint16_t> em(V * R), hw(V * R);
+    for (float& f : hx) f = fr();
+    for (float& f : wc) f = fr() * 0.01f;
+    for (uint16_t& v : em) v = bf(fr());
+    for (uint16_t& v : hw) v = f16_from_f32(fr() * 0.08f);
+    CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(cw, wc.data(), wc.size() * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(eme, em.data(), em.size() * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(mh, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice));
+
+    struct Chain { int ids[T + 1]; float confidence[T]; sk::SpecList list[T]; };
+    auto chain = [&](int n, int dim, bool sampled) {
+        Chain out{};
+        constexpr int old = 7;
+        CK(cudaMemcpy(tok, &old, sizeof(old), cudaMemcpyHostToDevice));
+        sk::SamplerParams sp;
+        sp.greedy = !sampled; sp.temperature = sampled ? 0.8f : 0.0f;
+        sp.top_k = 24; sp.top_p = 0.91f; sp.min_p = 0.015f; sp.seed = 98123;
+        for (int i = 0; i < n; ++i) {
+            strata::ds4::markov_add(y + i * V, eme, mh, tok + i, V, R, nullptr);
+            sp.counter = 37 + i;
+            if (sampled) sk::sample_draft(y + i * V, 1, V, sp, q + i, tok + i + 1, nullptr);
+            else sk::sample_tokens(y + i * V, 1, V, nullptr, 0, sp, tok + i + 1, nullptr);
+        }
+        strata::ds4::confidence(x, eme, tok, cw, n, dim, R, conf, nullptr);
+        CK(cudaMemcpy(out.ids, tok, (n + 1) * sizeof(int), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(out.confidence, conf, n * sizeof(float), cudaMemcpyDeviceToHost));
+        if (sampled) CK(cudaMemcpy(out.list, q, n * sizeof(sk::SpecList), cudaMemcpyDeviceToHost));
+        return out;
+    };
+    auto cutoff = [](const Chain& c, int n) {
+        float cum = 1.0f;
+        int i = 0;
+        for (; i < n && c.confidence[i] >= 0.4f && (cum *= c.confidence[i]) >= 0.18f; ++i) {}
+        return i;
+    };
+
+    for (const auto& test : {std::pair{gg::kFmtGG, iq::kQ5_K}, std::pair{gg::kFmtGG, iq::kQ6_K},
+                             std::pair{gg::kFmtBF16, 0}, std::pair{gg::kFmtQ8_0, 0},
+                             std::pair{gg::kFmtGG, -iq::kQ5_K}}) {
+        const int dim = test.second < 0 ? 1280 : D;  // alternate staged Q5_K kernel
+        const int kind = std::abs(test.second);
+        const size_t rb = test.first == gg::kFmtGG ? gg::type_row_bytes(kind, dim) :
+                          test.first == gg::kFmtQ8_0 ? gg::q8_row_bytes(dim) : (size_t) dim * 2;
+        std::vector<uint8_t> bytes((size_t) V * rb);
+        for (uint8_t& b : bytes) b = (uint8_t) rng();
+        if (test.first == gg::kFmtBF16) {
+            for (size_t i = 0; i < bytes.size(); i += 2) {
+                const uint16_t v = bf(fr() * 0.06f);
+                std::memcpy(bytes.data() + i, &v, 2);
+            }
+        } else {
+            const size_t block = test.first == gg::kFmtQ8_0 ? gg::kQ8Bytes : gg::type_row_bytes(kind, 256);
+            for (size_t i = 0; i < bytes.size(); i += block) {
+                const uint16_t scale = f16_from_f32(fr() * 0.006f);
+                const size_t off = kind == iq::kQ6_K ? block - 2 : 0;
+                std::memcpy(bytes.data() + i + off, &scale, 2);
+                if (kind == iq::kQ5_K) std::memcpy(bytes.data() + i + 2, &scale, 2);
+            }
+        }
+        CK(cudaMemcpy(weights, bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
+        gg::x3::Mat m;
+        m.k = dim; m.n = V; m.K = kind; m.fmt = test.first; m.raw = weights;
+        gg::x3::MvJob j;
+        j.m = &m; j.xf = x; j.y = y; j.xf_cs = dim; j.y_cs = V;
+        std::vector<float> full(T * V), got(T * V);
+        const std::vector<uint8_t> untouched(T * V * 4, 0xa5);
+        for (int width = 2; width <= T; ++width) {
+            j.ncol = width;
+            CHECK(gg::mv(&j, 1, nullptr), "stock head W=%d, fmt=%d, kind=%d", width, m.fmt, kind);
+            CK(cudaMemcpy(full.data(), y, width * V * 4, cudaMemcpyDeviceToHost));
+            for (int active = 1; active < width; ++active) {
+                CK(cudaMemset(y, 0xa5, T * V * 4));
+                CHECK(gg::mv_head_prefix(j, active, nullptr), "prefix head W=%d K=%d", width, active);
+                CK(cudaMemcpy(got.data(), y, T * V * 4, cudaMemcpyDeviceToHost));
+                CHECK(std::memcmp(full.data(), got.data(), active * V * 4) == 0,
+                      "prefix logits differ: fmt=%d type=%d D=%d W=%d K=%d", m.fmt, kind, dim, width, active);
+                CHECK(std::memcmp(got.data() + active * V, untouched.data(), (T - active) * V * 4) == 0,
+                      "head wrote unused rows: W=%d K=%d", width, active);
+                if ((width != 5 && width != T) || active != 3) continue;
+                for (bool sampled : {false, true}) {
+                    CK(cudaMemcpy(y, full.data(), width * V * 4, cudaMemcpyHostToDevice));
+                    const Chain control = chain(width, dim, sampled);
+                    CK(cudaMemcpy(y, got.data(), active * V * 4, cudaMemcpyHostToDevice));
+                    const Chain prefix = chain(active, dim, sampled);
+                    CHECK(std::memcmp(control.ids, prefix.ids, (active + 1) * 4) == 0, "draft token prefix changed");
+                    CHECK(std::memcmp(control.confidence, prefix.confidence, active * 4) == 0, "draft confidences changed");
+                    CHECK(cutoff(control, active) == cutoff(prefix, active), "confidence cutoff changed");
+                    if (sampled) for (int i = 0; i < active; ++i) {
+                        const int n = control.list[i].n;
+                        CHECK(n >= 1 && n <= 64 && n == prefix.list[i].n &&
+                              std::memcmp(control.list[i].ids, prefix.list[i].ids, n * sizeof(int)) == 0 &&
+                              std::memcmp(control.list[i].p, prefix.list[i].p, n * sizeof(double)) == 0,
+                              "draft distribution changed, row=%d", i);
+                    }
+                }
+            }
+        }
+    }
+    CK(cudaFree(x)); CK(cudaFree(y)); CK(cudaFree(conf)); CK(cudaFree(cw)); CK(cudaFree(weights));
+    CK(cudaFree(eme)); CK(cudaFree(mh)); CK(cudaFree(tok)); CK(cudaFree(q));
+    std::printf("  [DSpark prefix] raw logits, untouched tail, greedy/sampled tokens, confidence and q distribution\n");
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -940,6 +1082,9 @@ int main(int argc, char** argv) {
     test_cuda_engram_3formats();
     test_cuda_q5k_and_wmma();
     test_sparse_attn_partial_tile_finite();
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL) && !defined(STRATA_DS4_SYCL)
+    test_draft_head_prefix();
+#endif
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
         return 1;
