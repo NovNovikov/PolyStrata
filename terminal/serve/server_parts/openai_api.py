@@ -160,7 +160,7 @@ def _is_json(text: str) -> bool:
         return False
 
 
-def openai_collect(chunks) -> dict:
+def openai_collect(chunks, *, preserve_reasoning=False) -> dict:
     content, reasoning, by_index, last, mcp = [], [], {}, None, []
     lps = {}                                       # "content" / "reasoning_content" -> logprob entries
     for c in chunks:
@@ -210,7 +210,7 @@ def openai_collect(chunks) -> dict:
     content_text = "".join(content)
     reasoning_text = "".join(reasoning)
     msg = {"role": "assistant", "content": content_text or (None if calls else "")}
-    if reasoning_text and reasoning_text.strip() and reasoning_text.strip() == content_text.strip():
+    if not preserve_reasoning and reasoning_text and reasoning_text.strip() and reasoning_text.strip() == content_text.strip():
         reasoning_text = ""         # a turn with no </think>: the text is the answer; it is not also reasoning
     if reasoning_text:
         msg["reasoning_content"] = reasoning_text

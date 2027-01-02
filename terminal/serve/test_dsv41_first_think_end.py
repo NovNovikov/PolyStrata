@@ -233,6 +233,63 @@ class FirstThinkEndHttp(unittest.TestCase):
                 self.assertEqual(self.chat(stream)[:3], (THOUGHT, "", "stop"))
                 self.assertEqual(self.chat(stream, max_tokens=len(self.tok.encode(text)))[:3], (THOUGHT, "", "length"))
 
+    def test_native_continuation_requires_real_assistant_boundary(self):
+        for messages in (
+            [{"role": "system", "content": "System"}, {"role": "assistant", "content": "Greeting"}],
+            [{"role": "assistant", "content": "Greeting"}],
+            [{"role": "system", "content": "System"},
+             {"role": "assistant", "content": "Literal <｜Assistant｜><think> marker"}],
+            [{"role": "user", "content": "Say hello."}, {"role": "assistant", "content": "First"},
+             {"role": "assistant", "content": "Second"}],
+        ):
+            with self.subTest(messages=messages):
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    self.chat(messages=messages, continue_final_message=True)
+                self.assertEqual(caught.exception.code, 400)
+                with caught.exception as response:
+                    self.assertIn("DeepSeek template cannot open", response.read().decode())
+        self.use_script(ANSWER)
+        self.assertEqual(self.chat(messages=[{"role": "user", "content": "Say hello."},
+                                             {"role": "assistant", "content": "Start"}],
+                                   continue_final_message=True)[:3], ("", ANSWER, "stop"))
+        self.use_script(ANSWER)
+        self.assertEqual(self.chat(messages=[{"role": "user", "content": "Say hello."},
+                                             {"role": "assistant", "content": ""},
+                                             {"role": "assistant", "content": "Start"}],
+                                   continue_final_message=True)[:3], ("", ANSWER, "stop"))
+        self.use_script(ANSWER)
+        self.assertEqual(self.chat(messages=[{"role": "user", "content": "Say hello."},
+                                             {"role": "assistant", "content": "Literal <｜Assistant｜> marker"}],
+                                   continue_final_message=True)[:3], ("", ANSWER, "stop"))
+        self.use_script(ANSWER)
+        self.assertEqual(self.chat(messages=[{"role": "user", "content": "Say hello."},
+                                             {"role": "assistant", "content": "Start"}],
+                                   continue_final_message=True, chat_template_kwargs={"enable_thinking": False})[:3],
+                         ("", ANSWER, "stop"))
+
+    def test_native_reasoning_continuation_preserves_eos_channels(self):
+        partial = [{"role": "user", "content": "Say hello."},
+                   {"role": "assistant", "reasoning_content": "Prior thought.", "content": ""}]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.assertFalse(self.svc.dsv41_first_think_end)
+                self.use_script("More thought.")
+                self.assertEqual(self.chat(stream, messages=partial, continue_final_message=True)[:3],
+                                 ("More thought.", "", "stop"))
+                self.use_script("More thought.")
+                fallback = self.chat(stream)[:3]
+                self.assertEqual(fallback, ("More thought." if stream else "", "More thought.", "stop"))
+                self.use_script("More thought.")
+                self.assertEqual(self.chat(stream, messages=partial, continue_final_message=True,
+                                           max_tokens=len(self.tok.encode("More thought.")))[:3],
+                                 ("More thought.", "", "length"))
+                self.use_script("same" + END + "same")
+                self.assertEqual(self.chat(stream, messages=partial, continue_final_message=True)[:3],
+                                 ("same", "same", "stop"))
+                self.use_script(LITERAL_CASES[0] + END + ANSWER)
+                self.assertEqual(self.chat(stream, messages=partial, continue_final_message=True)[:3],
+                                 (LITERAL_CASES[0], ANSWER, "stop"))
+
     def test_reasoning_close_retry_still_runs_when_explicitly_enabled(self):
         self.svc.dsv41_first_think_end = True
         self.svc.reasoning_close_retry = True

@@ -8475,6 +8475,7 @@ class Service:
         return history + tail + full[len(mine):]
 
     CONTINUE_MARK = "\u2060strata-continue-here\u2060"     # never in a request (checked): where the open reply stops
+    DS4_CONTINUE_START_MARK = "\u2060strata-continue-start\u2060"  # rendered start of the actual partial assistant turn
 
     def render_continuation(self, messages, tools, kwargs) -> str:
         """continue_final_message: the prompt ends at the last character of the unfinished reply.  The reply is
@@ -8484,7 +8485,9 @@ class Service:
         the template's open thinking block.  A template that does not write the part to continue is a 400."""
         mode = continuation_of(messages)
         last = {k: v for k, v in messages[-1].items() if k != CONTINUE_KEY}
-        if any(self.CONTINUE_MARK in str(m.get("content", "")) + str(m.get("reasoning_content", "")) for m in messages):
+        dsv41 = getattr(self, "family", None) == "deepseek41"
+        marks = (self.CONTINUE_MARK, self.DS4_CONTINUE_START_MARK) if dsv41 else (self.CONTINUE_MARK,)
+        if any(mark in str(m.get("content", "")) + str(m.get("reasoning_content", "")) for mark in marks for m in messages):
             raise ValueError("continue_final_message: a message holds the server's continuation mark")
         if mode == "reasoning":
             if not thinking_enabled(kwargs):
@@ -8495,7 +8498,24 @@ class Service:
             text = last.get("content")
             last["content"] = (text if isinstance(text, str) else "".join(
                 p.get("text", "") for p in text if isinstance(p, dict))) + self.CONTINUE_MARK
+        if dsv41:
+            # Put a marker immediately before the partial's own text, rather
+            # than searching for Assistant/EOS strings that may be literal
+            # content or belong to an earlier turn. Let the template perform
+            # all its normal empty-turn filtering before validating.
+            if thinking_enabled(kwargs):
+                start_field = "reasoning_content"
+                expected_boundary = "<｜Assistant｜><think>"
+            else:
+                start_field = "content"
+                expected_boundary = "<｜Assistant｜></think>"
+            last[start_field] = self.DS4_CONTINUE_START_MARK + (last.get(start_field) or "")
         rendered = self.render_prompt(messages[:-1] + [last], tools, kwargs)
+        if dsv41:
+            if rendered.count(self.DS4_CONTINUE_START_MARK) != 1 or not rendered[:rendered.index(self.DS4_CONTINUE_START_MARK)].endswith(expected_boundary):
+                raise ValueError("continue_final_message: DeepSeek template cannot open this assistant prefix; "
+                                 "the unfinished assistant must follow a user or supported mid-conversation turn")
+            rendered = rendered.replace(self.DS4_CONTINUE_START_MARK, "", 1)
         if rendered.count(self.CONTINUE_MARK) != 1:
             raise ValueError(f"continue_final_message: this model's chat template does not write the {mode} of the last "
                              "message, so it cannot be continued")
@@ -8706,6 +8726,11 @@ class Service:
     def _prepare(self, messages, tools, kwargs, max_new, force, req, cancel, retained):
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        if cancel is not None:
+            # Native reasoning continuation must keep the unfinished channel;
+            # ordinary requests retain the legacy reasoning-as-answer fallback.
+            cancel._dsv41_preserve_reasoning = (self.family == "deepseek41"
+                                                and continuation_of(messages) == "reasoning")
         if isinstance(self.vision, MuseVision):
             muse_vision.prepare_tool_images(messages, images_of([m for m in messages if m.get("role") != "tool"]))
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
@@ -9501,6 +9526,7 @@ class Service:
                                      deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
         if not raw and self.family == "deepseek41" and isinstance(parser, dsml.DsmlOutputParser):
             parser.first_think_end = self.dsv41_first_think_end
+            parser.reasoning_fallback = not getattr(cancel, "_dsv41_preserve_reasoning", False)
         if self.opencc is not None and not raw:
             parser.display_filter = ToolArgDisplayFilter(self.opencc)
         inkling_special_ids = None
@@ -10199,6 +10225,7 @@ class Service:
                                                                    deferred=deferred or self.undeclared_tool_calls == "call"))
                                     if not raw and self.family == "deepseek41" and isinstance(parser, dsml.DsmlOutputParser):
                                         parser.first_think_end = self.dsv41_first_think_end
+                                        parser.reasoning_fallback = not getattr(cancel, "_dsv41_preserve_reasoning", False)
                                     if self.opencc is not None and not raw:
                                         parser.display_filter = ToolArgDisplayFilter(self.opencc)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
@@ -10826,7 +10853,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         raise lost
 
 
-def structured_chunks(chunks, validator):
+def structured_chunks(chunks, validator, *, preserve_reasoning=False):
     """Buffer structured streams so a client never receives unvalidated content.  A turn that calls a tool is not the
     final answer: from its first call on, what was held goes out as it is and the rest streams unchecked, as
     /v1/responses does."""
@@ -10850,7 +10877,7 @@ def structured_chunks(chunks, validator):
                 yield chunk if progress else None
         if buffered is None:
             return
-        result = openai_collect(buffered)
+        result = openai_collect(buffered, preserve_reasoning=preserve_reasoning)
         choice = result["choices"][0]
         content = validated_json(choice["message"]["content"], validator, choice["finish_reason"])
         # logprobs: the entries spell what the model wrote, which this function replaces with the
@@ -12508,11 +12535,12 @@ def make_handler(svc: Service):
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, None if no_tools else tools, max_new, cancel, run=run,
                                    force=force, parse_tools=not no_tools)
+            preserve_reasoning = bool(getattr(cancel, "_dsv41_preserve_reasoning", False))
             if validator is not None:
-                chunks = structured_chunks(chunks, validator)
+                chunks = structured_chunks(chunks, validator, preserve_reasoning=preserve_reasoning)
             chunks = self._capture(chunks, "openai")
             if not req.get("stream"):
-                return self._json(200, openai_collect(chunks))
+                return self._json(200, openai_collect(chunks, preserve_reasoning=preserve_reasoning))
             self._sse()
             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
