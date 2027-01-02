@@ -179,9 +179,10 @@ class DsmlOutputParser(OutputParser):
     def tool_call_openers(cls) -> tuple[str, ...]:               # the single special token that opens every DSML tag
         return (DSML,)
 
-    def __init__(self, *args, first_think_end: bool = False, **kwargs):
+    def __init__(self, *args, first_think_end: bool = False, reasoning_fallback: bool = True, **kwargs):
         super().__init__(*args, **kwargs)
         self.first_think_end = first_think_end is True
+        self.reasoning_fallback = reasoning_fallback
         self._declared_schemas = self.schemas.copy()
         self.dsml = DsmlTranslator(self._on_param, self._on_invoke)
         self._reasoning: list[str] = []
@@ -240,7 +241,7 @@ class DsmlOutputParser(OutputParser):
             out += self._watch(super().finish(reason))
         text = "".join(self._reasoning).strip()
         # In explicit first-marker mode, never manufacture an answer from a reasoning-only turn.
-        if not self.first_think_end and reason in (None, "stop") and text and not self._answered:
+        if self.reasoning_fallback and not self.first_think_end and reason in (None, "stop") and text and not self._answered:
             self._answered = True
             out.append(Event("content", text))
         return out
