@@ -3694,10 +3694,10 @@ class Service:
         print(f"[strata] warm start: reading the {len(ids)}-token prompt start kept last time", flush=True)
         threading.Thread(target=warm, name="warm-start", daemon=True).start()
 
-    def models(self) -> list[dict]:
+    def models(self, *, retry_after=registry.LIST_RETRY_SECONDS) -> list[dict]:
         """GET /api/models: the installation's models (serve/models.py), the one this server answers with marked
-        "current" and its status "loaded" or "unloaded"."""
-        out = registry.discover(self.models_root)
+        "current" and its status "loaded" or "unloaded". Ordinary requests disable negative-header retry."""
+        out = registry.discover(self.models_root, retry_after=retry_after)
         mine = Path(self.config_path).resolve() if self.config_path else None
         for e in out:
             e["current"] = mine is not None and Path(e["config"]).resolve() == mine
@@ -3713,15 +3713,14 @@ class Service:
         """POST /api/models/load (and #38's POST /v1/load): answer with the model `name` from now on, once the requests
         that run have finished (up to switch_wait_s; see _switch_to).  KeyError: no such model; ValueError: it cannot
         be used; ModelBusy: requests still ran after switch_wait_s."""
-        models = self.models()
+        models = self.models(retry_after=None)
         target = registry.find(models, name)
         if target is None:
             raise KeyError(name)
         if target["current"]:
             self.load()
             return {**target, "status": "loaded"}
-        if target["status"] == "unavailable":
-            raise ValueError(f"{target['id']} cannot be loaded: {target['problem']}")
+        target = self._recheck_unavailable_model(target)
         try:
             with self.gate.use(config_key(target["config"]), lambda: self._switch_to(target),
                                timeout=self.switch_wait_s):
@@ -3730,13 +3729,28 @@ class Service:
             raise ModelBusy("a request is still running; switch when it has finished") from None
         return next((e for e in self.models() if e["current"]), {**target, "status": "loaded", "current": True})
 
+    def _read_model_config(self, target: dict) -> dict:
+        try:
+            return run_config(target["config"], self.cfg_overrides)
+        except SystemExit as e:                           # read_config()'s word for a JSON mistake, with its place
+            raise ValueError(f"{target['id']} cannot be loaded: {str(e).removeprefix('[strata] ')}") from None
+
+    def _recheck_unavailable_model(self, target: dict) -> dict:
+        """Only an explicitly selected unavailable model pays for a fresh read before its cached refusal."""
+        if target["status"] != "unavailable":
+            return target
+        cfg = self._read_model_config(target)
+        entry = registry.describe(Path(target["config"]), fresh=True, cfg=cfg)
+        if entry is None:
+            raise ValueError(f"{target['id']} cannot be loaded: the run config needs an exe and args list")
+        if entry["status"] == "unavailable":
+            raise ValueError(f"{target['id']} cannot be loaded: {entry['problem']}")
+        return {**target, "status": "available", "problem": None}
+
     def model_config(self, target: dict) -> tuple[dict, dict, object, ChatTemplate]:
         """A registry model's run config as main() reads it (with the command line's --gpu / --replicas), its settings
         (model_settings()), tokenizer and chat template.  ValueError: it cannot be used."""
-        try:
-            cfg = run_config(target["config"], self.cfg_overrides)
-        except SystemExit as e:                           # read_config()'s word for a JSON mistake, with its place
-            raise ValueError(f"{target['id']} cannot be loaded: {str(e).removeprefix('[strata] ')}") from None
+        cfg = self._read_model_config(target)
         try:
             settings = model_settings(cfg, self.overrides)
         except ValueError as e:
@@ -3755,6 +3769,14 @@ class Service:
         again (SwitchFailed says so).  #37: the new model runs with its own run config's settings (model_settings());
         a config with a bad value is refused (ValueError) before anything is stopped."""
         cfg, settings, tok, template = self.model_config(target)
+        # Listings cache parsed GGUF headers by identity/timestamps. A same-size in-place rewrite
+        # can retain those stamps (Windows), so validate the selected, effective config afresh
+        # before unloading the live worker. This is a model-switch cost, not per-request I/O.
+        entry = registry.describe(Path(target["config"]), fresh=True, cfg=cfg)
+        if entry is None:
+            raise ValueError(f"{target['id']} cannot be loaded: the run config needs an exe and args list")
+        if entry["status"] == "unavailable":
+            raise ValueError(f"{target['id']} cannot be loaded: {entry['problem']}")
         try:
             preflight_mimo_dflash(cfg)
         except ValueError as e:
@@ -3834,12 +3856,12 @@ class Service:
         model, as before."""
         if not self.switch_on_request or not isinstance(name, str):
             return None
-        models = self.models()
+        models = self.models(retry_after=None)
         if name in self.model_names():
             return next((e for e in models if e["current"]), None)
         target = registry.resolve(models, name)
-        if target is not None and target["status"] == "unavailable" and not target["current"]:
-            raise ValueError(f"{target['id']} cannot be loaded: {target['problem']}")
+        if target is not None and not target["current"]:
+            target = self._recheck_unavailable_model(target)
         return target
 
     @contextlib.contextmanager

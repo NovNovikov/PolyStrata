@@ -55,6 +55,22 @@ def install(root: Path, name: str, arch: str, file: str, **more) -> Path:
     return cfg
 
 
+@contextlib.contextmanager
+def unchanged_stat(path):
+    """Deterministically simulate a same-size in-place overwrite with unchanged file identity/stamps."""
+    original = Path.stat
+    stats = {}
+
+    def frozen(p, *args, **kwargs):
+        now = original(p, *args, **kwargs)
+        if p == path:
+            return stats.setdefault(now.st_size, now)
+        return now
+
+    with mock.patch.object(Path, "stat", frozen):
+        yield
+
+
 class Stopped(MockEngine):
     """An engine that can be stopped and started again, and counts both."""
     def __init__(self, tok, say="Hello."):
@@ -169,15 +185,300 @@ class Registry(unittest.TestCase):
         check([], "available", False)  # three embedded layers do not enable this one-layer engine
         gguf(draft, general__architecture="mimo2", split__count=2, split__no=0)
         check(["--draft-model", draft.name], "unavailable", False, "draft-00002")
-        gguf(draft_later, split__count=2, split__no=0)
-        check(["--draft-model", draft.name], "unavailable", False, "split metadata")
-        gguf(draft_later, split__count=2, split__no=1)
-        check(["--draft-model", draft.name], "unavailable", False, "blk.48.nextn.eh_proj.weight")
+        with unchanged_stat(draft_later):
+            gguf(draft_later, split__count=2, split__no=0)
+            check(["--draft-model", draft.name], "unavailable", False, "split metadata")
+            gguf(draft_later, split__count=2, split__no=1)
+            check(["--draft-model", draft.name], "unavailable", False, "blk.48.nextn.eh_proj.weight")
         gguf(draft_later, split__count=2, split__no=1, tensor_names=["blk.48.nextn.eh_proj.weight"])
         check(["--draft-model", draft.name], "available", True)
         gguf(draft_later, split__count=2, split__no=1, tensor_names=["blk.48.nextn.eh_proj.weight",
                                                                    "blk.48.nextn.embed_tokens.weight"])
         check(["--draft-model", draft.name], "available", False)
+
+    def test_cached_metadata_refusal_retries_while_healthy_listings_reuse_headers(self):
+        from gguf_reader import GGUFFile
+        target = self.root / "MiMo-00001-of-00002.gguf"
+        tail = self.root / "MiMo-00002-of-00002.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name, split__count=2, split__no=0)
+        with unchanged_stat(tail), mock.patch("gguf_reader.GGUFFile", wraps=GGUFFile) as parse:
+            gguf(tail, split__count=2, split__no=0)
+            self.assertIn("split metadata", registry.describe(cfg)["problem"])
+            gguf(tail, split__count=2, split__no=1)
+            self.assertEqual(registry.describe(cfg)["status"], "available")
+            self.assertEqual([call.args[0] for call in parse.call_args_list], [target, tail, tail])
+            reads = parse.call_count
+            self.assertEqual(registry.describe(cfg)["status"], "available")
+            self.assertEqual(parse.call_count, reads)
+
+    def test_same_size_mtp_projection_repair_is_visible_and_disabled_draft_is_ignored(self):
+        target = self.root / "mimo.gguf"
+        draft = self.root / "draft.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name,
+                      mimo2__block_count=51, mimo2__nextn_predict_layers=3)
+        base = json.loads(cfg.read_text())
+        cfg.write_text(json.dumps({**base, "args": base["args"] + ["--draft-model", draft.name]}))
+        with unchanged_stat(draft):
+            gguf(draft, general__architecture="mimo2", tensor_names=["blk.48.nextn.xx_proj.weight"])
+            self.assertIn("blk.48.nextn.eh_proj.weight", registry.describe(cfg)["problem"])
+            cfg.write_text(json.dumps({**base, "args": base["args"] + ["--draft-model", draft.name, "--no-draft"]}))
+            disabled = registry.describe(cfg, fresh=True)
+            self.assertEqual((disabled["status"], disabled["mtp"]), ("available", False))
+            cfg.write_text(json.dumps({**base, "args": base["args"] + ["--draft-model", draft.name]}))
+            gguf(draft, general__architecture="mimo2", tensor_names=["blk.48.nextn.eh_proj.weight"])
+            corrected = registry.describe(cfg)
+            self.assertEqual((corrected["status"], corrected["mtp"]), ("available", True))
+
+    def test_same_size_dflash_architecture_repair_rereads_only_the_sidecar(self):
+        from gguf_reader import GGUFFile
+        target = self.root / "mimo.gguf"
+        sidecar = self.root / "draft.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name)
+        base = json.loads(cfg.read_text())
+        cfg.write_text(json.dumps({**base, "args": base["args"] + ["--mimo-dflash", sidecar.name]}))
+        with unchanged_stat(sidecar), mock.patch("gguf_reader.GGUFFile", wraps=GGUFFile) as parse:
+            gguf(sidecar, general__architecture="wrongx")
+            self.assertIn("expects a DFlash GGUF", registry.describe(cfg)["problem"])
+            gguf(sidecar, general__architecture="dflash")
+            corrected = registry.describe(cfg)
+            self.assertEqual((corrected["status"], corrected["drafting"]), ("available", "DFlash"))
+            self.assertEqual([call.args[0] for call in parse.call_args_list], [target, sidecar, sidecar])
+
+    def test_same_stat_missing_shard_count_repair_and_unsupported_architecture(self):
+        target = self.root / "MiMo-00001-of-00002.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name, split__count=2, split__no=0)
+        with unchanged_stat(target):
+            self.assertIn("missing shard 2", registry.describe(cfg)["problem"])
+            # Preserve the header size, including fields not used for this model.
+            gguf(target, general__architecture="mimo2", general__name="Mimo", general__size_label="35B-A3B",
+                 mimo2__context_length=262144, split__count=1, split__no=0)
+            self.assertEqual(registry.describe(cfg)["status"], "available")
+
+        other = self.root / "arch.gguf"
+        cfg = install(self.root, "other", "wrong", other.name)
+        with unchanged_stat(other):
+            bad = registry.describe(cfg)
+            self.assertEqual((bad["status"], bad["problem"]),
+                             ("unavailable", "no engine here runs a 'wrong' model"))
+            gguf(other, general__architecture="mimo2", general__name="Other", general__size_label="35B-A3B",
+                 wrong__context_length=262144)
+            fixed = registry.describe(cfg)
+            self.assertEqual((fixed["status"], fixed["backend"]), ("available", "mimo2"))
+
+    def test_concurrent_old_miss_cannot_republish_after_refresh_and_other_file_can_read(self):
+        from gguf_reader import GGUFFile
+        shard = self.root / "shard.gguf"
+        other = self.root / "other-file.gguf"
+        gguf(shard, split__no=0)
+        gguf(other, split__no=0)
+        old_captured, release, fresh_started, fresh_done = (threading.Event() for _ in range(4))
+        result, errors = {}, []
+        threads = []
+
+        def parser(path):
+            g = GGUFFile(path)
+            if path == shard and threading.current_thread().name == "old-miss":
+                old_captured.set()
+                if not release.wait(5):
+                    raise RuntimeError("old parser timed out")
+            return g
+
+        def read(name, path, fresh=False):
+            try:
+                if fresh:
+                    fresh_started.set()
+                result[name] = registry._gguf(path, fresh=fresh)["split_no"]
+            except BaseException as e:
+                errors.append(e)
+            finally:
+                if fresh:
+                    fresh_done.set()
+
+        def start(name, path, fresh=False):
+            t = threading.Thread(target=read, args=(name, path, fresh), name=name, daemon=True)
+            threads.append(t)
+            t.start()
+            return t
+
+        with unchanged_stat(shard), mock.patch("gguf_reader.GGUFFile", side_effect=parser):
+            try:
+                start("old-miss", shard)
+                self.assertTrue(old_captured.wait(5))
+                gguf(shard, split__no=1)
+                start("fresh", shard, True)
+                self.assertTrue(fresh_started.wait(5))
+                self.assertFalse(fresh_done.wait(0.05), "same-file fresh read must wait for the old miss")
+                independent = start("other", other)
+                independent.join(2)
+                self.assertFalse(independent.is_alive(), "unrelated file must not wait behind a parse")
+            finally:
+                release.set()
+                for t in threads:
+                    t.join(5)
+            self.assertFalse(any(t.is_alive() for t in threads))
+            self.assertEqual(errors, [])
+            self.assertEqual(result, {"old-miss": 0, "fresh": 1, "other": 0})
+            self.assertEqual(registry._gguf(shard)["split_no"], 1)
+
+    def test_concurrent_list_retries_share_one_refresh_after_cooldown(self):
+        from gguf_reader import GGUFFile
+        target = self.root / "MiMo-00001-of-00002.gguf"
+        tail = self.root / "MiMo-00002-of-00002.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name, split__count=2, split__no=0)
+        gguf(tail, split__count=2, split__no=0)
+        now = [10.0]
+        barrier = threading.Barrier(2)
+        original = registry._gguf
+        outcomes, errors = [], []
+
+        def read(path, **kw):
+            value = original(path, **kw)
+            if path == tail and not kw.get("fresh"):
+                # Both callers must have obtained the old cached refusal before either may retry.
+                barrier.wait(5)
+            return value
+
+        def listing():
+            try:
+                outcomes.append(registry.describe(cfg, retry_after=registry.LIST_RETRY_SECONDS))
+            except BaseException as e:
+                errors.append(e)
+
+        with unchanged_stat(tail), mock.patch.object(registry, "_clock", lambda: now[0]):
+            self.assertIn("split metadata", registry.describe(cfg)["problem"])
+            now[0] += registry.LIST_RETRY_SECONDS + 0.1
+            with mock.patch.object(registry, "_gguf", side_effect=read), mock.patch("gguf_reader.GGUFFile", wraps=GGUFFile) as parse:
+                threads = [threading.Thread(target=listing, daemon=True) for _ in range(2)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(6)
+                self.assertFalse(any(t.is_alive() for t in threads))
+                self.assertEqual(errors, [])
+                self.assertEqual(len(outcomes), 2)
+                self.assertTrue(all("split metadata" in result["problem"] for result in outcomes))
+                # A persistent tail mismatch now checks the first header too. Each file is
+                # physically re-read only once across both simultaneous list calls.
+                self.assertEqual([call.args[0] for call in parse.call_args_list], [tail, target])
+
+    def test_cached_hit_during_failed_refresh_then_negative_snapshot(self):
+        from gguf_reader import GGUFFile
+        path = self.root / "changing.gguf"
+        gguf(path, split__no=0)
+        entered, release, hit_done = threading.Event(), threading.Event(), threading.Event()
+        results = {}
+
+        def parser(p):
+            if threading.current_thread().name == "fresh":
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("refresh timed out")
+            return GGUFFile(p)
+
+        def fresh():
+            try:
+                results["fresh"] = registry._gguf(path, fresh=True)
+            except Exception as err:
+                results["fresh_error"] = err
+
+        def hit():
+            try:
+                results["hit"] = registry._gguf(path)
+            finally:
+                hit_done.set()
+
+        with unchanged_stat(path):
+            self.assertEqual(registry._gguf(path)["split_no"], 0)
+            path.write_bytes(b"X" + path.read_bytes()[1:])
+            a = threading.Thread(target=fresh, name="fresh", daemon=True)
+            b = threading.Thread(target=hit, name="hit", daemon=True)
+            with mock.patch("gguf_reader.GGUFFile", side_effect=parser):
+                try:
+                    a.start()
+                    self.assertTrue(entered.wait(5))
+                    b.start()
+                    self.assertTrue(hit_done.wait(2), "cached hit waited behind the refresh")
+                    self.assertEqual(results["hit"]["split_no"], 0)
+                finally:
+                    release.set()
+                    a.join(5)
+                    if b.ident is not None:
+                        b.join(5)
+                self.assertFalse(a.is_alive())
+                self.assertFalse(b.is_alive())
+                self.assertIsInstance(results.get("fresh_error"), ValueError)
+                with mock.patch("gguf_reader.GGUFFile", wraps=GGUFFile) as parse:
+                    with self.assertRaisesRegex(ValueError, "not a GGUF"):
+                        registry._gguf(path)
+                    parse.assert_not_called()
+
+    def test_cache_hit_is_a_single_get_not_contains_then_index(self):
+        class NoContains(dict):
+            def __contains__(self, key):
+                # Deleting after contains is the old fresh-pop race; the cache hit should not use it.
+                super().pop(key, None)
+                return True
+
+        path = self.root / "atomic.gguf"
+        gguf(path, split__no=0)
+        registry._gguf(path)
+        with mock.patch.object(registry, "_seen", NoContains(registry._seen)):
+            self.assertEqual(registry._gguf(path)["split_no"], 0)
+
+    def test_malformed_tail_can_be_removed_by_same_stat_first_header_correction(self):
+        target = self.root / "MiMo-00001-of-00002.gguf"
+        tail = self.root / "MiMo-00002-of-00002.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name, split__count=2, split__no=0)
+        tail.write_bytes(b"X" * 96)
+        with unchanged_stat(target):
+            self.assertIn("not a GGUF", registry.describe(cfg)["problem"])
+            gguf(target, general__architecture="mimo2", general__name="Mimo", general__size_label="35B-A3B",
+                 mimo2__context_length=262144, split__count=1, split__no=0)
+            self.assertEqual(registry.describe(cfg)["status"], "available")
+
+    def test_stable_access_failure_preserves_message_and_can_be_rechecked(self):
+        from gguf_reader import GGUFFile
+        cfg = self.root / "strata-gemma.json"
+        path = self.root / "gemma-4-26B-A4B-it-UD-Q3_K_M.gguf"
+        denied = PermissionError(13, "Permission denied", str(path))
+        expected = f"the model file cannot be read ({denied})"
+        with mock.patch("gguf_reader.GGUFFile", side_effect=denied) as parse:
+            self.assertEqual(registry.describe(cfg, fresh=True)["problem"], expected)
+            self.assertEqual(registry.describe(cfg, retry_after=None)["problem"], expected)
+            self.assertEqual(parse.call_count, 1)
+        with mock.patch("gguf_reader.GGUFFile", wraps=GGUFFile) as parse:
+            self.assertEqual(registry.describe(cfg, fresh=True)["status"], "available")
+            self.assertEqual(parse.call_count, 1)
+
+    def test_changed_stat_during_parse_does_not_publish_stale_failure_or_success(self):
+        from gguf_reader import GGUFFile
+        path = self.root / "changing.gguf"
+        gguf(path, split__no=0)
+        old = registry._gguf(path)
+        key = registry._file_key(path, registry.os.path.normcase(registry.os.path.abspath(path)))
+        self.assertIs(registry._seen[key], old)
+
+        def changed(p):
+            snapshot = GGUFFile(p)
+            gguf(p, split__no=1, tensor_names=["blk.48.nextn.eh_proj.weight"])
+            return snapshot
+
+        with mock.patch("gguf_reader.GGUFFile", side_effect=changed):
+            with self.assertRaisesRegex(OSError, "model changed during preflight"):
+                registry._gguf(path, fresh=True)
+        self.assertNotIn(key, registry._seen)
+        new = registry._gguf(path)
+        self.assertEqual(new["split_no"], 1)
+        self.assertIn("blk.48.nextn.eh_proj.weight", new["draft_tensors"])
+
+    def test_a_failed_fresh_header_parse_discards_the_old_success(self):
+        cfg = self.root / "strata-gemma.json"
+        path = self.root / "gemma-4-26B-A4B-it-UD-Q3_K_M.gguf"
+        with unchanged_stat(path):
+            self.assertEqual(registry.describe(cfg)["status"], "available")
+            path.write_bytes(b"X" + path.read_bytes()[1:])
+            self.assertEqual(registry.describe(cfg, fresh=True)["status"], "unavailable")
+            self.assertEqual(registry.describe(cfg)["status"], "unavailable")
 
     def test_find_takes_a_name_a_file_or_the_one_match(self):
         models = registry.discover(self.root)
@@ -311,6 +612,32 @@ class Switch(unittest.TestCase):
                     self.svc.switch_model("beta")
                 self.assertEqual((self.old.stops, self.svc.model), (0, "alpha"))
                 self.configure(self.b, **{key: None})
+
+    def test_switch_rereads_selected_shards_before_stopping_live_model(self):
+        target = self.root / "MiMo-00001-of-00002.gguf"
+        tail = self.root / "MiMo-00002-of-00002.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name, split__count=2, split__no=0)
+        with unchanged_stat(tail):
+            gguf(tail, split__count=2, split__no=1)
+            self.assertEqual(registry.describe(cfg)["status"], "available")
+            gguf(tail, split__count=2, split__no=0)
+            # The cached positive listing may not see the rewrite until the selected model is validated.
+            self.assertEqual(registry.describe(cfg)["status"], "available")
+            with self.assertRaisesRegex(ValueError, "split metadata does not match shard 2"):
+                self.svc.switch_model("mimo")
+            self.assertEqual((self.old.stops, self.old.starts, self.svc.model), (0, 0, "alpha"))
+            self.assertEqual(registry.describe(cfg)["status"], "unavailable")
+            gguf(tail, split__count=2, split__no=1)
+            self.assertEqual(self.svc.switch_model("mimo")["status"], "loaded")
+
+    def test_fresh_switch_rejects_config_without_required_args_before_stopping(self):
+        target = registry.find(self.svc.models(), "beta")
+        cfg = json.loads(self.b.read_text())
+        cfg.pop("args")
+        self.b.write_text(json.dumps(cfg))
+        with self.assertRaisesRegex(ValueError, "needs an exe and args list"):
+            self.svc._switch_to(target)
+        self.assertEqual((self.old.stops, self.old.starts, self.svc.model), (0, 0, "alpha"))
 
     def test_dflash_native_preflight_preserves_live_model_on_bad_sidecar(self):
         from types import SimpleNamespace
@@ -534,6 +861,265 @@ class OnRequest(unittest.TestCase):
         self.assertEqual(self.chat("beta"), (200, ("beta", "I am beta.")))     # loaded: no second start
         self.assertEqual(self.chat("alpha"), (200, ("alpha", "I am alpha.")))
         self.assertEqual([m for m, _ in self.started], ["beta", "alpha"])
+
+    def test_current_model_requests_keep_healthy_registry_cache(self):
+        from gguf_reader import GGUFFile
+        self.svc.switch_on_request = True
+        self.assertEqual(self.call("/v1/models")[0], 200)
+        with mock.patch("gguf_reader.GGUFFile", wraps=GGUFFile) as parse:
+            for _ in range(2):
+                self.assertEqual(self.chat("alpha"), (200, ("alpha", "I am alpha.")))
+                self.assertEqual(self.call("/v1/models")[0], 200)
+            parse.assert_not_called()
+        self.assertEqual((self.first.stops, self.started), (0, []))
+
+    def test_auto_switch_refuses_same_stat_rewritten_shard_without_stopping_live_model(self):
+        target = self.root / "MiMo-00001-of-00002.gguf"
+        tail = self.root / "MiMo-00002-of-00002.gguf"
+        install(self.root, "mimo", "mimo2", target.name, split__count=2, split__no=0)
+        self.svc.switch_on_request = True
+        with unchanged_stat(tail), mock.patch.object(registry, "_clock", lambda: 10.0):
+            gguf(tail, split__count=2, split__no=1)
+            self.assertIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+            gguf(tail, split__count=2, split__no=0)
+            code, body = self.chat("mimo")
+            self.assertEqual(code, 400)
+            self.assertIn("split metadata does not match shard 2", body["error"]["message"])
+            self.assertEqual((self.first.stops, self.started, self.svc.model), (0, [], "alpha"))
+            self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+            gguf(tail, split__count=2, split__no=1)
+            self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+            self.assertEqual(self.chat("mimo"), (200, ("mimo", "I am mimo.")))
+            self.assertIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+            self.assertEqual([name for name, _ in self.started], ["mimo"])
+
+    def test_unrelated_invalid_draft_does_not_reparse_on_current_requests_and_listing_retry_is_bounded(self):
+        from gguf_reader import GGUFFile
+        target = self.root / "mimo.gguf"
+        draft = self.root / "draft.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name,
+                      mimo2__block_count=51, mimo2__nextn_predict_layers=3)
+        base = json.loads(cfg.read_text())
+        cfg.write_text(json.dumps({**base, "args": base["args"] + ["--draft-model", draft.name]}))
+        gguf(draft, general__architecture="mimo2", tensor_names=["blk.48.nextn.xx_proj.weight"])
+        self.svc.switch_on_request = True
+        now = [10.0]
+        with unchanged_stat(draft), mock.patch.object(registry, "_clock", lambda: now[0]):
+            self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+            with mock.patch("gguf_reader.GGUFFile", wraps=GGUFFile) as parse:
+                # The invalid configuration is present for every discovery. Even after the listing retry
+                # window passes, unrelated normal requests never re-read its cached headers.
+                now[0] += 10.0
+                for _ in range(3):
+                    self.assertEqual(self.chat("alpha"), (200, ("alpha", "I am alpha.")))
+                parse.assert_not_called()
+                self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+                self.assertCountEqual([c.args[0] for c in parse.call_args_list], [target, draft])
+                parse.reset_mock()
+                for _ in range(3):
+                    self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+                parse.assert_not_called()
+                gguf(draft, general__architecture="mimo2", tensor_names=["blk.48.nextn.eh_proj.weight"])
+                now[0] += registry.LIST_RETRY_SECONDS + 0.1
+                self.assertIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+                self.assertCountEqual([c.args[0] for c in parse.call_args_list], [target, draft])
+            self.assertEqual((self.first.stops, self.started), (0, []))
+
+    def test_active_request_does_not_wait_for_unrelated_explicit_list_refresh(self):
+        from gguf_reader import GGUFFile
+        target = self.root / "MiMo-00001-of-00002.gguf"
+        tail = self.root / "MiMo-00002-of-00002.gguf"
+        install(self.root, "mimo", "mimo2", target.name, split__count=2, split__no=0)
+        gguf(tail, split__count=2, split__no=0)
+        self.svc.switch_on_request = True
+        now = [10.0]
+        entered, release, answer_done = threading.Event(), threading.Event(), threading.Event()
+        results, reads = {}, []
+
+        def parser(path):
+            reads.append(path)
+            if path == tail:
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("list refresh timed out")
+            return GGUFFile(path)
+
+        def answer():
+            try:
+                results["answer"] = self.chat("alpha")
+            finally:
+                answer_done.set()
+
+        with unchanged_stat(tail), mock.patch.object(registry, "_clock", lambda: now[0]):
+            self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+            now[0] += registry.LIST_RETRY_SECONDS + 0.1
+            listing = threading.Thread(target=lambda: results.update(listing=self.call("/v1/models")), daemon=True)
+            chat = threading.Thread(target=answer, daemon=True)
+            with mock.patch("gguf_reader.GGUFFile", side_effect=parser):
+                try:
+                    listing.start()
+                    self.assertTrue(entered.wait(5), "explicit list did not begin its stale-tail refresh")
+                    chat.start()
+                    self.assertTrue(answer_done.wait(2), "unrelated list refresh blocked the active model")
+                    self.assertEqual(results["answer"], (200, ("alpha", "I am alpha.")))
+                    self.assertTrue(listing.is_alive(), "fresh header parse was not held while alpha answered")
+                    self.assertEqual(reads, [tail])
+                finally:
+                    release.set()
+                    listing.join(5)
+                    if chat.ident is not None:
+                        chat.join(5)
+                self.assertFalse(listing.is_alive())
+                self.assertFalse(chat.is_alive())
+                self.assertEqual(results["listing"][0], 200)
+                self.assertNotIn("mimo", [e["id"] for e in results["listing"][1]["data"]])
+            self.assertEqual((self.first.stops, self.started), (0, []))
+
+    def test_malformed_same_stat_negative_is_cached_then_a_selected_repair_is_fresh(self):
+        from gguf_reader import GGUFFile
+        target = self.root / "mimo.gguf"
+        install(self.root, "mimo", "mimo2", target.name)
+        original = target.read_bytes()
+        self.svc.switch_on_request = True
+        now = [10.0]
+        with unchanged_stat(target), mock.patch.object(registry, "_clock", lambda: now[0]):
+            self.assertIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+            target.write_bytes(b"X" + original[1:])
+            code, body = self.chat("mimo")
+            self.assertEqual(code, 400)
+            self.assertIn("not a GGUF", body["error"]["message"])
+            self.assertEqual((self.first.stops, self.started), (0, []))
+            with mock.patch("gguf_reader.GGUFFile", wraps=GGUFFile) as parse:
+                now[0] += 10.0
+                for _ in range(3):
+                    self.assertEqual(self.chat("alpha"), (200, ("alpha", "I am alpha.")))
+                parse.assert_not_called()
+                self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+                self.assertEqual([c.args[0] for c in parse.call_args_list], [target])
+                parse.reset_mock()
+                self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+                parse.assert_not_called()
+                target.write_bytes(original)
+                # Repaired within the listing cooldown: explicit selection must still recover at once.
+                self.assertEqual(self.chat("mimo"), (200, ("mimo", "I am mimo.")))
+                self.assertEqual([c.args[0] for c in parse.call_args_list], [target, target])
+                self.assertIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+
+    def test_malformed_first_parse_cached_and_repaired_by_bounded_list_retry(self):
+        from gguf_reader import GGUFFile
+        target = self.root / "mimo.gguf"
+        install(self.root, "mimo", "mimo2", target.name)
+        original = target.read_bytes()
+        target.write_bytes(b"X" + original[1:])
+        self.svc.switch_on_request = True
+        now = [10.0]
+        with unchanged_stat(target), mock.patch.object(registry, "_clock", lambda: now[0]):
+            self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+            with mock.patch("gguf_reader.GGUFFile", wraps=GGUFFile) as parse:
+                self.assertEqual(self.chat("alpha"), (200, ("alpha", "I am alpha.")))
+                parse.assert_not_called()
+                target.write_bytes(original)
+                self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+                parse.assert_not_called()
+                now[0] += registry.LIST_RETRY_SECONDS + 0.1
+                self.assertIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+                self.assertEqual([c.args[0] for c in parse.call_args_list], [target])
+            self.assertEqual((self.first.stops, self.started), (0, []))
+
+    def test_tail_refusal_retries_first_header_if_split_count_was_corrected(self):
+        from gguf_reader import GGUFFile
+        target = self.root / "MiMo-00001-of-00002.gguf"
+        tail = self.root / "MiMo-00002-of-00002.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name, split__count=2, split__no=0)
+        now = [10.0]
+        self.svc.switch_on_request = True
+        with unchanged_stat(target), mock.patch.object(registry, "_clock", lambda: now[0]):
+            gguf(tail, split__count=2, split__no=0)
+            self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+            gguf(target, general__architecture="mimo2", general__name="Mimo", general__size_label="35B-A3B",
+                 mimo2__context_length=262144, split__count=1, split__no=0)
+            with mock.patch("gguf_reader.GGUFFile", wraps=GGUFFile) as parse:
+                self.assertEqual(self.chat("alpha"), (200, ("alpha", "I am alpha.")))
+                self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+                parse.assert_not_called()
+                now[0] += registry.LIST_RETRY_SECONDS + 0.1
+                self.assertIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+                self.assertEqual([c.args[0] for c in parse.call_args_list], [tail, target])
+                parse.reset_mock()
+                self.assertIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
+                parse.assert_not_called()
+            self.assertEqual((self.first.stops, self.started), (0, []))
+
+    def test_selected_unavailable_architecture_and_missing_shard_recover_without_waiting_for_listing(self):
+        target = self.root / "arch.gguf"
+        cfg = install(self.root, "arch", "wrong", target.name)
+        shard = self.root / "MiMo-00001-of-00002.gguf"
+        install(self.root, "split", "mimo2", shard.name, split__count=2, split__no=0)
+        self.svc.switch_on_request = True
+        with unchanged_stat(target), unchanged_stat(shard), mock.patch.object(registry, "_clock", lambda: 10.0):
+            names = [e["id"] for e in self.call("/v1/models")[1]["data"]]
+            self.assertNotIn("arch", names)
+            self.assertNotIn("split", names)
+            code, body = self.chat("split")
+            self.assertEqual(code, 400)
+            self.assertIn("missing shard 2", body["error"]["message"])
+            self.assertEqual((self.first.stops, self.started), (0, []))
+            gguf(target, general__architecture="mimo2", general__name="Arch", general__size_label="35B-A3B",
+                 wrong__context_length=262144)
+            gguf(shard, general__architecture="mimo2", general__name="Split", general__size_label="35B-A3B",
+                 mimo2__context_length=262144, split__count=1, split__no=0)
+            # Neither explicit selection depends on another list refresh or a sleep.
+            self.assertEqual(self.chat("arch"), (200, ("arch", "I am arch.")))
+            code, body = self.call("/api/models/load", {"model": "split"})
+            self.assertEqual((code, body["model"]["id"]), (200, "split"))
+            self.assertEqual([name for name, _ in self.started], ["arch", "split"])
+            self.assertEqual(self.first.stops, 1)
+
+    def test_concurrent_old_shard_parse_cannot_admit_bad_model_on_switch(self):
+        from gguf_reader import GGUFFile
+        target = self.root / "MiMo-00001-of-00002.gguf"
+        tail = self.root / "MiMo-00002-of-00002.gguf"
+        cfg = install(self.root, "mimo", "mimo2", target.name, split__count=2, split__no=0)
+        gguf(tail, split__count=2, split__no=1)
+        self.svc.switch_on_request = True
+        captured, release, selected = threading.Event(), threading.Event(), threading.Event()
+        results = {}
+
+        def parser(path):
+            g = GGUFFile(path)
+            if path == tail and threading.current_thread().name == "old-list":
+                captured.set()
+                if not release.wait(5):
+                    raise RuntimeError("old list timed out")
+            return g
+
+        def select():
+            selected.set()
+            results["chat"] = self.chat("mimo")
+
+        old = threading.Thread(target=lambda: results.update(old=registry.describe(cfg)),
+                               name="old-list", daemon=True)
+        request = threading.Thread(target=select, name="select-model", daemon=True)
+        with unchanged_stat(tail), mock.patch("gguf_reader.GGUFFile", side_effect=parser):
+            try:
+                old.start()
+                self.assertTrue(captured.wait(5))
+                gguf(tail, split__count=2, split__no=0)
+                request.start()
+                self.assertTrue(selected.wait(5))
+            finally:
+                release.set()
+                old.join(5)
+                if request.ident is not None:
+                    request.join(10)
+            self.assertFalse(old.is_alive())
+            self.assertFalse(request.is_alive())
+            self.assertEqual(results["old"]["status"], "available")
+            code, body = results["chat"]
+            self.assertEqual(code, 400)
+            self.assertIn("split metadata does not match shard 2", body["error"]["message"])
+            self.assertEqual((self.first.stops, self.started, self.svc.model), (0, [], "alpha"))
+            self.assertNotIn("mimo", [e["id"] for e in self.call("/v1/models")[1]["data"]])
 
     def test_aliases_and_file_names_switch_and_other_names_do_not(self):
         self.svc.switch_on_request = True

@@ -12,9 +12,13 @@ Nothing here starts or stops an engine: that is the server's (Service.switch_mod
 from __future__ import annotations
 
 import json
+import os
 import re
 import struct
 import sys
+import threading
+import time
+import weakref
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,15 +41,84 @@ BACKENDS = {
 }
 # a routed expert's tensors: they stay in the file and are held in VRAM as far as it has room
 EXPERT = re.compile(r"\.ffn_(gate|up|down|gate_up)_exps\.weight$")
-_seen: dict = {}   # (path, file identity, size and timestamps) -> what the file says
+_seen: dict = {}   # (path, file identity, size, timestamps) -> parsed header or stable negative snapshot
+_file_locks = weakref.WeakValueDictionary()
+_file_locks_guard = threading.Lock()
+_clock = time.monotonic
+LIST_RETRY_SECONDS = 2.0  # bound repeated header I/O for genuine failures discovered by model-list polling
 
 
-def _gguf(path: Path) -> dict:
-    """What a GGUF says of itself: read once per file as it is now."""
+def _file_lock(path):
+    # Hold a strong reference while waiting/reading. A different file is never held behind the actual parse.
+    with _file_locks_guard:
+        lock = _file_locks.get(path)
+        if lock is None:
+            lock = threading.Lock()
+            _file_locks[path] = lock
+        return lock
+
+
+def _file_key(path, name):
     st = path.stat()
-    key = (str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-    if key in _seen:
-        return _seen[key]
+    return (name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _cached_header(snapshot, path, hits=None):
+    if hits is not None:
+        hits[path] = snapshot["_read_at"]
+    if "_error" in snapshot:
+        # Store only the message, not an exception traceback retaining the parser's temporary data.
+        raise _MetadataError(snapshot["_error"], path)
+    return snapshot
+
+
+def _gguf(path: Path, *, fresh=False, hits=None, retry_before=None) -> dict:
+    """A cached listing is nonblocking; serialize cache misses and explicit fresh reads of one file."""
+    name = os.path.normcase(os.path.abspath(path))
+    if not fresh:
+        # Keep a snapshot available to ordinary routing while an explicit refresh parses a header.
+        # Atomic get cannot raise a KeyError even if that refresh subsequently invalidates this key.
+        cached = _seen.get(_file_key(path, name))
+        if cached is not None:
+            return _cached_header(cached, path, hits)
+    with _file_lock(name):
+        return _gguf_locked(path, name, fresh, hits, retry_before)
+
+
+def _gguf_locked(path, name, fresh, hits, retry_before):
+    # Recheck the file and cache after waiting: a concurrent miss/refresh may have published already.
+    key = _file_key(path, name)
+    cached = _seen.get(key)
+    if cached is not None:
+        if not fresh:
+            return _cached_header(cached, path, hits)
+        # A model-list retry may have waited for a concurrent refresh of this file. Reuse its new result.
+        # An actual switch (retry_before=None) always rereads the selected headers.
+        if retry_before is not None and cached["_read_at"] >= retry_before:
+            return _cached_header(cached, path)
+    try:
+        out = _read_gguf(path, key)
+    except (OSError, ValueError, KeyError, TypeError, struct.error) as err:
+        # Cache a stable failure as a negative snapshot, replacing any former success. Otherwise
+        # every request would parse a malformed but unchanged unrelated file. A changed/disappeared
+        # file is not a stable failure for this key, and is retried using its new stat next time.
+        try:
+            stable = _file_key(path, name) == key
+        except OSError:
+            stable = False
+        if stable:
+            _seen[key] = {"_error": str(err), "_read_at": _clock()}
+        else:
+            _seen.pop(key, None)
+        raise
+    except BaseException:
+        _seen.pop(key, None)
+        raise
+    _seen[key] = out
+    return out
+
+
+def _read_gguf(path, key):
     from gguf_reader import GGUFFile
     g = GGUFFile(path)
     after = path.stat()
@@ -62,7 +135,7 @@ def _gguf(path: Path) -> dict:
             dense += n
     # a split file's other parts hold most of the experts: the first part's sizes are then a lower bound
     parts = int(m.get("split.count") or 1)
-    out = {
+    return {
         "backend": BACKENDS.get(arch, arch or "unknown"),
         "runnable": arch in BACKENDS,
         "display_name": m.get("general.name") or m.get("general.basename"),
@@ -78,23 +151,42 @@ def _gguf(path: Path) -> dict:
         "draft_tensors": frozenset(t.name for t in g.tensors if ".nextn." in t.name),
         "dense_bytes": dense, "expert_bytes": experts, "parts": parts,
         "types": g.by_type(),
+        "_read_at": _clock(),
     }
-    _seen[key] = out
-    return out
 
 
-def _gguf_set(path: Path):
-    first = _gguf(path)
+class _MetadataError(ValueError):
+    """A validation that depends on a parsed header (and can therefore be stale)."""
+
+    def __init__(self, message, *paths, fallback=()):
+        super().__init__(message)
+        self.paths = set(paths)
+        self.fallback = set(fallback)
+
+
+def _gguf_set(path: Path, read=_gguf):
+    first = read(path)
     if first["split_no"] not in (0, None):
-        raise ValueError(f"{path.name}: expected the first shard (split.no=0)")
-    parts = split_paths(path, first["parts"])
+        raise _MetadataError(f"{path.name}: expected the first shard (split.no=0)", path)
+    try:
+        parts = split_paths(path, first["parts"])
+    except ValueError as err:
+        raise _MetadataError(str(err), path) from None
     tensors = set(first["draft_tensors"])
     for i, piece in enumerate(parts[1:], 1):
         if not piece.is_file():
-            raise FileNotFoundError(f"missing shard {i + 1} of {len(parts)} ({piece})")
-        tail = _gguf(piece)
+            # A cached split.count may itself be stale. Retrying only the first header preserves the
+            # same missing-shard diagnosis when the shard really is absent.
+            raise _MetadataError(f"missing shard {i + 1} of {len(parts)} ({piece})", path)
+        try:
+            tail = read(piece)
+        except (OSError, ValueError, KeyError, TypeError, struct.error) as err:
+            # Even a genuinely bad tail may no longer belong to the model if the cached first
+            # header's split.count was changed. Prefer its own refresh, then check the first header.
+            raise _MetadataError(str(err), piece, fallback=(path,)) from None
         if tail["split_no"] not in (i, None) or tail["split_count"] not in (len(parts), None):
-            raise ValueError(f"{piece.name}: split metadata does not match shard {i + 1}")
+            raise _MetadataError(f"{piece.name}: split metadata does not match shard {i + 1}",
+                                 piece, fallback=(path,))
         tensors.update(tail["draft_tensors"])
     return first, tensors
 
@@ -106,7 +198,7 @@ def _mimo_draft(g, trunk_tensors, draft_tensors):
     # one. An unsupported embedding/head disables the block rather than reporting MTP enabled.
     used = trunk_tensors if nextn == 1 and prefix + "eh_proj.weight" in trunk_tensors else draft_tensors
     if draft_tensors is not None and (used is None or prefix + "eh_proj.weight" not in used):
-        raise ValueError(f"draft GGUF lacks {prefix}eh_proj.weight")
+        raise _MetadataError(f"draft GGUF lacks {prefix}eh_proj.weight")
     return bool(used is not None and prefix + "eh_proj.weight" in used and
                 prefix + "embed_tokens.weight" not in used and prefix + "shared_head_head.weight" not in used)
 
@@ -133,12 +225,18 @@ def _aliases(value) -> list[str]:
     return [x.strip() for x in value if isinstance(x, str) and x.strip()] if isinstance(value, list) else []
 
 
-def describe(config: Path) -> dict | None:
-    """The registry's entry for a run config, or None when the file is not one."""
-    try:
-        cfg = json.loads(Path(config).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
+def describe(config: Path, *, fresh=False, cfg=None, retry_after: float | None = 0.0) -> dict | None:
+    """The registry's entry for a run config, or None when the file is not one.
+
+    Lists use the file-stat cache. A refused cached header can be retried after retry_after seconds
+    (None: never retry a refusal, for ordinary request routing; 0: a direct diagnostic retries immediately).
+    A switch passes fresh=True and the actual normalized config before the live worker stops.
+    """
+    if cfg is None:
+        try:
+            cfg = json.loads(Path(config).read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return None
     if not isinstance(cfg, dict) or not cfg.get("exe") or not isinstance(cfg.get("args"), list):
         return None
     args = [str(a) for a in cfg["args"]]
@@ -170,33 +268,81 @@ def describe(config: Path) -> dict | None:
         if not path.exists():
             e["status"], e["problem"] = "unavailable", f"the model file is missing ({path})"
         else:
-            try:
-                g = _gguf(path)   # keep the detected backend even when the remaining files are absent
+            # A file may be rewritten in place with unchanged size and timestamps (notably on Windows).
+            # If cached metadata causes a refusal, retry the cached reads once. Healthy listings still do
+            # no GGUF-header I/O. A switch separately forces all reads of the selected config to be fresh.
+            values, hits, reread = {}, {}, set()
+            cutoff = _clock() - retry_after if retry_after is not None and retry_after > 0 else None
+
+            def read(p):
+                if p not in values:
+                    values[p] = _gguf(p, fresh=fresh or p in reread, hits=hits,
+                                      retry_before=cutoff if not fresh and p in reread else None)
+                return values[p]
+
+            def refresh_cached(paths):
+                if retry_after is None:
+                    return False
+                suspect = hits.keys() & paths if paths else set(hits)
+                if cutoff is not None:
+                    suspect = {p for p in suspect if hits[p] < cutoff}
+                if not suspect:
+                    return False
+                for p in suspect:
+                    values.pop(p, None)   # a cached parse failure had no successful value
+                    hits.pop(p)
+                reread.update(suspect)
+                return True
+
+            def read_model():
+                g = read(path)   # keep the detected backend even when the remaining files are absent
                 e["backend"] = g["backend"]
-                g, primary_tensors = _gguf_set(path)
+                g, primary_tensors = _gguf_set(path, read)
                 draft_tensors = None
                 if draft_path and "--mimo-dflash" not in args:
                     dpath = cwd / Path(draft_path)
                     if not dpath.is_file():
                         raise FileNotFoundError(f"missing draft model ({dpath})")
-                    _, draft_tensors = _gguf_set(dpath)
+                    _, draft_tensors = _gguf_set(dpath, read)
+                mtp, drafting = False, None
                 if "--mimo-dflash" in args:
                     problem = mimo_dflash_problem(args, cfg)
                     if problem:
                         raise ValueError(problem)
                     if g["backend"] != "mimo2":
-                        raise ValueError("--mimo-dflash requires a MiMo-V2.6-Flash target")
-                    df, _ = _gguf_set(cwd / Path(dflash_path))
+                        raise _MetadataError("--mimo-dflash requires a MiMo-V2.6-Flash target", path)
+                    sidecar = cwd / Path(dflash_path)
+                    df, _ = _gguf_set(sidecar, read)
                     if df["backend"] != "dflash":
-                        raise ValueError("--mimo-dflash expects a DFlash GGUF")
-                    e["drafting"] = "DFlash"
+                        raise _MetadataError("--mimo-dflash expects a DFlash GGUF", sidecar)
+                    drafting = "DFlash"
                 elif draft_enabled(args):
-                    e["mtp"] = (_mimo_draft(g, primary_tensors, draft_tensors) if g["backend"] == "mimo2"
-                                else bool(draft_path or g["mtp"]))
+                    mtp = (_mimo_draft(g, primary_tensors, draft_tensors) if g["backend"] == "mimo2"
+                           else bool(draft_path or g["mtp"]))
+                return g, mtp, drafting
+
+            try:
+                while True:
+                    try:
+                        g, mtp, drafting = read_model()
+                    except _MetadataError as err:
+                        # Prefer the offending tail. If that did not fix the refusal, its cached
+                        # first header may instead have declared a stale split.count. A missing
+                        # MTP tensor may involve any shard of the two models.
+                        if not refresh_cached(err.paths) and not (err.fallback and refresh_cached(err.fallback)):
+                            raise
+                    else:
+                        # Keep the original display fields and "no engine" diagnostic if this
+                        # architecture remains unsupported, but permit a corrected same-stat header.
+                        if g["runnable"] or not refresh_cached({path}):
+                            break
             except (OSError, ValueError, KeyError, TypeError, struct.error) as err:
                 e["status"], e["problem"] = "unavailable", f"the model file cannot be read ({err})"
             else:
                 e["backend"] = g["backend"]
+                e["mtp"] = mtp
+                if drafting is not None:
+                    e["drafting"] = drafting
                 e["display_name"] = g["display_name"]
                 e["params_total"], e["params_active"] = _params(g["size_label"])
                 e["quantization"] = _quant(path.name, g["types"])
@@ -215,7 +361,7 @@ def describe(config: Path) -> dict | None:
     return e
 
 
-def discover(root: Path = ROOT) -> list[dict]:
+def discover(root: Path = ROOT, *, retry_after: float | None = LIST_RETRY_SECONDS) -> list[dict]:
     """Every model of the installation, by name.  Two configs of one name: the newer file is the model."""
     root = Path(root)
     try:
@@ -224,7 +370,7 @@ def discover(root: Path = ROOT) -> list[dict]:
         extra = {}
     out: dict[str, dict] = {}
     for p in sorted(root.glob("strata-*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        e = describe(p)
+        e = describe(p, retry_after=retry_after)
         if e is None or e["id"] in out:
             continue
         more = extra.get(e["id"]) if isinstance(extra, dict) else None
