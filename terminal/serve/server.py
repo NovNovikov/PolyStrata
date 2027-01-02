@@ -10047,6 +10047,7 @@ class Service:
                                                             parse_special=True)
                                 if extra and max_new - n - len(extra) >= 1:
                                     ds4_guard_retried = close_retried = True
+                                    close_retry_started = True
                                     ds4_guard_ended = False
                                     budget = st["thinking_budget"] = None
                                     budget_wrapped = True
