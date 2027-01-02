@@ -8,7 +8,8 @@
 //
 // --serve speaks what serve/server.py's StrataEngine expects: INFO lines, then `READY <context> stop`; per request
 // `GEN <max_new> [key=value ...] <id,id,...>` answered by `T <id>` lines and `DONE <generated> <prompt> <prompt ms>
-// <decode ms> <stop|length|cancel> 0 0 <reused> 0 0`; `STOP` ends a request early, `QUIT` the engine.  A prompt that
+// <decode ms> <stop|length|runaway|cancel> 0 0 <reused> 0 0`; runaway is the loop detector's distinct internal finish.
+// `STOP` ends a request early, `QUIT` the engine.  A prompt that
 // continues the state (the conversation so far) reuses it; one that only shares the last prompt's start goes back to
 // that prompt's end; anything else starts over.  `GENI <max_new> [keys] <file> <ids>` carries the prompt's pictures
 // (the file: see read_pics); the state is shared only where the same picture sits at the same place.  With
@@ -1934,11 +1935,13 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                 finish = "stop";
                 break;
             }
+            if (produced >= limit || m.pos() >= m.max_context()) break;
+            // DONE distinguishes a native loop guard from the actual token/context limit.
+            // The chat server can close a reasoning turn and resume from its exact prefix.
             if (runaway.on_token(tok, r.ids.data(), r.ids.size())) {
-                finish = "length";
+                finish = "runaway";
                 break;
             }
-            if (produced >= limit || m.pos() >= m.max_context()) break;
             if (got.empty()) {   // the next round: the drafts (if any) and the token after them
                 const int room = (int) std::min<long long>(limit - produced, m.max_context() - m.pos());
                 int off = 0, acc = 0;
@@ -2124,12 +2127,12 @@ int serve(strata::ds4::Model& m, const std::string& eos_list, bool spec, float c
                     a.done = true;
                     break;
                 }
-                if (a.runaway.on_token(a.tok, a.r.ids.data(), a.r.ids.size())) {
-                    a.finish = "length";
+                if (a.produced >= a.limit || m.seq_pos(a.seq) >= m.max_context()) {
                     a.done = true;
                     break;
                 }
-                if (a.produced >= a.limit || m.seq_pos(a.seq) >= m.max_context()) {
+                if (a.runaway.on_token(a.tok, a.r.ids.data(), a.r.ids.size())) {
+                    a.finish = "runaway";
                     a.done = true;
                     break;
                 }
