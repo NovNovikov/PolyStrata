@@ -3286,7 +3286,7 @@ class StrataEngine:
                     if slot is None:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
-                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold") or (out and out[-1] in self.batch_eos_ids):
+                        if cancel.is_set() or left <= 0 or finish in ("stop", "length", "hold", "runaway") or (out and out[-1] in self.batch_eos_ids):
                             return                          # ("hold": the budget's cut: the caller wraps up or asks for more)
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -9597,6 +9597,8 @@ class Service:
         tail = ""                                       # the last characters written (the newlines before a call)
         ltail = ""                                      # the last characters written (reasoning_soft_landing)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
+        ds4_guard_retried = False                       # only one native runaway recovery per API request
+        ds4_guard_ended = False                         # distinguish native loop guard from actual limit in the log
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
@@ -10016,6 +10018,76 @@ class Service:
                                 and not cancel.is_set() and not repeated and not looped
                                 and not wrap and not opens and not nonfinite):
                             finish = "stop"
+                        # DS4's native detector sees token repetitions, not the reasoning/answer boundary.
+                        # Only a fresh DONE from this completed pass may authorize this continuation;
+                        # older workers report length, which must keep its old meaning.
+                        if (self.family == "deepseek41" and isinstance(segment_done, dict)
+                                and segment_done is not segment_before and segment_done.get("finish") == "runaway"):
+                            ds4_guard_ended = True
+                            can_close = (not raw and thinking
+                                         and isinstance(parser, dsml.DsmlOutputParser)
+                                         and not ds4_guard_retried and not close_retried and not answered
+                                         and seg and segment_done.get("generated") == len(seg)
+                                         and finish == "length" and not cancel.is_set()
+                                         and not wrap and not opens and not note and not repeated and not looped
+                                         and not think_stall_resume and recover_prompt is None
+                                         and not nonfinite and not draft_retry and not hy4_clamp_retry
+                                         and parser.state == "reasoning" and parser.clean and not parser.pending
+                                         and not parser.has_tool_markup_to_finalize and not detok.pending()
+                                         and (not parser.parse_tools or parser.dsml.state == "text")
+                                         and (stops is None or stops.hit is None))
+                            if can_close:
+                                # The actual native delimiter, not a synthetic API event or a reasoning summary.
+                                # Preserve every generated ID and use the same detokenizer/parser for the continuation.
+                                # Same natural transition as the existing reasoning-budget/loop guard.
+                                # If that sentence cannot fit, a bare close still leaves room to actually answer.
+                                extra = self.tok.encode(self.wrap_up_text(parser) + (force or ""), parse_special=True)
+                                if max_new - n - len(extra) < 1:
+                                    extra = self.tok.encode(self.think_end + ("\n\n" + force if force else ""),
+                                                            parse_special=True)
+                                if extra and max_new - n - len(extra) >= 1:
+                                    ds4_guard_retried = close_retried = True
+                                    ds4_guard_ended = False
+                                    budget = st["thinking_budget"] = None
+                                    budget_wrapped = True
+                                    # An immediate EOS after this forced close must not copy all prior reasoning
+                                    # (including the injected bridge) into the answer via the ordinary DSML fallback.
+                                    parser.reasoning_fallback = False
+                                    print(f"[strata] DS4 runaway guard at {n} tokens inside reasoning: closing "
+                                          f"with native {self.think_end} and continuing once "
+                                          f"({max_new - n - len(extra)} tokens left)", flush=True)
+                                    parser._force_think_end = True
+                                    try:
+                                        for t in extra:
+                                            if cancel.is_set():
+                                                break
+                                            n += 1
+                                            raw_ids.append(t)
+                                            thinking_n += parser.state == "reasoning"
+                                            evs = cut(parser.feed(detok.push(t)))
+                                            self._note(n, evs, st, rate)
+                                            for ev in evs:
+                                                answered = answered or ev.kind in ("content", "tool_start", "tool_call")
+                                                yield "event", ev
+                                    finally:
+                                        parser._force_think_end = False
+                                    force = None
+                                    run_tok, run_len = None, 0
+                                    if stops is not None and stops.hit is not None:
+                                        finish = "stop"
+                                        break
+                                    if parser.state == "reasoning" or cancel.is_set():
+                                        break
+                                    prompt = prompt + seg + extra
+                                    continue
+                            # Raw/final text, an unsafe partial tool, exhausted budget, cancellation or a second
+                            # runaway: stop normally at this partial result. "runaway" stays internal to DONE.
+                            # A simultaneous server budget/force cut still follows its existing explicit path.
+                            if not (wrap or opens or note or recover_prompt is not None):
+                                print(f"[strata] DS4 runaway guard at {n} tokens: ending as {finish} "
+                                      f"(state={parser.state}, retried={ds4_guard_retried})", flush=True)
+                                break
+                            ds4_guard_ended = False
                         if think_stall_resume and not cancel.is_set() and n < max_new:
                             if not self.loaded():
                                 self.ensure_loaded()
@@ -10445,7 +10517,7 @@ class Service:
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate_txt}) "
                                   f"({finish}, cancel={cancel.is_set()}{why_msg}){hit_msg}{prefill_msg} "
                                   f"[request {request_id}, {time.strftime('%Y-%m-%d %H:%M:%S')}]", flush=True)
-                            if not raw and finish == "length" and (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False)) and not (looped or repeated):  # #530
+                            if not raw and finish == "length" and (parser.state in ("reasoning", "rcall") or getattr(parser, "reasoning_now", False)) and not (looped or repeated or ds4_guard_ended):  # #530
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
