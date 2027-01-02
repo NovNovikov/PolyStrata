@@ -9598,6 +9598,7 @@ class Service:
         ltail = ""                                      # the last characters written (reasoning_soft_landing)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
         ds4_guard_retried = False                       # only one native runaway recovery per API request
+        ds4_guard_hits = 0                              # native guard DONEs, including retries
         ds4_guard_ended = False                         # distinguish native loop guard from actual limit in the log
         nf_retried = False                              # #879: the request was sent again after non-finite logits
         timings, before = None, None                    # this request's timings; the engine's `last` before it
@@ -10023,6 +10024,7 @@ class Service:
                         # older workers report length, which must keep its old meaning.
                         if (self.family == "deepseek41" and isinstance(segment_done, dict)
                                 and segment_done is not segment_before and segment_done.get("finish") == "runaway"):
+                            ds4_guard_hits += 1
                             ds4_guard_ended = True
                             can_close = (not raw and thinking
                                          and isinstance(parser, dsml.DsmlOutputParser)
@@ -10569,6 +10571,8 @@ class Service:
         if stop_diag:
             print(f"[strata] stop diagnostic final: request={request_id} finish={finish} "
                   f"reasoning_fallback={getattr(parser, 'reasoning_fallback_used', False)} "
+                  f"runaway_guard_hits={ds4_guard_hits} runaway_guard_retried={ds4_guard_retried} "
+                  f"runaway_guard_terminal={ds4_guard_ended} "
                   f"close_retry_attempted={close_retried} close_retry_started={close_retry_started} answered={answered} "
                   f"client_stop={stops is not None and stops.hit is not None}", flush=True)
         for ev in hold.release():                   # no retry (or its reply): the held text goes out as it is

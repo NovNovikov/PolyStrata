@@ -136,6 +136,20 @@ class RunawayHttp(unittest.TestCase):
         self.assertEqual(out[3]["prompt_tokens"], len(a["ids"]))
         self.assertLessEqual(out[3]["completion_tokens"], cap)
 
+    def test_stop_diagnostic_reports_native_guard(self):
+        self.start()
+        for case, expected in (
+                ("CASE_OLD", "runaway_guard_hits=0 runaway_guard_retried=False runaway_guard_terminal=False"),
+                ("CASE_GUARD", "runaway_guard_hits=1 runaway_guard_retried=True runaway_guard_terminal=False"),
+                ("CASE_FINAL", "runaway_guard_hits=1 runaway_guard_retried=False runaway_guard_terminal=True"),
+                ("CASE_AGAIN", "runaway_guard_hits=2 runaway_guard_retried=True runaway_guard_terminal=True")):
+            with self.subTest(case=case), mock.patch("builtins.print") as output:
+                self.chat(case)
+                lines = [str(call.args[0]) for call in output.call_args_list if call.args]
+                final = [line for line in lines if "stop diagnostic final:" in line]
+                self.assertEqual(len(final), 1)
+                self.assertIn(expected, final[0])
+
     def test_solo_http_stream_and_nonstream(self):
         self.start()
         for stream in (False, True):
